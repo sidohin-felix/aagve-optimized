@@ -118,21 +118,31 @@ hash depends on the state and not on the path to it.
 
 ## Measured cost
 
-`cargo run --release --example cost -p accounts-lt-hash`, on an Apple M1:
+`cargo run --release --example cost -p accounts-lt-hash`. Measured on both an
+AMD EPYC-Genoa (8 cores, AVX-512 — the server-class number, and the one that
+matters) and an Apple M1 (arm64/NEON):
 
-| | |
-| --- | --- |
-| per-account hash, 165-byte token account | 2.68 µs (373,000/s) |
-| per-account hash, empty data | 2.76 µs — the 2 KiB XOF dominates, data size barely matters until it is large |
-| per-account hash, 10 KiB data | 37.4 µs |
-| `mix_in` of one hash | 0.035 µs, 76x cheaper than computing one |
-| **per slot** (2,172 hashes for 1,086 writes) | **5.8 ms, 1.45% of a 400 ms slot** |
-| full rescan, 50M accounts | 134 s single-threaded |
-| full rescan, 1B accounts | 2,679 s single-threaded (45 min) |
+| | EPYC-Genoa | Apple M1 |
+| --- | --- | --- |
+| per-account hash, 165-byte token account | **0.599 µs** (1,668,000/s) | 2.68 µs (373,000/s) |
+| per-account hash, empty data | 0.508 µs | 2.76 µs |
+| per-account hash, 10 KiB data | 6.59 µs | 37.4 µs |
+| `mix_in` of one hash | 0.044 µs | 0.035 µs |
+| **per slot** (2,172 hashes for 1,086 writes) | **1.30 ms — 0.33% of a 400 ms slot** | 5.8 ms — 1.45% |
+| full rescan, 50M accounts | 30 s | 134 s |
+| full rescan, 1B accounts | 599 s (10 min) | 2,679 s (45 min) |
 
-So the per-slot cost is not a problem, and the rescan is a bootstrap-time cost
-that parallelises trivially — the mix is commutative, so threads can hash into
-independent totals and sum them at the end.
+The 4.5x gap is BLAKE3's SIMD backend: the EPYC advertises twelve AVX-512
+feature flags including `avx512f`, which BLAKE3 uses, while the M1 falls back to
+NEON. Since the hash is almost entirely the 2 KiB XOF, that gap is the whole
+story — and it is why data size barely matters below about a kilobyte.
+
+Note that `mix_in` is the one operation the M1 wins, being plain integer adds
+over 2 KiB rather than a hash. On the EPYC a hash costs only 13.7 `mix_in`s, so
+batching changes through `Delta` saves little; on hardware without AVX-512 the
+ratio is 76x and it saves more. Either way the per-slot cost is not a problem,
+and the rescan is a bootstrap-time cost that parallelises trivially — mixing
+commutes, so threads can hash into independent totals and sum them at the end.
 
 ## What this does *not* yet establish
 
