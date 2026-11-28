@@ -44,12 +44,20 @@ file Agave wrote, not against this table.
 
 ## The two things that decide whether a reader is correct
 
-**How much of each file is real.** An AppendVec is allocated larger than it is
-used, and Agave records the written length in the bank's storage manifest. This
-reader does not parse the bank, so it stops at the first all-zero record header
-instead. No real account can produce one: it would need a zero pubkey, a zero
-owner, no data and no lamports, which is Agave's own definition of an absent
-account. Where the exact length is known, pass only that many bytes.
+**How much of each file is real.** This was an open question, and the answer
+turns out to be the simple one: **the file's size on disk is the written
+length.** Agave 5.0's `AppendVec::new_for_startup` sets
+`current_len = file_info.size`, and the snapshot manifest's `StorageListItem`
+carries only `{ id, slot }` — no length — because none is needed. (Older
+snapshots carried a populated storage-entry map with an `accounts_current_len`
+per file; 5.0 reads that field with `DiscardSeq`, throwing it away.)
+
+So reading an account storage file to EOF is exactly correct. The reader's
+guard — stopping at the first all-zero record header — is a safety net for a
+file that was *not* truncated, such as one copied out of a live validator's
+directory rather than out of an archive. No real account can produce an
+all-zero header: it would need a zero pubkey, a zero owner, no data and no
+lamports, which is Agave's own definition of an absent account.
 
 **Which copy of a pubkey wins.** A pubkey can appear in several storage files,
 one per slot it was written in, and the highest slot is the live one. Both load
@@ -141,12 +149,26 @@ recomputed from that before anyone extrapolates it.
    validators still write AppendVec, so that is what a snapshot of the live
    cluster contains — but a snapshot produced by the 5.0 line needs a Split
    reader, and there isn't one here.
-3. **The bank is not parsed.** So the written length of each storage file is
-   inferred from the zero tail rather than read from the manifest, and nothing
-   reads the bank's own fields — slot, blockhash, epoch, fee rate, or the
-   cluster's accounts lattice hash. That last one is what would let this repo
-   finally *compare* its hash with the cluster's instead of only checking it
-   against itself.
+3. **The bank is not parsed**, so nothing reads its fields — slot, blockhash,
+   epoch, fee rate, or the recorded accounts lattice hash. That last one is
+   what would let this repo finally *compare* its hash against a real validator's
+   instead of only checking it against itself.
+
+   Worth recording what that would take, since it is not what it looks like.
+   Agave 5.0 serialises the bank with **`wincode`** (published as `wincode`
+   0.6.3, with a `derive` feature), not plain bincode, and the layout has
+   custom adapters — `DiscardSeq`, `DefaultOnEmptyRead`, `BincodeLen`.
+   Reproducing it means faithfully redeclaring `SerializableVersionedBank`'s 34
+   fields and their nested types, in order, because the stream is sequential and
+   the hash sits after all of them in an extra-fields section
+   (`accounts_lt_hash: Option<SerdeAccountsLtHash>`, which a 5.0 snapshot always
+   populates — the loader does `.expect("snapshot must have accounts_lt_hash")`).
+
+   Under [route 2](storage-integration-route.md) that work is unnecessary: the
+   follower *is* a forked Agave, so Agave parses its own snapshots. The
+   comparison only needs the recorded hash printed out, and `Bank` keeps
+   `accounts_lt_hash` private with no public accessor — a one-line read-only
+   accessor in the fork, which is what the fork is for.
 4. **No archive reading.** The snapshot must already be extracted;
    `.tar.zst` is not streamed.
 5. **No incremental snapshots.** A full snapshot only.
