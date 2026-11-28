@@ -251,10 +251,17 @@ fn main() {
         s.probe_limit_hit,
     );
 
-    // Extrapolate the design's headline figure.
-    let per_entry = idx.memory_bytes() as f64 / idx.capacity() as f64;
+    // Extrapolate the design's headline figure, the way with_capacity actually
+    // sizes: active x 2 for the 50% target, rounded up to a power of two
+    // because the probe arithmetic uses a mask. Reporting the un-rounded
+    // number would understate it by the rounding, which is exactly the error
+    // the design note made in the other direction.
+    let active = 50_000_000usize;
+    let slots = (active * 2).next_power_of_two();
     println!(
-        "index memory at 50M active accounts, same load factor: {:.0} MB",
-        per_entry * 50e6 / (N as f64 / idx.capacity() as f64) / 1e6
+        "index memory at {}M active accounts: {} slots x 8 B = {:.2} GB",
+        active / 1_000_000,
+        slots,
+        (slots * 8) as f64 / 1e9
     );
 }
