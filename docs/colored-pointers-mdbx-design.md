@@ -92,7 +92,12 @@ One 8-byte slot per **RAM-resident** account (not per account on chain). Account
 
 - Open-addressing table, bucket chosen by pubkey hash. On a fingerprint match, compare the full key in the record.
 - Pointer bits are masked before dereferencing; Intel LAM or ARM top-byte-ignore are optional speedups, not requirements.
-- Size: 8 B × active accounts. 50M active accounts ≈ 400 MB.
+- Size: 8 B × active accounts. 50M active accounts ≈ 400 MB. **Measured
+  correction:** open addressing cannot run at 100% load, and the implementation
+  targets ~70% and rounds to a power of two, so 50M active accounts means 2^27
+  slots and about **1.07 GB**, not 400 MB. Still small against the ~100 GB an
+  Agave accounts index would take, but the naive figure is half the real one.
+  See [../crates/colored-index](../crates/colored-index).
 - Updates to an entry are single 64-bit atomic writes (CAS), so readers never see a torn entry.
 
 ## MDBX layout

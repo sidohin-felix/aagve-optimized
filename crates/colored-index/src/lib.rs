@@ -36,6 +36,67 @@
 //! record store's problem to solve (epoch-based reclamation, or not evicting
 //! while readers are live). [`ColoredIndex::evict`] returns the freed slots
 //! rather than freeing them, so the caller controls that.
+//!
+//! # Measured
+//!
+//! `cargo run --release --example throughput -p colored-index`, on 8
+//! homogeneous AMD EPYC-Genoa cores, 2M accounts in a 4.2M-slot table
+//! (33.6 MB):
+//!
+//! | | |
+//! | --- | --- |
+//! | Entry size | 8 bytes/slot, as designed |
+//! | Lookup, hit, 1 thread | 19.2M op/s (52 ns) against a lock-free store |
+//! | Lookup, hit, 8 threads | 15.5M op/s aggregate |
+//! | Insert | 18.7M op/s |
+//! | Evict | 64.9M op/s |
+//! | `take_dirty`, 4.2M slots | 17.7 ms (≈237M slots/s scanned) |
+//! | `take_dirty`, nothing dirty | 0 ms — early return on the counter |
+//! | `compact`, 1.8M entries | 213 ms |
+//! | Fingerprint false positives | 0.033% of full-key compares |
+//!
+//! Two things that reading matters for:
+//!
+//! * **Lookups plateau rather than scale.** 19.2M → 15.5M op/s going from one
+//!   thread to eight is not contention; it is random access over a 34 MB table
+//!   plus the record store saturating memory bandwidth. For context, mainnet
+//!   needs on the order of 10k account loads per second, so there is roughly
+//!   three orders of magnitude of headroom. This is not the bottleneck.
+//! * **The test store's lock costs about half the throughput** at concurrency
+//!   (15.5M lock-free vs 7.1M through [`SlabStore`]'s `RwLock` at 8 threads),
+//!   which is the measured reason the production record store must not take
+//!   one.
+//!
+//! # What is not production grade yet
+//!
+//! Being specific, because the gaps matter more than the parts that work:
+//!
+//! * **No growth.** [`ColoredIndex::with_capacity`] is fixed for the life of
+//!   the index. When the active set outgrows it, inserts fail with
+//!   [`InsertError::TableFull`] and stay failing. Either size it for the
+//!   largest active set the node will hold, or a resize path has to be added.
+//! * **No production record store.** [`SlabStore`] exists for tests and the
+//!   benchmark and takes a lock per access. A real one needs a pre-allocated
+//!   slab handing out references without locking, which needs `unsafe` and a
+//!   reclamation scheme so a slot cannot be freed under a live reader. Nobody
+//!   has written it; the 48-bit slot is the interface where it plugs in.
+//! * **The table-wide operations are O(capacity), not O(work).**
+//!   `take_dirty`, [`ColoredIndex::sweep_clear_referenced`] and
+//!   [`ColoredIndex::compact`] all scan every slot. Extrapolating the measured
+//!   237M slots/s: at 50M active accounts the table is ~134M slots, so
+//!   `take_dirty` costs around 0.6 s. That is fine against a 150-slot flush
+//!   interval (≈60 s) and far too slow to run every slot. Flushing per slot at
+//!   that scale needs a maintained dirty list instead of a scan.
+//! * **Compaction needs the index quiesced.** It takes `&mut self` because
+//!   entries move. 213 ms for 1.8M entries extrapolates to several seconds at
+//!   50M, so it belongs between flushes, not on the replay path.
+//! * **Nothing is persisted.** A restart rebuilds the index from the store.
+//! * **Index memory is about double the naive figure.** The design note puts
+//!   50M active accounts at ~400 MB, which is 8 bytes × 50M at 100% load. Open
+//!   addressing cannot run at 100%; `with_capacity` targets ~70% and rounds up
+//!   to a power of two, so 50M accounts means 2^27 slots and about 1.07 GB.
+//!   Still small against the ~100 GB of RAM an Agave accounts index would
+//!   take, but not 400 MB.
 
 pub mod entry;
 
