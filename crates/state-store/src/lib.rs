@@ -737,8 +737,19 @@ impl StateStore {
     /// reason. Out-of-order input is not an error here — MDBX falls back to a
     /// normal insert — but it is much slower, so the count of out-of-order
     /// keys is returned.
+    /// `slot` is the slot the loaded state corresponds to, and is recorded as
+    /// the checkpoint in the same transaction as the records.
+    ///
+    /// It is a parameter rather than something a later `flush` supplies
+    /// because `bulk_load` **commits state**: it writes straight to MDBX
+    /// without marking the index dirty, so a following `flush` finds nothing
+    /// to do and returns early without advancing the checkpoint. A store that
+    /// held a bootstrapped state but reported no checkpoint would leave replay
+    /// with no idea where to resume — which is exactly what happened before
+    /// this took a slot.
     pub fn bulk_load(
         &mut self,
+        slot: u64,
         records: impl IntoIterator<Item = AccountRecord>,
     ) -> Result<BulkLoadReport, StoreError> {
         let txn = self.db.begin_rw_txn()?;
@@ -795,6 +806,14 @@ impl StateStore {
                 &meta,
                 META_LT_HASH,
                 accounts_lt_hash::encode(&new_total),
+                WriteFlags::UPSERT,
+            )?;
+            // The records, the hash and the slot they belong to, in one
+            // transaction, exactly as `flush` does it.
+            txn.put(
+                &meta,
+                META_CHECKPOINT_SLOT,
+                slot.to_le_bytes(),
                 WriteFlags::UPSERT,
             )?;
         }

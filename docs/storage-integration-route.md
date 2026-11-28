@@ -152,5 +152,10 @@ That requires, in order:
 4. Replay, and then the comparison that makes all of it mean something: our
    hash against the bank's.
 
-Step 4 is the first point at which this project can claim to be *correct*
-rather than merely self-consistent.
+Step 4's *algorithm* half is already done, and earlier than this plan assumed:
+the hash this repo computes over a real validator's snapshot equals the hash
+that validator recorded, so the hash function and the account input are
+confirmed correct rather than merely self-consistent — see
+[accounts-lattice-hash.md](accounts-lattice-hash.md). What step 4 still has to
+show is that *replay* keeps it correct slot by slot, which is the part that
+needs the fork running.

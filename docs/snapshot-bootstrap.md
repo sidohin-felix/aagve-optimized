@@ -139,16 +139,23 @@ recomputed from that before anyone extrapolates it.
 
 ## What is not done
 
-1. **This has never been run against a real mainnet snapshot.** It is verified
-   against bytes Agave wrote, which establishes the format, and says nothing
-   about scale, about files hundreds of megabytes long, or about the real
-   account population. That is the next thing to do, and it needs a snapshot
-   download.
-2. **Only AppendVec is read.** Agave 5.0 defaults to a different on-disk format,
-   `Split`, which stores metadata and data in separate files. Mainnet's
-   validators still write AppendVec, so that is what a snapshot of the live
-   cluster contains — but a snapshot produced by the 5.0 line needs a Split
-   reader, and there isn't one here.
+1. **It has not been run against a *mainnet* snapshot.** It has now been run
+   against a real one: a `solana-test-validator 5.0.0-alpha.1` single-node
+   cluster's snapshot, whose recorded accounts lattice hash this repo
+   reproduces exactly (see `tests/real_snapshot.rs` and
+   [accounts-lattice-hash.md](accounts-lattice-hash.md)). What is still
+   untested is scale — 349 accounts rather than hundreds of millions, and
+   storage files of 1.5 MB rather than hundreds of megabytes.
+2. ~~**Only AppendVec is read.**~~ **No Split reader is needed for bootstrap.**
+   Agave 5.0 defaults to `Split` for its *live* storage, but snapshot archives
+   are always AppendVec: `snapshots/src/archive.rs` builds each entry through
+   `AccountStorageReader`, which writes its output with
+   `AppendVecAccountWriter` and sizes it with `AppendVec::calculate_stored_size`
+   — it converts on the way into the archive. Confirmed empirically too: the
+   fixture cluster ran with the default Split live format and its archive
+   contains AppendVec records. A Split reader would only be needed to read a
+   running validator's storage directory directly, which a bootstrap does not
+   do.
 3. **The bank is not parsed**, so nothing reads its fields — slot, blockhash,
    epoch, fee rate, or the recorded accounts lattice hash. That last one is
    what would let this repo finally *compare* its hash against a real validator's

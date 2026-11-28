@@ -144,17 +144,49 @@ ratio is 76x and it saves more. Either way the per-slot cost is not a problem,
 and the rescan is a bootstrap-time cost that parallelises trivially — mixing
 commutes, so threads can hash into independent totals and sum them at the end.
 
-## What this does *not* yet establish
+## Checked against a real validator
 
-The oracle exists. It has nothing to compare against yet.
+The hash this repo computes over a whole real state **equals the hash Agave
+recorded for that state.**
 
-- **Nothing fetches the cluster's hash.** Agave carries it on the bank, and
-  comparing means either reading it from a replayed bank or getting it over RPC.
-  Until then, the hash here is verified self-consistent and verified to use
-  Agave's algorithm, but has never been checked against mainnet.
-- **The store has no mainnet state.** There is still no bootstrap from an Agave
-  snapshot, so the hash is over whatever this repo's tests put in. A correct
-  hash of the wrong state is still the wrong answer.
+`crates/snapshot-reader/tests/real_snapshot.rs` reads a snapshot produced by
+`solana-test-validator 5.0.0-alpha.1 (src:00350cc5)` running a real
+single-node cluster through its real snapshot pipeline — 349 accounts, 21 of
+them executable, the largest 495 KiB — and computes
+`8TY3tBraFekzjPnXdEXyL7hXckRa9n5xY43z46sctcoH`.
+
+That is the archive's own filename. Agave is not decorating it:
+
+```rust
+// snapshots/src/snapshot_hash.rs
+impl SnapshotHash {
+    pub fn new(accounts_lt_hash_checksum: AccountsLtHashChecksum) -> Self {
+        Self(Hash::new_from_array(accounts_lt_hash_checksum.0))
+    }
+}
+// snapshots/src/snapshot_package.rs:50
+let hash = SnapshotHash::new(bank_fields_to_serialize.accounts_lt_hash.0.checksum());
+```
+
+So the filename carries the base58 of the bank's accounts-lattice-hash
+checksum, and the comparison needs nothing read out of the bank file at all.
+Three tests pin it: the hash from a bare scan of the account files, the hash
+the store holds after a sorted load, and the hash after a streaming load — all
+three must equal the validator's.
+
+This is the step from *self-consistent* to *correct*: the per-account input was
+already pinned to Agave's known-answer vector and the incremental total to a
+rescan, but neither showed that the total over a real state agrees with Agave.
+
+## What this still does *not* establish
+
+- **Scale and population.** 349 accounts from a fresh cluster is not 500
+  million from the live chain. The algorithm is confirmed; the question of
+  whether it stays correct and affordable over mainnet's account population is
+  not.
+- **Live divergence detection.** Matching a snapshot's recorded hash is not the
+  same as tracking the cluster slot by slot and noticing the moment a replay
+  diverges. That needs the replay loop.
 - **The accounts lattice hash is not the bank hash.** It is one input to it. A
   follower that wants to verify a block needs the rest of what the bank hashes.
 - **Epoch-boundary state is not maintained.** Sysvars updated per slot, and

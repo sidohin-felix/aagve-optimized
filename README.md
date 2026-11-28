@@ -28,7 +28,7 @@ accounts-index rework is worth it.
 | [docs/colored-pointers-measurements.md](docs/colored-pointers-measurements.md) | Measured numbers, and which design claims survived |
 | [crates/state-store](crates/state-store) | The account store: colored-pointer index + record slab over MDBX |
 | [crates/svm-runtime](crates/svm-runtime) | Serves accounts from the store to the Solana VM, and executes transactions against it |
-| [crates/accounts-lt-hash](crates/accounts-lt-hash) | The accounts lattice hash: the state's correctness oracle, bit-identical to Agave's |
+| [crates/accounts-lt-hash](crates/accounts-lt-hash) | The accounts lattice hash: the state's correctness oracle, verified equal to a real validator's recorded hash |
 | [crates/snapshot-reader](crates/snapshot-reader) | Reads account state out of an Agave snapshot and loads it into the store |
 | [docs/snapshot-bootstrap.md](docs/snapshot-bootstrap.md) | The snapshot format, how the reader is verified, what a load costs, and what is missing |
 | [docs/storage-integration-route.md](docs/storage-integration-route.md) | Measured comparison of the two ways the store reaches a node, and the recommendation |

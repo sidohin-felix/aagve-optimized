@@ -316,7 +316,7 @@ fn bulk_load_appends_when_sorted_and_says_so_when_not() {
 
     let mut sorted: Vec<AccountRecord> = (0..500u64).map(|n| record(n, n + 1)).collect();
     sorted.sort_by_key(|r| r.key);
-    let report = store.bulk_load(sorted.clone()).expect("bulk load");
+    let report = store.bulk_load(7, sorted.clone()).expect("bulk load");
     assert_eq!(report.loaded, 500);
     assert_eq!(
         report.out_of_order, 0,
@@ -333,7 +333,7 @@ fn bulk_load_appends_when_sorted_and_says_so_when_not() {
     let dir2 = TempStore::new("bulk-unsorted");
     let mut store2 = StateStore::open(dir2.path(), small()).expect("opens");
     let unsorted: Vec<AccountRecord> = (0..100u64).rev().map(|n| record(n + 10_000, 1)).collect();
-    let report = store2.bulk_load(unsorted).expect("bulk load");
+    let report = store2.bulk_load(7, unsorted).expect("bulk load");
     assert_eq!(report.loaded, 100);
     assert!(
         report.out_of_order > 0,
@@ -681,7 +681,7 @@ fn bulk_load_maintains_the_hash() {
 
     let mut sorted: Vec<AccountRecord> = (0..100u64).map(|n| record(n, 4_000 + n)).collect();
     sorted.sort_by_key(|r| r.key);
-    let report = store.bulk_load(sorted).expect("bulk load");
+    let report = store.bulk_load(11, sorted).expect("bulk load");
     assert_eq!(report.loaded, 100);
     assert_eq!(report.lt_hash_changes, 100);
     assert_eq!(
@@ -694,7 +694,7 @@ fn bulk_load_maintains_the_hash() {
     // the overwrite path, which must mix the old state out.
     let mut again: Vec<AccountRecord> = (0..30u64).map(|n| record(n, 9_000_000 + n)).collect();
     again.sort_by_key(|r| r.key);
-    store.bulk_load(again).expect("second bulk load");
+    store.bulk_load(12, again).expect("second bulk load");
     assert_eq!(
         *store.lt_hash(),
         store.recompute_lt_hash().expect("rescan"),
@@ -758,4 +758,34 @@ fn a_closed_account_is_still_absent_after_a_reopen() {
     let store = StateStore::open(dir.path(), small()).expect("reopens");
     assert!(store.get(&key(1)).unwrap().is_none(), "closed stays closed");
     assert!(store.get(&key(2)).unwrap().is_some(), "the other survives");
+}
+
+/// `bulk_load` commits state, so it must record the slot that state belongs
+/// to. It writes straight to MDBX without marking the index dirty, so a
+/// following `flush` finds nothing to do and returns early — meaning a
+/// bootstrapped store used to report no checkpoint at all, leaving replay with
+/// nowhere to resume from.
+#[test]
+fn bulk_load_records_the_checkpoint_it_loaded() {
+    let dir = TempStore::new("bulk-checkpoint");
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        assert_eq!(store.checkpoint().unwrap(), None);
+
+        let mut records: Vec<AccountRecord> = (0..40u64).map(|n| record(n, 500 + n)).collect();
+        records.sort_by_key(|r| r.key);
+        store.bulk_load(4_242, records).expect("bulk load");
+
+        assert_eq!(
+            store.checkpoint().unwrap().map(|c| c.slot),
+            Some(4_242),
+            "the slot must be persisted by bulk_load itself"
+        );
+        // A flush with nothing dirty must not disturb it.
+        store.flush(4_242).expect("flush");
+        assert_eq!(store.checkpoint().unwrap().map(|c| c.slot), Some(4_242));
+    }
+    let store = StateStore::open(dir.path(), small()).expect("reopens");
+    assert_eq!(store.checkpoint().unwrap().map(|c| c.slot), Some(4_242));
+    assert_eq!(*store.lt_hash(), store.recompute_lt_hash().expect("rescan"));
 }

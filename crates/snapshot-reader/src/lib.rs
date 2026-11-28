@@ -305,8 +305,11 @@ impl Loader {
         }
         drop(all);
 
-        let loaded = store.bulk_load(winners)?;
+        let loaded = store.bulk_load(report.highest_slot, winners)?;
         debug_assert_eq!(loaded.out_of_order, 0, "the input was sorted by key");
+        // bulk_load has already committed the records, the hash and the
+        // checkpoint. The flush is here only to settle anything the index
+        // still holds, and is a no-op in the usual case.
         store.flush(report.highest_slot)?;
         store.maintain();
         report.flushes = 1;

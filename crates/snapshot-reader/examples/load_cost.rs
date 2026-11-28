@@ -140,7 +140,7 @@ fn main() {
         records.sort_by_key(|r| r.key);
 
         let t = Instant::now();
-        let report = store.bulk_load(records).expect("bulk load");
+        let report = store.bulk_load(n, records).expect("bulk load");
         let secs = t.elapsed().as_secs_f64();
         let bytes = store_bytes(dir.path());
         assert_eq!(report.out_of_order, 0, "the input was sorted");

@@ -14,3 +14,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Only to unpack the checked-in real snapshot archive in a test. Archive
+# reading is not a library feature; see docs/snapshot-bootstrap.md.
+tar = "0.4"
+zstd = "0.13"
