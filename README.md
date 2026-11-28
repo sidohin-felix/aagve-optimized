@@ -216,6 +216,16 @@ Rather than ship near-duplicate config files, here are the fields to change:
 
 ### `validator`
 
+The fields that decide whether the node starts at all:
+
+| Field | Why it matters |
+| --- | --- |
+| `identity` | Path to a keypair. Required even though a follower never votes; generate one with `solana-keygen new -o`. |
+| `ledger`, `accounts`, `snapshots` | Where state goes. Put `accounts` on the fastest NVMe you have. |
+| `entrypoints` | **Without at least one the node cannot find mainnet.** |
+| `expected_genesis_hash` | Refuses to start against the wrong cluster. Mainnet: `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`. |
+| `known_validators` + `only_known_rpc` | Who to fetch genesis and the first snapshot from. Without this the node bootstraps its entire state from whichever stranger answers first. |
+
 Flags were checked against Agave `27e36ed`, and two traps are encoded in the
 types rather than left as comments: `--limit-ledger-size` has been renamed, so
 only `limit_blockstore_size` exists; and Agave *ignores*

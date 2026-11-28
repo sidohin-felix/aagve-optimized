@@ -1,6 +1,5 @@
 {
   "libpath": "/opt/solana/lib/libzmq_transfers.so",
-
   "plugin": {
     "endpoint": "tcp://127.0.0.1:5556",
     "wire_format": "msgpack",
@@ -20,7 +19,6 @@
     "max_pending_messages_per_bank": 200000,
     "stats_every_slots": 1000
   },
-
   "subscriber": {
     "endpoint": null,
     "wire_format": null,
@@ -33,11 +31,27 @@
     "limit": null,
     "quiet": false
   },
-
   "validator": {
     "binary": "agave-validator",
     "identity": "/home/solana/validator-keypair.json",
     "ledger": "/mnt/ledger",
+    "entrypoints": [
+      "entrypoint.mainnet-beta.solana.com:8001",
+      "entrypoint2.mainnet-beta.solana.com:8001",
+      "entrypoint3.mainnet-beta.solana.com:8001",
+      "entrypoint4.mainnet-beta.solana.com:8001",
+      "entrypoint5.mainnet-beta.solana.com:8001"
+    ],
+    "expected_genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    "known_validators": [
+      "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
+      "GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ",
+      "DE1bawNcRJB9rVm3buyMVfr8mBEoyyu73NBovf2oXJsJ",
+      "CakcnaRDHka2gXyfbEd2d3xsvkJkqsLw2akB3zsN1D2S"
+    ],
+    "only_known_rpc": true,
+    "dynamic_port_range": "8000-8020",
+    "wal_recovery_mode": "skip_any_corrupted_record",
     "accounts": "/mnt/accounts",
     "snapshots": "/mnt/snapshots",
     "log": "/mnt/log/agave-validator.log",
@@ -59,7 +73,6 @@
     "follower_no_serve_repair": false,
     "extra_args": []
   },
-
   "mdbx_bench": {
     "accounts": 1000000,
     "flush_batch": 50235,
@@ -69,7 +82,6 @@
     "dir": null,
     "keep": false
   },
-
   "churn": {
     "rpc": "https://api.mainnet-beta.solana.com",
     "blocks": 150,

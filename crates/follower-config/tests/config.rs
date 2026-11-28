@@ -318,3 +318,107 @@ fn the_shipped_config_is_valid_and_produces_a_runnable_command() {
         "a follower never votes"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Joining the cluster
+// ---------------------------------------------------------------------------
+
+/// Mainnet's genesis hash, which doubles as a convenient valid base58 pubkey.
+const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+
+#[test]
+fn the_cluster_flags_a_node_needs_to_join_are_emitted() {
+    let doc = load(&format!(
+        r#"{{
+            "libpath": "x.so",
+            "validator": {{
+                "entrypoints": [
+                    "entrypoint.mainnet-beta.solana.com:8001",
+                    "entrypoint2.mainnet-beta.solana.com:8001"
+                ],
+                "expected_genesis_hash": "{MAINNET_GENESIS}",
+                "known_validators": ["{USDC}"],
+                "only_known_rpc": true,
+                "dynamic_port_range": "8000-8020",
+                "wal_recovery_mode": "skip_any_corrupted_record"
+            }}
+        }}"#
+    ))
+    .expect("parses");
+
+    let args = doc.validator_args();
+    let joined = args.join(" ");
+    for expected in [
+        "--entrypoint entrypoint.mainnet-beta.solana.com:8001",
+        "--entrypoint entrypoint2.mainnet-beta.solana.com:8001",
+        &format!("--expected-genesis-hash {MAINNET_GENESIS}"),
+        &format!("--known-validator {USDC}"),
+        "--only-known-rpc",
+        "--dynamic-port-range 8000-8020",
+        "--wal-recovery-mode skip_any_corrupted_record",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "missing {expected:?} in: {joined}"
+        );
+    }
+    // Both entrypoints, as separate repeated flags.
+    assert_eq!(
+        args.iter().filter(|a| *a == "--entrypoint").count(),
+        2,
+        "each entrypoint needs its own flag"
+    );
+}
+
+#[test]
+fn an_entrypoint_without_a_port_is_an_error() {
+    // Agave validates these with is_host_port and fails at startup with a
+    // vaguer message; catch the common mistake here instead.
+    let err = load(
+        r#"{ "libpath": "x.so",
+             "validator": { "entrypoints": ["entrypoint.mainnet-beta.solana.com"] } }"#,
+    )
+    .expect_err("must reject");
+    assert!(err.to_string().contains("host:port"), "{err}");
+
+    assert!(load(
+        r#"{ "libpath": "x.so",
+             "validator": { "entrypoints": ["entrypoint.mainnet-beta.solana.com:8001"] } }"#
+    )
+    .is_ok());
+}
+
+#[test]
+fn only_known_rpc_without_known_validators_is_an_error() {
+    // Otherwise there is nobody to fetch genesis and snapshots from, and the
+    // node bootstraps from nowhere.
+    let err = load(r#"{ "libpath": "x.so", "validator": { "only_known_rpc": true } }"#)
+        .expect_err("must reject");
+    assert!(err.to_string().contains("known_validators"), "{err}");
+}
+
+#[test]
+fn a_mistyped_genesis_hash_is_an_error() {
+    // Getting this wrong means refusing to start against the right cluster, or
+    // worse, not refusing against the wrong one.
+    let err = load(r#"{ "libpath": "x.so", "validator": { "expected_genesis_hash": "mainnet" } }"#)
+        .expect_err("must reject");
+    assert!(err.to_string().contains("base58"), "{err}");
+}
+
+#[test]
+fn the_shipped_config_can_actually_join_mainnet() {
+    // The whole point of a sample config: it has to be runnable. A config with
+    // no entrypoint cannot find the cluster at all.
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    let doc = Document::load(root.join("config.json")).expect("shipped config is valid");
+    assert!(
+        !doc.validator.entrypoints.is_empty(),
+        "the shipped config must name at least one gossip entrypoint"
+    );
+    assert_eq!(
+        doc.validator.expected_genesis_hash.as_deref(),
+        Some(MAINNET_GENESIS),
+        "and pin the cluster it expects"
+    );
+}

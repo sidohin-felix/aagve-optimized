@@ -49,6 +49,34 @@ pub struct ValidatorConfig {
 
     pub identity: Option<String>,
     pub ledger: Option<String>,
+
+    /// Gossip entrypoints to join the cluster through. **Without at least one
+    /// of these the node cannot find mainnet**, so a real config always sets
+    /// them; they are left empty by default only because a local test cluster
+    /// legitimately has none.
+    #[serde(default)]
+    pub entrypoints: Vec<String>,
+
+    /// Refuse to start against the wrong cluster. Mainnet's is
+    /// `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`.
+    pub expected_genesis_hash: Option<String>,
+
+    /// Identities to trust for the genesis and snapshot download, and for
+    /// gossip sanity. With `only_known_rpc` this is what stops the node
+    /// bootstrapping its entire state from a stranger.
+    #[serde(default)]
+    pub known_validators: Vec<String>,
+
+    /// Only fetch the genesis block and snapshots from `known_validators`.
+    #[serde(default)]
+    pub only_known_rpc: bool,
+
+    /// e.g. `8000-8020`. Agave needs a contiguous range it can bind.
+    pub dynamic_port_range: Option<String>,
+
+    /// e.g. `skip_any_corrupted_record`, which lets the node recover from an
+    /// unclean shutdown instead of refusing to open the blockstore.
+    pub wal_recovery_mode: Option<String>,
     pub accounts: Option<String>,
     pub snapshots: Option<String>,
     pub log: Option<String>,
@@ -133,6 +161,31 @@ impl ValidatorConfig {
         for id in &self.gossip_validators {
             check_pubkey("validator.gossip_validators entry", id)?;
         }
+        for id in &self.known_validators {
+            check_pubkey("validator.known_validators entry", id)?;
+        }
+        if let Some(hash) = &self.expected_genesis_hash {
+            check_pubkey("validator.expected_genesis_hash", hash)?;
+        }
+        for entrypoint in &self.entrypoints {
+            // Agave validates these with `is_host_port`; catch the obvious
+            // mistake of omitting the port, which otherwise fails at startup
+            // with a less specific message.
+            let port_ok = entrypoint
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            if !port_ok {
+                return Err(ConfigError::Invalid(format!(
+                    "validator.entrypoints entry {entrypoint:?} must be host:port"
+                )));
+            }
+        }
+        if self.only_known_rpc && self.known_validators.is_empty() {
+            return Err(ConfigError::Invalid(
+                "validator.only_known_rpc requires validator.known_validators; otherwise there                  is nobody to fetch genesis and snapshots from"
+                    .into(),
+            ));
+        }
         if self.follower_no_serve_repair && !self.follower {
             return Err(ConfigError::Invalid(
                 "validator.follower_no_serve_repair requires validator.follower".into(),
@@ -164,6 +217,12 @@ impl ValidatorConfig {
         opt("--accounts", self.accounts.clone());
         opt("--snapshots", self.snapshots.clone());
         opt("--log", self.log.clone());
+        opt(
+            "--expected-genesis-hash",
+            self.expected_genesis_hash.clone(),
+        );
+        opt("--dynamic-port-range", self.dynamic_port_range.clone());
+        opt("--wal-recovery-mode", self.wal_recovery_mode.clone());
         opt("--rpc-bind-address", self.rpc_bind_address.clone());
         opt("--rpc-port", self.rpc_port.map(|v| v.to_string()));
         opt("--accounts-index-limit", self.accounts_index_limit.clone());
@@ -203,6 +262,7 @@ impl ValidatorConfig {
         for flag in [
             (self.no_voting, "--no-voting"),
             (self.private_rpc, "--private-rpc"),
+            (self.only_known_rpc, "--only-known-rpc"),
             (self.no_incremental_snapshots, "--no-incremental-snapshots"),
             (self.follower, "--follower"),
             (self.follower_no_serve_repair, "--follower-no-serve-repair"),
@@ -213,6 +273,15 @@ impl ValidatorConfig {
             args.push(flag.to_string());
         }
 
+        // Repeated flags.
+        for entrypoint in &self.entrypoints {
+            args.push("--entrypoint".to_string());
+            args.push(entrypoint.clone());
+        }
+        for id in &self.known_validators {
+            args.push("--known-validator".to_string());
+            args.push(id.clone());
+        }
         for id in &self.gossip_validators {
             args.push("--gossip-validator".to_string());
             args.push(id.clone());
