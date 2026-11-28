@@ -17,7 +17,7 @@
 //! of the 1-thread figure for that reason alone, with no contention involved.
 //! Run it on homogeneous cores before concluding anything about scaling.
 
-use colored_index::{ColoredIndex, KeyStore, Lookup, Pubkey, SlabStore};
+use colored_index::{AccountRecord, ColoredIndex, Lookup, Pubkey, RecordSlab, SlabStore};
 use std::{
     sync::{Arc, Barrier},
     time::Instant,
@@ -33,22 +33,6 @@ fn key(n: u64) -> Pubkey {
     k[8..16].copy_from_slice(&h.rotate_left(17).to_le_bytes());
     k[16..24].copy_from_slice(&n.to_le_bytes());
     k
-}
-
-/// A record store that takes no locks at all: keys are written once before any
-/// lookup happens and never move.
-///
-/// `SlabStore` takes an `RwLock` on every record fetch, which is the thing the
-/// crate docs say a production store must not do. Running the same concurrent
-/// benchmark against both separates the index's own scaling from the store's,
-/// which is the difference between claiming lookups are lock-free and showing
-/// it.
-struct FrozenStore(Vec<Pubkey>);
-
-impl KeyStore for FrozenStore {
-    fn key_at(&self, arena_slot: u64) -> Option<Pubkey> {
-        self.0.get(arena_slot as usize).copied()
-    }
 }
 
 fn rate(label: &str, ops: u64, secs: f64) {
@@ -141,15 +125,25 @@ fn main() {
     // ---- concurrent lookups, lock-free store ------------------------------
     // Same index, same keys, a store that cannot contend. If this scales and
     // the SlabStore run did not, the lock was the ceiling, not the index.
-    let frozen = {
-        let mut v = vec![[0u8; 32]; slots.iter().copied().max().unwrap_or(0) as usize + 1];
-        for (k, s) in keys.iter().zip(&slots) {
-            v[*s as usize] = *k;
-        }
-        FrozenStore(v)
-    };
+    // The production store: reads take no locks at all.
+    let real = RecordSlab::<AccountRecord>::with_capacity(N as usize + 16);
+    let real_idx = ColoredIndex::with_capacity(N as usize);
+    for (n, k) in keys.iter().enumerate() {
+        let slot = real
+            .insert(AccountRecord::empty(*k, n as u64))
+            .expect("slab sized for N");
+        real_idx
+            .insert_resident(k, u64::from(slot), &real)
+            .expect("index sized for N");
+    }
+    // Warm the referenced bits so lookups take the no-write path.
+    for k in keys.iter() {
+        let _ = real_idx.lookup(k, &real);
+    }
+    let frozen = real;
+    let idx_lf = real_idx;
     for threads in [1usize, 4, 8] {
-        let idx = Arc::new(&idx);
+        let idx = Arc::new(&idx_lf);
         let frozen = Arc::new(&frozen);
         let keys = Arc::new(&keys);
         let barrier = Arc::new(Barrier::new(threads));
@@ -172,7 +166,7 @@ fn main() {
             }
         });
         rate(
-            &format!("lookup (hit), {threads} threads, lock-free store"),
+            &format!("lookup (hit), {threads} threads, RecordSlab"),
             per * threads as u64,
             t.elapsed().as_secs_f64(),
         );
@@ -238,6 +232,13 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e3
     );
     assert_eq!(report.failed, 0);
+
+    println!(
+        "\nRecordSlab: {} records, {:.1} MB of slot array, {} pending",
+        frozen.len(),
+        frozen.memory_bytes() as f64 / 1e6,
+        frozen.pending_len()
+    );
 
     let s = idx.stats.snapshot();
     println!(

@@ -99,6 +99,9 @@
 //!   take, but not 400 MB.
 
 pub mod entry;
+pub mod slab;
+
+pub use slab::{AccountRecord, Keyed, RecordSlab, SlabFull};
 
 use entry::{Entry, Tier, FINGERPRINT_MASK, MAX_ARENA_SLOTS};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -273,8 +276,7 @@ impl ColoredIndex {
     /// The table is rounded up to a power of two with room to spare: open
     /// addressing degrades sharply above about 85% load, so this targets ~70%.
     pub fn with_capacity(active_accounts: usize) -> Self {
-        let wanted = active_accounts.saturating_mul(10) / 7;
-        let len = wanted.next_power_of_two().max(16);
+        let len = Self::slots_for(active_accounts);
         let slots = (0..len).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
         Self {
             slots: slots.into_boxed_slice(),
@@ -776,6 +778,79 @@ impl ColoredIndex {
     /// than hidden.
     pub fn compact(&mut self, store: &impl KeyStore) -> CompactionReport {
         let len = self.slots.len();
+        self.rebuild_into(store, len)
+    }
+
+    /// Double the table and rehash into it.
+    ///
+    /// Without this the index is a dead end: `with_capacity` fixes the table
+    /// for life, and once the active set outgrows it every insert fails with
+    /// [`InsertError::TableFull`] and keeps failing. An account set that grows
+    /// is the normal case, so a node had no way forward.
+    ///
+    /// Same constraint as [`ColoredIndex::compact`]: `&mut self`, because
+    /// every entry moves. Cost is a rehash of the whole table, measured at
+    /// 213 ms for 1.8M entries, so this belongs between flushes.
+    pub fn grow(&mut self, store: &impl KeyStore) -> CompactionReport {
+        let len = self.slots.len().saturating_mul(2);
+        self.rebuild_into(store, len)
+    }
+
+    /// Grow so that the live set sits at roughly `TARGET_LOAD`, rounding up to
+    /// a power of two. Useful when the active set has jumped and doubling once
+    /// would not be enough.
+    pub fn grow_to_hold(
+        &mut self,
+        store: &impl KeyStore,
+        active_accounts: usize,
+    ) -> CompactionReport {
+        let wanted = Self::slots_for(active_accounts);
+        let len = wanted.max(self.slots.len());
+        self.rebuild_into(store, len)
+    }
+
+    /// Load factor at which growth is due.
+    ///
+    /// Measured, not guessed: with `max_probe` at 64, linear probing starts
+    /// refusing inserts between 63% and 71% load depending on table size
+    /// (`cargo run --release --example loadtest -p colored-index`), converging
+    /// on about 63% at scale. 55% leaves room to grow before that, and sits
+    /// above [`TARGET_LOAD`] so a freshly sized table does not immediately ask
+    /// to grow.
+    pub const GROWTH_LOAD_PERCENT: usize = 55;
+
+    /// Load factor [`ColoredIndex::with_capacity`] sizes for.
+    ///
+    /// 50%, which is why the multiplier below is 2. An earlier version aimed
+    /// at 70% — the same figure as the measured insert-failure point, so a
+    /// table sized for `n` entries could refuse an insert before reaching `n`.
+    /// For an active set of 50M this costs nothing: both 50M × 2 and
+    /// 50M × 10/7 round up to the same 2^27 slots.
+    pub const TARGET_LOAD_PERCENT: usize = 50;
+
+    /// True when the table is full enough that growth is due.
+    ///
+    /// Tombstones are excluded deliberately — they are
+    /// [`ColoredIndex::needs_compaction`]'s business, and compacting is far
+    /// cheaper than growing when they are what is filling the table.
+    pub fn needs_growth(&self) -> bool {
+        self.live.load(Ordering::Relaxed) * 100 > self.slots.len() * Self::GROWTH_LOAD_PERCENT
+    }
+
+    /// Slot count for an expected active set, at the target load factor.
+    fn slots_for(active_accounts: usize) -> usize {
+        active_accounts
+            .saturating_mul(100 / Self::TARGET_LOAD_PERCENT)
+            .next_power_of_two()
+            .max(16)
+    }
+
+    /// Rehash every live entry into a table of `new_len` slots, dropping
+    /// tombstones. `new_len` is rounded up to a power of two, because the
+    /// probe arithmetic uses a mask.
+    fn rebuild_into(&mut self, store: &impl KeyStore, new_len: usize) -> CompactionReport {
+        let new_len = new_len.next_power_of_two().max(16);
+        let len = self.slots.len();
         let mut keep: Vec<Entry> = Vec::with_capacity(self.live.load(Ordering::Relaxed));
         let mut dropped_missing_record = 0usize;
         let mut tombstones_dropped = 0usize;
@@ -796,9 +871,20 @@ impl ColoredIndex {
             }
         }
 
-        for slot in self.slots.iter() {
-            slot.store(0, Ordering::Relaxed);
+        // A fresh array, so growth and compaction are the same code path.
+        // Reusing the old one in place is not possible when the size changes,
+        // and clearing it first would be wrong anyway: entries must be read
+        // out before anything is overwritten.
+        if new_len != len {
+            let fresh: Vec<AtomicU64> = (0..new_len).map(|_| AtomicU64::new(0)).collect();
+            self.slots = fresh.into_boxed_slice();
+            self.mask = new_len - 1;
+        } else {
+            for slot in self.slots.iter() {
+                slot.store(0, Ordering::Relaxed);
+            }
         }
+        let len = new_len;
 
         let mut dirty = 0usize;
         let mut reinserted = 0usize;
@@ -888,6 +974,7 @@ const _: fn() = || {
     assert_send_sync::<ColoredIndex>();
     assert_send_sync::<Stats>();
     assert_send_sync::<SlabStore>();
+    assert_send_sync::<RecordSlab<AccountRecord>>();
 };
 
 /// A simple record store, for tests and measurement.

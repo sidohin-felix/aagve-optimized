@@ -1,0 +1,292 @@
+//! A record store with lock-free reads.
+//!
+//! [`SlabStore`](crate::SlabStore) takes an `RwLock` on every record fetch,
+//! which measured at roughly half the lookup throughput across eight threads.
+//! This is the store that does not.
+//!
+//! # The invariant that makes it sound
+//!
+//! **A slot's contents are never mutated while any index entry can reach it.**
+//!
+//! That holds because of how the three operations are split:
+//!
+//! * [`RecordSlab::insert`] writes a slot that nothing references yet. A slot
+//!   is only handed out by the allocator, and the allocator only hands out
+//!   slots that are free — never ones a live entry points at.
+//! * [`RecordSlab::get`] hands out `&T` into a slot that is occupied. Because
+//!   of the first rule, nothing will write it while that reference lives.
+//! * [`RecordSlab::retire`] does **not** free anything. It records the slot as
+//!   pending. A reader that obtained the slot number just before the index
+//!   entry was removed may still be dereferencing it, so reusing it there
+//!   would be a use-after-free.
+//! * [`RecordSlab::reclaim`] takes `&mut self`, which is Rust's proof that no
+//!   `&T` into the slab exists anywhere. Only then do pending slots become
+//!   allocatable and their old values drop.
+//!
+//! That last step is the whole reason this is safe without hazard pointers or
+//! epoch counters: the borrow checker already provides the quiescence proof,
+//! and the index is built to be quiesced between flushes anyway — the same
+//! point where [`ColoredIndex::compact`](crate::ColoredIndex::compact) runs.
+//!
+//! # What it is not
+//!
+//! Capacity is fixed at construction. The slab pre-allocates, so growing means
+//! building a bigger one and moving records across; there is no incremental
+//! resize. Allocation takes a short lock on a shard of the free list, so
+//! inserting is not lock-free — only reading is, which is the operation that
+//! happens per account load rather than per cache miss.
+
+use crate::{KeyStore, Pubkey};
+use std::{
+    cell::UnsafeCell,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+};
+
+/// Anything the slab can hold. The key is what the index needs for its
+/// full-key compare, so a record has to be able to produce it.
+pub trait Keyed {
+    fn key(&self) -> Pubkey;
+}
+
+/// How many independent free lists. Allocation contends only within a shard,
+/// so this is the factor by which insert contention drops.
+const SHARDS: usize = 64;
+
+/// A fixed-capacity record store whose reads take no locks.
+pub struct RecordSlab<T> {
+    /// Slot 0 is never handed out: an all-zero index entry means "empty", so a
+    /// live entry can never legitimately point at slot 0.
+    slots: Box<[UnsafeCell<Option<T>>]>,
+    /// Freed-and-reclaimed slots, ready to hand out again. Sharded so
+    /// concurrent inserts do not serialise on one lock.
+    free: [Mutex<Vec<u32>>; SHARDS],
+    /// Slots retired since the last `reclaim`. Not allocatable yet: a reader
+    /// may still hold a reference into one.
+    pending: Mutex<Vec<u32>>,
+    /// Bump pointer for slots never used before.
+    next: AtomicUsize,
+    /// Occupied slots.
+    live: AtomicUsize,
+}
+
+// SAFETY: every `&self` method upholds the invariant documented at the top of
+// this module — a slot is written only while unreachable, and read only while
+// no writer can touch it. `UnsafeCell` is what makes the compiler ask; the
+// invariant is what makes the answer yes. `T: Send` is required because a
+// record allocated on one thread is dropped on another (in `reclaim`), and
+// `T: Sync` because `get` hands out `&T` to several threads at once.
+unsafe impl<T: Send + Sync> Sync for RecordSlab<T> {}
+unsafe impl<T: Send> Send for RecordSlab<T> {}
+
+/// Allocation failed because the slab is full.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SlabFull;
+
+impl<T> RecordSlab<T> {
+    /// Pre-allocate room for `capacity` records.
+    pub fn with_capacity(capacity: usize) -> Self {
+        // +1 so slot 0 can be burned and `capacity` records still fit.
+        let len = capacity.saturating_add(1);
+        let slots = (0..len)
+            .map(|_| UnsafeCell::new(None))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            free: std::array::from_fn(|_| Mutex::new(Vec::new())),
+            pending: Mutex::new(Vec::new()),
+            // Start at 1: slot 0 is reserved.
+            next: AtomicUsize::new(1),
+            live: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.slots.len().saturating_sub(1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Slots retired but not yet reclaimed.
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().map(|p| p.len()).unwrap_or(0)
+    }
+
+    /// Bytes of slot array, excluding whatever each record owns on the heap.
+    pub fn memory_bytes(&self) -> usize {
+        self.slots.len() * std::mem::size_of::<UnsafeCell<Option<T>>>()
+    }
+
+    fn shard_of(slot: u32) -> usize {
+        (slot as usize) % SHARDS
+    }
+
+    /// Store a record and return its slot.
+    ///
+    /// The slot is fresh or reclaimed, so nothing references it and writing is
+    /// safe.
+    pub fn insert(&self, value: T) -> Result<u32, SlabFull> {
+        let slot = self.take_free_slot()?;
+
+        // SAFETY: `slot` came from the bump pointer or a reclaimed free list,
+        // so no index entry points at it and no `&T` into it can exist. This
+        // is the only place a slot is written, and it writes exactly one slot,
+        // so concurrent writes to *other* slots do not alias this one.
+        unsafe {
+            *self.slots[slot as usize].get() = Some(value);
+        }
+        self.live.fetch_add(1, Ordering::Relaxed);
+        Ok(slot)
+    }
+
+    fn take_free_slot(&self) -> Result<u32, SlabFull> {
+        // Try the shards first; they hold slots already proven quiescent.
+        // Start from a different shard per call so threads spread out.
+        let start = self.next.load(Ordering::Relaxed) % SHARDS;
+        for k in 0..SHARDS {
+            let shard = (start + k) % SHARDS;
+            if let Ok(mut list) = self.free[shard].lock() {
+                if let Some(slot) = list.pop() {
+                    return Ok(slot);
+                }
+            }
+        }
+        // Otherwise take a never-used slot.
+        let slot = self.next.fetch_add(1, Ordering::Relaxed);
+        if slot >= self.slots.len() {
+            // Put the counter back so repeated failures do not overflow it.
+            self.next.fetch_sub(1, Ordering::Relaxed);
+            return Err(SlabFull);
+        }
+        u32::try_from(slot).map_err(|_| SlabFull)
+    }
+
+    /// Borrow the record in `slot`.
+    ///
+    /// Lock-free: one bounds check and one dereference.
+    pub fn get(&self, slot: u32) -> Option<&T> {
+        let cell = self.slots.get(slot as usize)?;
+        // SAFETY: by the module invariant, an occupied slot is not written
+        // while this reference lives. `insert` only writes unreferenced slots,
+        // and a slot cannot become unreferenced-and-reused without passing
+        // through `reclaim`, which requires `&mut self` and therefore cannot
+        // run while this `&self` borrow is alive.
+        unsafe { (*cell.get()).as_ref() }
+    }
+
+    /// Mark a slot as no longer referenced by the index.
+    ///
+    /// This does not free it. A reader may have read the slot number from an
+    /// index entry just before it was removed and still be dereferencing it,
+    /// so the slot only becomes allocatable at the next
+    /// [`RecordSlab::reclaim`].
+    pub fn retire(&self, slot: u32) {
+        if slot == 0 || slot as usize >= self.slots.len() {
+            return;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push(slot);
+        }
+    }
+
+    /// Make retired slots allocatable and drop the records in them.
+    ///
+    /// Returns how many were reclaimed. `&mut self` is the point: it is the
+    /// compiler's proof that no `&T` into this slab exists, which is what
+    /// makes reuse safe without epoch counters or hazard pointers. Call it at
+    /// the same quiesce point as
+    /// [`ColoredIndex::compact`](crate::ColoredIndex::compact).
+    pub fn reclaim(&mut self) -> usize {
+        let retired = match self.pending.get_mut() {
+            Ok(pending) => std::mem::take(pending),
+            Err(_) => return 0,
+        };
+        let mut count = 0;
+        for slot in &retired {
+            let idx = *slot as usize;
+            if idx == 0 || idx >= self.slots.len() {
+                continue;
+            }
+            // SAFETY: `&mut self` means there is no outstanding borrow into any
+            // slot, so dropping this record cannot invalidate a live reference.
+            let had = unsafe { (*self.slots[idx].get()).take() };
+            if had.is_some() {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.live.fetch_sub(count, Ordering::Relaxed);
+        }
+        for slot in retired {
+            let shard = Self::shard_of(slot);
+            if let Ok(list) = self.free[shard].get_mut() {
+                list.push(slot);
+            }
+        }
+        count
+    }
+}
+
+impl<T: Keyed + Send + Sync> KeyStore for RecordSlab<T> {
+    fn key_at(&self, arena_slot: u64) -> Option<Pubkey> {
+        let slot = u32::try_from(arena_slot).ok()?;
+        self.get(slot).map(Keyed::key)
+    }
+}
+
+impl<T> std::fmt::Debug for RecordSlab<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordSlab")
+            .field("capacity", &self.capacity())
+            .field("len", &self.len())
+            .field("pending", &self.pending_len())
+            .finish()
+    }
+}
+
+/// A Solana account record, as the design's `accounts` table stores one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub key: Pubkey,
+    pub lamports: u64,
+    pub owner: Pubkey,
+    pub executable: bool,
+    pub rent_epoch: u64,
+    pub data: Box<[u8]>,
+}
+
+impl Keyed for AccountRecord {
+    fn key(&self) -> Pubkey {
+        self.key
+    }
+}
+
+impl AccountRecord {
+    /// A record with no data, for tests and for accounts that hold only
+    /// lamports — which, measured over mainnet, is most of the accounts a
+    /// transaction touches.
+    pub fn empty(key: Pubkey, lamports: u64) -> Self {
+        Self {
+            key,
+            lamports,
+            owner: [0u8; 32],
+            executable: false,
+            rent_epoch: u64::MAX,
+            data: Box::new([]),
+        }
+    }
+
+    /// Bytes this record owns, for RAM accounting.
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.data.len()
+    }
+}
