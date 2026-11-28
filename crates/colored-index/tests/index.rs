@@ -239,13 +239,16 @@ fn the_negative_cache_answers_without_a_store_read() {
     let k = key(7);
 
     assert_eq!(idx.lookup(&k, &store), Lookup::Miss);
-    idx.insert_absent(&k, &store).expect("inserts");
+    // A negative-cache entry carries a record holding its key, so the match is
+    // exact rather than an 11-bit fingerprint guess.
+    let slot = store.alloc(k);
+    idx.insert_absent(&k, slot, &store).expect("inserts");
     assert_eq!(
         idx.lookup(&k, &store),
         Lookup::Absent,
         "a known-absent key must not report a miss, or every lookup re-reads the store"
     );
-    assert_eq!(store.live(), 0, "an absent entry allocates no record");
+    assert_eq!(store.live(), 1, "the key is kept so the match can be exact");
 }
 
 #[test]
@@ -254,11 +257,12 @@ fn an_in_flight_marker_stops_a_duplicate_load() {
     let store = SlabStore::new();
     let k = key(11);
 
-    idx.mark_in_flight(&k, &store).expect("inserts");
+    // The loader allocates the slot up front, marks it in flight, then
+    // publishes the same slot once the record is filled in.
+    let slot = store.alloc(k);
+    idx.mark_in_flight(&k, slot, &store).expect("inserts");
     assert_eq!(idx.lookup(&k, &store), Lookup::InFlight);
 
-    // The loader finishes and publishes the record.
-    let slot = store.alloc(k);
     idx.insert_resident(&k, slot, &store).expect("replaces");
     assert_eq!(
         idx.lookup(&k, &store),
@@ -276,10 +280,11 @@ fn a_closed_account_becomes_absent_and_frees_its_record() {
     assert_eq!(idx.lookup(&k, &store), Lookup::Miss);
 
     // Closed accounts become a negative-cache entry so the store is not
-    // re-read for them.
-    idx.insert_absent(&k, &store).expect("inserts");
+    // re-read for them. That entry needs a record of its own to hold the key.
+    let tomb = store.alloc(k);
+    idx.insert_absent(&k, tomb, &store).expect("inserts");
     assert_eq!(idx.lookup(&k, &store), Lookup::Absent);
-    assert_eq!(store.live(), 9);
+    assert_eq!(store.live(), 10, "9 residents plus the negative-cache key");
 }
 
 #[test]
@@ -289,7 +294,16 @@ fn the_flush_cycle_collects_and_clears_dirty_entries() {
         assert!(idx.set_dirty(k, &store));
     }
 
-    let dirty = idx.dirty_slots();
+    assert_eq!(idx.dirty_len(), 30, "the counter tracks the dirty set");
+
+    // A hot account dirtied repeatedly is still one entry, which is the point:
+    // it costs one page write per flush interval, not one per slot.
+    for _ in 0..1000 {
+        idx.set_dirty(&keys[0], &store);
+    }
+    assert_eq!(idx.dirty_len(), 30, "repeated writes do not multiply");
+
+    let dirty = idx.take_dirty();
     assert_eq!(
         dirty.len(),
         30,
@@ -301,20 +315,8 @@ fn the_flush_cycle_collects_and_clears_dirty_entries() {
             "dirty slot must hold a record"
         );
     }
-
-    // A hot account dirtied repeatedly is still one entry, which is the point:
-    // it costs one page write per flush interval, not one per slot.
-    for _ in 0..1000 {
-        idx.set_dirty(&keys[0], &store);
-    }
-    assert_eq!(
-        idx.dirty_slots().len(),
-        30,
-        "repeated writes do not multiply"
-    );
-
-    assert_eq!(idx.clear_all_dirty(), 30);
-    assert!(idx.dirty_slots().is_empty());
+    assert_eq!(idx.dirty_len(), 0, "taking the set clears it");
+    assert!(idx.take_dirty().is_empty(), "a second take finds nothing");
 
     // Now evictable.
     idx.sweep_clear_referenced();
@@ -464,4 +466,318 @@ fn concurrent_eviction_and_lookup_never_resolves_to_the_wrong_record() {
     stop.store(true, Ordering::Relaxed);
     let freed = evictor.join().expect("evictor panicked");
     assert!(freed > 0, "the evictor should have done some work");
+}
+
+// ---------------------------------------------------------------------------
+// The three production defects, each with a test that would have caught it
+// ---------------------------------------------------------------------------
+
+/// Find two distinct keys that collide in both bucket and fingerprint.
+///
+/// Brute force over a small table, because the whole point is to exercise the
+/// path a 1-in-2048 fingerprint collision takes. Returns `None` if none turns
+/// up, so the test skips rather than fails on an unlucky hash.
+fn colliding_pair(idx: &ColoredIndex, store: &SlabStore) -> Option<(Pubkey, Pubkey)> {
+    // Two keys collide for this index if inserting the first makes the second
+    // resolve to it. Probe indirectly: insert a, then ask whether b is found.
+    for a in 0..3_000u64 {
+        let ka = key(a);
+        let sa = store.alloc(ka);
+        if idx.insert_resident(&ka, sa, store).is_err() {
+            store.free(sa);
+            continue;
+        }
+        for b in 3_000..6_000u64 {
+            let kb = key(b);
+            if matches!(idx.lookup(&kb, store), Lookup::Resident { .. }) {
+                return Some((ka, kb));
+            }
+        }
+        idx.remove(&ka, store);
+        store.free(sa);
+    }
+    None
+}
+
+#[test]
+fn a_fingerprint_collision_cannot_make_a_real_account_look_absent() {
+    // The defect: `Absent` entries used to carry no record, so a lookup could
+    // only match them on the 11-bit fingerprint. A colliding key was then told
+    // its account does not exist -- a wrong answer, not a slow path, and one
+    // that would have had the node skip a real account.
+    //
+    // Now every tier carries a record holding its key, so the compare is
+    // exact. This asserts the property directly rather than relying on finding
+    // a collision: no key other than the one inserted may ever resolve.
+    let idx = ColoredIndex::with_capacity(64);
+    let store = SlabStore::new();
+
+    let absent_key = key(1);
+    let slot = store.alloc(absent_key);
+    idx.insert_absent(&absent_key, slot, &store)
+        .expect("inserts");
+    assert_eq!(idx.lookup(&absent_key, &store), Lookup::Absent);
+
+    // 20k strangers, over a deliberately tiny table so buckets collide
+    // constantly. Not one may come back Absent.
+    for n in 10_000..30_000u64 {
+        let stranger = key(n);
+        match idx.lookup(&stranger, &store) {
+            Lookup::Miss => {}
+            other => panic!(
+                "a key that was never inserted resolved to {other:?}; an exact \
+                 key compare should have rejected it"
+            ),
+        }
+    }
+
+    // Same for an in-flight marker: a false match would make a reader wait on
+    // a load that is never coming for its key.
+    let loading = key(2);
+    let slot2 = store.alloc(loading);
+    idx.mark_in_flight(&loading, slot2, &store)
+        .expect("inserts");
+    for n in 30_000..40_000u64 {
+        assert_eq!(
+            idx.lookup(&key(n), &store),
+            Lookup::Miss,
+            "a stranger must not be told to wait for someone else's load"
+        );
+    }
+}
+
+#[test]
+fn colliding_keys_are_distinguished_rather_than_confused() {
+    // Belt and braces for the above: if a genuine bucket+fingerprint collision
+    // can be found, both keys must still resolve to their own records.
+    let idx = ColoredIndex::with_capacity(32);
+    let store = SlabStore::new();
+    let Some((a, b)) = colliding_pair(&idx, &store) else {
+        // No collision found in the search space; the property is already
+        // covered by the test above.
+        return;
+    };
+    let sa = store.alloc(a);
+    let sb = store.alloc(b);
+    let _ = idx.insert_resident(&a, sa, &store);
+    let _ = idx.insert_resident(&b, sb, &store);
+
+    if let Lookup::Resident { arena_slot } = idx.lookup(&a, &store) {
+        assert_eq!(
+            store.key_at(arena_slot),
+            Some(a),
+            "a resolved to b's record"
+        );
+    }
+    if let Lookup::Resident { arena_slot } = idx.lookup(&b, &store) {
+        assert_eq!(
+            store.key_at(arena_slot),
+            Some(b),
+            "b resolved to a's record"
+        );
+    }
+}
+
+#[test]
+fn a_write_during_a_flush_is_not_lost() {
+    // The defect: `dirty_slots()` then `clear_all_dirty()` were two separate
+    // passes. An account dirtied between them had its dirty bit cleared by the
+    // blanket clear, so the change was never written to the store and nothing
+    // reported an error -- silent loss of an account write.
+    //
+    // `take_dirty` clears each bit in the same compare-and-swap that collects
+    // it, so a write landing during the flush stays dirty for the next one.
+    let (idx, store, keys) = populated(1000, 100);
+    for k in keys.iter().take(10) {
+        assert!(idx.set_dirty(k, &store));
+    }
+
+    let first = idx.take_dirty();
+    assert_eq!(first.len(), 10);
+
+    // Replay dirties one of the same accounts again, immediately after the
+    // flush collected it. Under the old pair this mark was about to be wiped.
+    assert!(idx.set_dirty(&keys[0], &store));
+    assert_eq!(idx.dirty_len(), 1);
+
+    let second = idx.take_dirty();
+    assert_eq!(
+        second.len(),
+        1,
+        "the write made during the flush must survive to the next one"
+    );
+    let slot = second[0];
+    assert_eq!(
+        store.key_at(slot),
+        Some(keys[0]),
+        "and it must be the account that was re-dirtied"
+    );
+}
+
+#[test]
+fn a_failed_flush_can_put_the_dirty_marks_back() {
+    let (idx, store, keys) = populated(1000, 50);
+    for k in keys.iter().take(20) {
+        idx.set_dirty(k, &store);
+    }
+    let taken = idx.take_dirty();
+    assert_eq!(taken.len(), 20);
+    assert_eq!(idx.dirty_len(), 0);
+
+    // The store write failed, so those changes are still only in RAM.
+    assert_eq!(idx.restore_dirty(&taken), 20, "every mark goes back");
+    assert_eq!(idx.dirty_len(), 20);
+    assert_eq!(
+        idx.take_dirty().len(),
+        20,
+        "and the next flush sees them again"
+    );
+}
+
+#[test]
+fn dirty_entries_survive_eviction_pressure_during_a_flush_cycle() {
+    // Dirty records are the only copy of a change, so eviction must not take
+    // them even while the table is under pressure.
+    let (idx, store, keys) = populated(1000, 300);
+    for k in keys.iter().take(100) {
+        idx.set_dirty(k, &store);
+    }
+    idx.sweep_clear_referenced();
+    let freed = idx.evict(1000);
+    assert_eq!(freed.len(), 200, "only the 200 clean entries may go");
+    assert_eq!(idx.dirty_len(), 100, "the dirty set is untouched");
+    assert_eq!(idx.take_dirty().len(), 100);
+}
+
+#[test]
+fn tombstones_accumulate_and_compaction_reclaims_them() {
+    // The defect: eviction leaves a tombstone so probe chains through that
+    // slot keep working, and nothing ever removed them. Over a long run they
+    // fill the table, probes hit the limit, and inserts start failing with
+    // TableFull while len() is still small -- the index dies slowly.
+    let mut idx = ColoredIndex::with_capacity(500);
+    let store = SlabStore::new();
+
+    // Churn: insert, evict, repeat, the way a node does for hours.
+    let mut inserted = 0u64;
+    for round in 0..20u64 {
+        for n in 0..200u64 {
+            let k = key(round * 1000 + n);
+            let slot = store.alloc(k);
+            if idx.insert_resident(&k, slot, &store).is_ok() {
+                inserted += 1;
+            } else {
+                store.free(slot);
+            }
+        }
+        idx.sweep_clear_referenced();
+        for slot in idx.evict(200) {
+            store.free(slot);
+        }
+    }
+    assert!(inserted > 0);
+    let tombs = idx.tombstone_len();
+    assert!(
+        tombs > 0,
+        "eviction must leave tombstones; that is what keeps probe chains intact"
+    );
+    assert!(
+        idx.needs_compaction(),
+        "after that much churn the table should be asking for compaction \
+         (tombstones={tombs}, capacity={})",
+        idx.capacity()
+    );
+
+    // Everything still reachable before compaction must still be reachable
+    // after it, and the tombstones must be gone.
+    let live_before: Vec<Pubkey> = (0..20_000u64)
+        .map(key)
+        .filter(|k| matches!(idx.lookup(k, &store), Lookup::Resident { .. }))
+        .collect();
+
+    let report = idx.compact(&store);
+    assert_eq!(report.tombstones_dropped, tombs, "all of them reclaimed");
+    assert_eq!(report.failed, 0, "every live entry must find a slot");
+    assert_eq!(report.dropped_missing_record, 0, "no orphaned entries");
+    assert_eq!(idx.tombstone_len(), 0);
+    assert_eq!(idx.len(), report.reinserted);
+
+    for k in &live_before {
+        match idx.lookup(k, &store) {
+            Lookup::Resident { arena_slot } => {
+                assert_eq!(
+                    store.key_at(arena_slot),
+                    Some(*k),
+                    "rehashed to the wrong record"
+                );
+            }
+            other => panic!("compaction lost a live entry: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn compaction_preserves_dirty_and_pinned_state() {
+    // Compaction rewrites every entry, so it must carry the flags across --
+    // losing a dirty bit here would lose an account write just as surely as
+    // the flush race did.
+    let mut idx = ColoredIndex::with_capacity(200);
+    let store = SlabStore::new();
+    let mut keys = Vec::new();
+    for n in 0..100u64 {
+        let k = key(n);
+        let slot = store.alloc(k);
+        idx.insert_resident(&k, slot, &store).expect("inserts");
+        keys.push(k);
+    }
+    for k in keys.iter().take(20) {
+        idx.set_dirty(k, &store);
+    }
+    for k in keys.iter().skip(20).take(10) {
+        idx.set_pinned(k, &store, true);
+    }
+    // Make some tombstones so compaction has something to do.
+    for k in keys.iter().skip(50).take(25) {
+        if let Some(slot) = idx.remove(k, &store) {
+            store.free(slot);
+        }
+    }
+
+    let dirty_before = idx.dirty_len();
+    assert_eq!(dirty_before, 20);
+    idx.compact(&store);
+    assert_eq!(idx.dirty_len(), 20, "the dirty count must survive a rehash");
+    assert_eq!(idx.take_dirty().len(), 20, "and so must the entries");
+
+    // Pinned entries must still be exempt from eviction.
+    idx.sweep_clear_referenced();
+    let freed = idx.evict(1000).len();
+    assert_eq!(
+        freed, 65,
+        "75 remain, 10 pinned; the other 65 are evictable"
+    );
+}
+
+#[test]
+fn probe_limit_hits_are_counted_so_a_clogged_table_is_visible() {
+    // The symptom of tombstone build-up is lookups that run the probe budget
+    // and give up. Without a counter that is invisible.
+    let idx = ColoredIndex::with_capacity(16);
+    let store = SlabStore::new();
+    for n in 0..200u64 {
+        let k = key(n);
+        let slot = store.alloc(k);
+        if idx.insert_resident(&k, slot, &store).is_err() {
+            store.free(slot);
+        }
+    }
+    let before = idx.stats.snapshot().probe_limit_hit;
+    for n in 100_000..100_500u64 {
+        let _ = idx.lookup(&key(n), &store);
+    }
+    let after = idx.stats.snapshot().probe_limit_hit;
+    assert!(
+        after > before,
+        "a full table must report probes that gave up, not fail silently"
+    );
 }

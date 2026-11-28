@@ -3,3 +3,6 @@
 *.dylib
 .cxx-wrapper
 __pycache__/
+dist/*.zip
+dist/*.sha256
+.DS_Store

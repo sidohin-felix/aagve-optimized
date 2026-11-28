@@ -1,0 +1,136 @@
+# Solana follower — portable Linux bundle
+
+A non-voting Agave follower that verifies mainnet and streams finalized SOL,
+SPL Token and Token-2022 transfers over ZMQ, storing none of them.
+
+## What is in here
+
+| Path | What it is |
+| --- | --- |
+| `bin/agave-validator` | Agave `27e36ed` **patched** with `--follower`. Release build. |
+| `lib/libzmq_transfers.so` | The Geyser plugin. libzmq is linked statically — no libzmq package needed. |
+| `bin/zmq-xfer-sub` | Subscriber for the stream. Prints JSON lines, reports gaps. |
+| `bin/follower-args` | Turns `config.json` into the `agave-validator` command line. |
+| `bin/mdbx-bench` | Measures MDBX page structure and write amplification. |
+| `config.json` | **The** config. Every tool reads it; none takes flags. |
+| `patches/` | The four-commit `--follower` series, to rebuild Agave yourself. |
+| `docs/` | Design notes, measurements, and what the patch does and does not prove. |
+
+## Requirements
+
+**Ubuntu 23.10 or newer.** The binaries need `GLIBC_2.38` and `GLIBCXX_3.4.30`;
+they were built on Ubuntu 24.04 (glibc 2.39). They will **not** run on Ubuntu
+22.04 (glibc 2.35) — rebuild from source there.
+
+Check before you start:
+
+```bash
+ldd --version | head -1
+```
+
+Nothing else needs installing to *run* this. `libstdc++`, `libgcc_s`, `libc`
+and `libm` are all these binaries link, and Ubuntu has them.
+
+## Host setup
+
+Two things are mandatory. Agave refuses to start without them.
+
+**1. Kernel tuning.** Without this the node fails its OS network limit test.
+
+```bash
+sudo tee /etc/sysctl.d/21-agave-validator.conf > /dev/null <<'EOF'
+net.core.rmem_default = 134217728
+net.core.rmem_max = 134217728
+net.core.wmem_default = 134217728
+net.core.wmem_max = 134217728
+vm.max_map_count = 1000000
+fs.nr_open = 1000000
+EOF
+```
+
+```bash
+sudo sysctl -p /etc/sysctl.d/21-agave-validator.conf
+```
+
+**2. File descriptors.** The default 1024 is far too low.
+
+```bash
+ulimit -n 524288
+```
+
+To make that stick, raise the hard limit in `/etc/security/limits.conf`.
+
+**Inbound UDP.** The node needs its dynamic port range (default 8000-8030)
+reachable from the internet, TCP and UDP, or it receives no Turbine shreds and
+must repair every block. If your firewall drops inbound by default, open that
+range. If you cannot, set `validator.no_port_check: true` — but understand that
+makes the node slow and a poor peer, not merely quieter.
+
+## Hardware
+
+This is **below** what a voting validator needs, not far below.
+
+| | |
+| --- | --- |
+| RAM | 128–192 GB estimated. Agave's own minimum is 256 GB. Measured figures are not in yet. |
+| Disk | ~1.5 TB NVMe. Mainnet accounts alone are ~500 GB, and a snapshot archive is ~135 GB. |
+| CPU | 12–16 fast cores |
+| Network | 1 Gbit/s or better |
+
+A box with 300 GB of disk **cannot** sync mainnet. It downloads the snapshot
+and then runs out of space unpacking it. This was tried.
+
+## Running
+
+Edit `config.json`. Set `libpath`, and under `validator` set `identity`,
+`ledger`, `accounts`, `snapshots` and `log`. Generate an identity with
+`solana-keygen new -o identity.json` — a follower never votes, but Agave still
+requires one.
+
+See exactly what will run:
+
+```bash
+./bin/follower-args config.json
+```
+
+Start it:
+
+```bash
+./run.sh
+```
+
+Watch the stream:
+
+```bash
+./bin/zmq-xfer-sub config.json
+```
+
+Note the ordering: the plugin loads during validator startup, which happens
+**after** the snapshot is downloaded and loaded. Nothing appears on the socket
+until the node is replaying.
+
+## Known-validator identities go stale
+
+`validator.known_validators` ships **empty** on purpose. The identities in
+Solana's own documentation are dead, and with `only_known_rpc: true` a dead list
+blocks every snapshot source — the node hangs with nowhere to bootstrap from.
+
+If you want that protection, pick identities yourself and check they are live:
+
+```bash
+curl -s -X POST https://api.mainnet-beta.solana.com -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getVoteAccounts","params":[{"keepUnstakedDelinquents":false}]}' | python3 -c 'import sys,json;[print(v["nodePubkey"]) for v in json.load(sys.stdin)["result"]["current"][:10]]'
+```
+
+## What the --follower patch is, and is not
+
+It **compiles**, both flags register, and a patched node starts, joins gossip
+and downloads a snapshot. All of that is verified.
+
+What is **not** verified is behaviour: that the TPU services really are absent
+from a running node, that replay works without them, that block-footer
+certificates still deliver finality, and that the transfer stream publishes.
+Proving those needs a node that has actually finished syncing mainnet, which
+has not happened yet.
+
+`validator.follower` is therefore **off** in the shipped config. Turn it on
+deliberately, and read `docs/tier2-follower-notes.md` first.

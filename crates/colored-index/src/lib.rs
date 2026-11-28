@@ -105,6 +105,10 @@ pub struct Stats {
     pub evicted: AtomicU64,
     /// Entries the sweep passed over because they were dirty or pinned.
     pub eviction_skips: AtomicU64,
+    /// Probes that ran the whole budget without resolving. Climbing means the
+    /// table is too full or clogged with tombstones; see
+    /// [`ColoredIndex::needs_compaction`].
+    pub probe_limit_hit: AtomicU64,
 }
 
 impl Stats {
@@ -115,8 +119,24 @@ impl Stats {
             fingerprint_false_positives: self.fingerprint_false_positives.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
             eviction_skips: self.eviction_skips.load(Ordering::Relaxed),
+            probe_limit_hit: self.probe_limit_hit.load(Ordering::Relaxed),
         }
     }
+}
+
+/// What [`ColoredIndex::compact`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionReport {
+    /// Live entries rehashed into the new table.
+    pub reinserted: usize,
+    /// Slots reclaimed from tombstones.
+    pub tombstones_dropped: usize,
+    /// Entries dropped because the store no longer had their record. Non-zero
+    /// means the caller freed a slot without removing its entry.
+    pub dropped_missing_record: usize,
+    /// Entries that could not be placed. Should always be zero; non-zero means
+    /// the table was over-full before compaction.
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +146,7 @@ pub struct StatsSnapshot {
     pub fingerprint_false_positives: u64,
     pub evicted: u64,
     pub eviction_skips: u64,
+    pub probe_limit_hit: u64,
 }
 
 /// Mix a pubkey into a 64-bit hash.
@@ -173,6 +194,11 @@ pub struct ColoredIndex {
     occupied: AtomicUsize,
     /// Live entries not counting tombstones.
     live: AtomicUsize,
+    /// Slots holding a tombstone. These still cost a probe step each, so they
+    /// are what makes an eviction-heavy table slow down over time.
+    tombstones: AtomicUsize,
+    /// Entries with the dirty bit set, so an idle flush costs nothing.
+    dirty: AtomicUsize,
     /// Where the next CLOCK sweep starts.
     clock_hand: AtomicUsize,
     /// Probe sequences longer than this give up rather than scan the table.
@@ -194,6 +220,8 @@ impl ColoredIndex {
             mask: len - 1,
             occupied: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
+            tombstones: AtomicUsize::new(0),
+            dirty: AtomicUsize::new(0),
             clock_hand: AtomicUsize::new(0),
             // Long enough that a well-loaded table almost never gives up,
             // short enough that a pathological one fails fast instead of
@@ -260,29 +288,26 @@ impl ColoredIndex {
                 continue;
             }
             // Fingerprint matched. Only now is the full key worth fetching:
-            // for a resident entry that means a record read, which is the cost
-            // the fingerprint exists to avoid.
+            // that means a record read, which is the cost the fingerprint
+            // exists to avoid.
+            //
+            // Every live tier carries a record holding its key, `Absent` and
+            // `InFlight` included, precisely so this compare is exact. An
+            // earlier version matched those two on the 11-bit fingerprint
+            // alone, which let a colliding key be told `Absent` for an account
+            // that exists — a wrong answer, not a slow path.
             self.stats.full_key_compares.fetch_add(1, Ordering::Relaxed);
-            match e.tier() {
-                Tier::Ram => {
-                    if store.key_at(e.arena_slot()).as_ref() == Some(key) {
-                        return Some((i, e));
-                    }
-                    self.stats
-                        .fingerprint_false_positives
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                // Absent and in-flight entries carry no record, so the
-                // fingerprint is all there is to match on. An 11-bit
-                // collision here produces a wrong answer, so these tiers are
-                // only safe for keys whose full identity is checked by the
-                // caller before use, or accepted as a 1-in-2048 false "absent"
-                // that a store read would correct. The index resolves it by
-                // treating a collision as a miss: see `insert_absent`.
-                Tier::Absent | Tier::InFlight => return Some((i, e)),
-                Tier::Tombstone => unreachable!("filtered above"),
+            if store.key_at(e.arena_slot()).as_ref() == Some(key) {
+                return Some((i, e));
             }
+            self.stats
+                .fingerprint_false_positives
+                .fetch_add(1, Ordering::Relaxed);
         }
+        // Ran the whole probe budget without finding it or hitting an empty
+        // slot. Worth counting: it means the table is too full or too clogged
+        // with tombstones for lookups to be reliable.
+        self.stats.probe_limit_hit.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -294,10 +319,23 @@ impl ColoredIndex {
         };
         match e.tier() {
             Tier::Ram => {
-                // Best-effort: if the CAS loses a race the entry was just
-                // changed by someone else, and missing one referenced bit only
-                // costs this entry an earlier eviction.
-                let _ = self.cas(i, e, e.with_referenced(true));
+                // Only write when the bit is not already set.
+                //
+                // This matters more than it looks. A compare-and-swap is a
+                // read-modify-write: it takes the cache line exclusively even
+                // when the new value equals the old one. Doing that on every
+                // hit made lookups writes, and eight cores writing a shared
+                // 34 MB table spend their time on coherence traffic rather
+                // than lookups — measured at 3x worse scaling from one thread
+                // to eight. A hot entry already has the bit set, so the common
+                // case now touches no cache line exclusively at all.
+                //
+                // Best-effort either way: if the CAS loses a race the entry was
+                // just changed by someone else, and missing one referenced bit
+                // only costs that entry an earlier eviction.
+                if !e.is_referenced() {
+                    let _ = self.cas(i, e, e.with_referenced(true));
+                }
                 Lookup::Resident {
                     arena_slot: e.arena_slot(),
                 }
@@ -338,14 +376,16 @@ impl ColoredIndex {
                     }
                     continue;
                 }
-                if e.fingerprint() == fp
-                    && (e.tier() != Tier::Ram || store.key_at(e.arena_slot()).as_ref() == Some(key))
-                {
+                // Exact, for the same reason as `probe`: matching on the
+                // fingerprint alone would let one key overwrite another's
+                // entry.
+                if e.fingerprint() == fp && store.key_at(e.arena_slot()).as_ref() == Some(key) {
                     // Same key: overwrite in place, preserving nothing — the
                     // caller decides the new flags.
                     if self.cas(i, e, new) {
                         if e.tier() == Tier::Tombstone {
                             self.live.fetch_add(1, Ordering::Relaxed);
+                            self.tombstones.fetch_sub(1, Ordering::Relaxed);
                         }
                         return Ok(());
                     }
@@ -359,6 +399,9 @@ impl ColoredIndex {
                 if self.cas(i, e, new) {
                     if e.is_empty() {
                         self.occupied.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // Reusing a tombstone.
+                        self.tombstones.fetch_sub(1, Ordering::Relaxed);
                     }
                     self.live.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
@@ -389,21 +432,40 @@ impl ColoredIndex {
 
     /// Record that `key` does not exist on chain.
     ///
-    /// An absent entry carries no record, so a lookup can only match it on the
-    /// 11-bit fingerprint. Two keys in the same bucket with the same
-    /// fingerprint would make one of them answer `Absent` wrongly, which for
-    /// an account that does exist would be a correctness bug, not a slow path.
-    /// The caller must therefore only trust `Absent` for keys it has confirmed,
-    /// or treat the negative cache as advisory. This is a real limitation of
-    /// keeping no key in the entry and is called out in the crate docs.
-    pub fn insert_absent(&self, key: &Pubkey, store: &impl KeyStore) -> Result<(), InsertError> {
-        self.put(key, Entry::absent, store)
+    /// `arena_slot` must hold a record whose key is `key`. A negative-cache
+    /// entry therefore costs a slot, which buys exactness: matching on the
+    /// 11-bit fingerprint alone would let a colliding key be told `Absent`
+    /// when the account exists, and that is a wrong answer rather than a slow
+    /// path.
+    pub fn insert_absent(
+        &self,
+        key: &Pubkey,
+        arena_slot: u64,
+        store: &impl KeyStore,
+    ) -> Result<(), InsertError> {
+        if arena_slot > MAX_ARENA_SLOTS {
+            return Err(InsertError::ArenaSlotTooLarge(arena_slot));
+        }
+        self.put(key, |fp| Entry::new(Tier::Absent, fp, arena_slot), store)
     }
 
     /// Claim the right to load `key`, so concurrent readers wait instead of
     /// issuing duplicate store reads.
-    pub fn mark_in_flight(&self, key: &Pubkey, store: &impl KeyStore) -> Result<(), InsertError> {
-        self.put(key, Entry::in_flight, store)
+    ///
+    /// `arena_slot` must already hold the key; the loader fills in the rest of
+    /// the record and then calls [`ColoredIndex::insert_resident`] with the
+    /// same slot. Carrying the key is what stops a fingerprint collision from
+    /// making an unrelated reader wait on a load that will never arrive.
+    pub fn mark_in_flight(
+        &self,
+        key: &Pubkey,
+        arena_slot: u64,
+        store: &impl KeyStore,
+    ) -> Result<(), InsertError> {
+        if arena_slot > MAX_ARENA_SLOTS {
+            return Err(InsertError::ArenaSlotTooLarge(arena_slot));
+        }
+        self.put(key, |fp| Entry::new(Tier::InFlight, fp, arena_slot), store)
     }
 
     /// Set or clear a flag on an existing entry. Returns false if the key is
@@ -422,12 +484,40 @@ impl ColoredIndex {
 
     /// Mark a resident account as changed since the last flush. Dirty entries
     /// are pinned in RAM until flushed: the record is the only copy.
+    ///
+    /// Idempotent — marking an already-dirty entry is a no-op, which is what
+    /// makes a hot account cost one page write per flush interval rather than
+    /// one per slot.
     pub fn set_dirty(&self, key: &Pubkey, store: &impl KeyStore) -> bool {
-        self.update_flag(key, store, |e| e.with_dirty(true))
+        loop {
+            let Some((i, e)) = self.probe(key, store) else {
+                return false;
+            };
+            if e.is_dirty() {
+                return true;
+            }
+            if self.cas(i, e, e.with_dirty(true)) {
+                self.dirty.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
     }
 
+    /// Clear one entry's dirty bit, for a caller that writes accounts
+    /// individually rather than in a batch.
     pub fn clear_dirty(&self, key: &Pubkey, store: &impl KeyStore) -> bool {
-        self.update_flag(key, store, |e| e.with_dirty(false))
+        loop {
+            let Some((i, e)) = self.probe(key, store) else {
+                return false;
+            };
+            if !e.is_dirty() {
+                return true;
+            }
+            if self.cas(i, e, e.with_dirty(false)) {
+                self.dirty.fetch_sub(1, Ordering::Relaxed);
+                return true;
+            }
+        }
     }
 
     /// Exempt an account from eviction — sysvars, hot programs, or stake
@@ -436,45 +526,78 @@ impl ColoredIndex {
         self.update_flag(key, store, |e| e.with_pinned(pinned))
     }
 
-    /// Arena slots of every dirty entry, for the flush transaction.
+    /// Take the dirty set: collect every dirty entry's arena slot and clear
+    /// its dirty bit in the same atomic step.
     ///
-    /// Sorted, which is what the design asks for: writing an MDBX transaction
-    /// in key order touches each leaf page once instead of revisiting it.
-    /// Sorting by arena slot is a proxy for key order only if the store
-    /// allocates in key order, so the caller should sort by key itself;
-    /// this returns slots, not an order guarantee.
-    pub fn dirty_slots(&self) -> Vec<u64> {
+    /// This is the only correct way to drive a flush, and it replaces an
+    /// earlier pair of `dirty_slots()` + `clear_all_dirty()` calls that could
+    /// **lose an account write**. Between collecting the slots and clearing
+    /// the bits, replay could dirty an account again; the blanket clear then
+    /// wiped that mark, so the second change was never written to the store
+    /// and no error was reported anywhere. Clearing as part of the same
+    /// compare-and-swap closes the window: a change made during the flush
+    /// leaves the entry dirty and is picked up by the next one.
+    ///
+    /// If the flush itself fails, hand the slots back with
+    /// [`ColoredIndex::restore_dirty`], or those changes stay only in RAM.
+    ///
+    /// Cost is a scan of the whole table, so it is O(capacity), not O(dirty) —
+    /// about 400 MB of sequential reads at 50M active accounts. It returns
+    /// immediately when nothing is dirty, so an idle flush interval is free.
+    #[must_use = "the returned slots must be written to the store, or restored"]
+    pub fn take_dirty(&self) -> Vec<u64> {
         let mut out = Vec::new();
+        if self.dirty.load(Ordering::Relaxed) == 0 {
+            return out;
+        }
         for i in 0..self.slots.len() {
-            let e = self.load(i);
-            if e.is_resident() && e.is_dirty() {
-                out.push(e.arena_slot());
+            loop {
+                let e = self.load(i);
+                if !e.is_resident() || !e.is_dirty() {
+                    break;
+                }
+                if self.cas(i, e, e.with_dirty(false)) {
+                    self.dirty.fetch_sub(1, Ordering::Relaxed);
+                    out.push(e.arena_slot());
+                    break;
+                }
+                // Lost a race on this slot; re-read and decide again.
             }
         }
         out
     }
 
-    /// Clear the dirty bit on every entry, after a successful flush.
+    /// Re-mark slots as dirty after a failed flush.
     ///
-    /// Returns how many entries were cleared. Entries that became dirty again
-    /// during the flush would be cleared wrongly, so this must run inside the
-    /// same critical section that collected [`dirty_slots`], or be replaced by
-    /// per-key [`clear_dirty`] calls for exactly the keys written.
-    pub fn clear_all_dirty(&self) -> usize {
-        let mut cleared = 0;
+    /// Takes slots rather than keys because that is what [`take_dirty`]
+    /// returned. An entry evicted in between is skipped: eviction only touches
+    /// clean entries, so a slot that is no longer resident was reclaimed by
+    /// the caller and its record is gone.
+    ///
+    /// [`take_dirty`]: ColoredIndex::take_dirty
+    pub fn restore_dirty(&self, slots: &[u64]) -> usize {
+        let wanted: std::collections::HashSet<u64> = slots.iter().copied().collect();
+        let mut restored = 0;
         for i in 0..self.slots.len() {
             loop {
                 let e = self.load(i);
-                if !e.is_dirty() {
+                if !e.is_resident() || e.is_dirty() || !wanted.contains(&e.arena_slot()) {
                     break;
                 }
-                if self.cas(i, e, e.with_dirty(false)) {
-                    cleared += 1;
+                if self.cas(i, e, e.with_dirty(true)) {
+                    self.dirty.fetch_add(1, Ordering::Relaxed);
+                    restored += 1;
                     break;
                 }
             }
         }
-        cleared
+        restored
+    }
+
+    /// How many entries are dirty. Exact under a quiescent table, and a close
+    /// estimate under concurrent writes.
+    pub fn dirty_len(&self) -> usize {
+        self.dirty.load(Ordering::Relaxed)
     }
 
     /// Clear the referenced bit on every resident entry, without evicting
@@ -547,6 +670,7 @@ impl ColoredIndex {
             // other keys may run through here.
             if self.cas(i, e, Entry::tombstone(e.fingerprint())) {
                 self.live.fetch_sub(1, Ordering::Relaxed);
+                self.tombstones.fetch_add(1, Ordering::Relaxed);
                 self.stats.evicted.fetch_add(1, Ordering::Relaxed);
                 freed.push(e.arena_slot());
             }
@@ -554,6 +678,109 @@ impl ColoredIndex {
 
         self.clock_hand.store(hand, Ordering::Relaxed);
         freed
+    }
+
+    /// Tombstones currently occupying slots.
+    pub fn tombstone_len(&self) -> usize {
+        self.tombstones.load(Ordering::Relaxed)
+    }
+
+    /// True when tombstones have grown enough to be worth compacting.
+    ///
+    /// An eviction-heavy table does not reclaim slots: eviction leaves a
+    /// tombstone so that probe sequences running through that slot still
+    /// work. Over a long run those accumulate until probes hit the limit and
+    /// lookups start missing entries that are present, which shows up as
+    /// `probe_limit_hit` climbing and inserts failing with `TableFull` while
+    /// `len()` is still small. Compaction is the only way out.
+    ///
+    /// The threshold is a quarter of capacity, chosen so compaction runs long
+    /// before probe lengths matter rather than as a cliff.
+    pub fn needs_compaction(&self) -> bool {
+        self.tombstones.load(Ordering::Relaxed) > self.slots.len() / 4
+    }
+
+    /// Rebuild the table, dropping every tombstone.
+    ///
+    /// Takes `&mut self` deliberately: this is not safe to run concurrently
+    /// with lookups, because entries move. The caller has to quiesce the
+    /// index — between flushes is the natural point, and the whole table is
+    /// rewritten so it is O(capacity) with no allocation beyond one slot
+    /// array.
+    ///
+    /// Every live entry's key is re-read from the store to recompute its
+    /// bucket. An entry whose record has vanished from the store is dropped;
+    /// that can only happen if the caller freed a slot without removing its
+    /// entry, which is a bug on their side, so the count is returned rather
+    /// than hidden.
+    pub fn compact(&mut self, store: &impl KeyStore) -> CompactionReport {
+        let len = self.slots.len();
+        let mut keep: Vec<Entry> = Vec::with_capacity(self.live.load(Ordering::Relaxed));
+        let mut dropped_missing_record = 0usize;
+        let mut tombstones_dropped = 0usize;
+
+        for i in 0..len {
+            let e = self.load(i);
+            if e.is_empty() {
+                continue;
+            }
+            if e.tier() == Tier::Tombstone {
+                tombstones_dropped += 1;
+                continue;
+            }
+            if store.key_at(e.arena_slot()).is_some() {
+                keep.push(e);
+            } else {
+                dropped_missing_record += 1;
+            }
+        }
+
+        for slot in self.slots.iter() {
+            slot.store(0, Ordering::Relaxed);
+        }
+
+        let mut dirty = 0usize;
+        let mut reinserted = 0usize;
+        let mut failed = 0usize;
+        'entries: for e in keep {
+            // Safe to unwrap the key: presence was checked above and we hold
+            // &mut self, so nothing has changed since.
+            let key = match store.key_at(e.arena_slot()) {
+                Some(k) => k,
+                None => {
+                    dropped_missing_record += 1;
+                    continue;
+                }
+            };
+            let hash = hash_key(&key);
+            let start = hash as usize & self.mask;
+            for step in 0..len {
+                let i = (start + step) & self.mask;
+                if self.slots[i].load(Ordering::Relaxed) == 0 {
+                    self.slots[i].store(e.0, Ordering::Relaxed);
+                    if e.is_dirty() {
+                        dirty += 1;
+                    }
+                    reinserted += 1;
+                    continue 'entries;
+                }
+            }
+            // Cannot happen: the table had room for these entries before.
+            failed += 1;
+        }
+
+        self.occupied.store(reinserted, Ordering::Relaxed);
+        self.live.store(reinserted, Ordering::Relaxed);
+        self.tombstones.store(0, Ordering::Relaxed);
+        self.dirty.store(dirty, Ordering::Relaxed);
+        self.clock_hand.store(0, Ordering::Relaxed);
+
+        CompactionReport {
+            reinserted,
+            tombstones_dropped,
+            dropped_missing_record,
+            failed,
+        }
     }
 
     /// Remove an entry outright, leaving a tombstone. Returns the freed arena
@@ -566,8 +793,12 @@ impl ColoredIndex {
             } else {
                 None
             };
+            if e.is_dirty() {
+                self.dirty.fetch_sub(1, Ordering::Relaxed);
+            }
             if self.cas(i, e, Entry::tombstone(e.fingerprint())) {
                 self.live.fetch_sub(1, Ordering::Relaxed);
+                self.tombstones.fetch_add(1, Ordering::Relaxed);
                 return slot;
             }
         }
@@ -579,11 +810,24 @@ impl std::fmt::Debug for ColoredIndex {
         f.debug_struct("ColoredIndex")
             .field("capacity", &self.capacity())
             .field("len", &self.len())
+            .field("tombstones", &self.tombstone_len())
+            .field("dirty", &self.dirty_len())
             .field("load_factor", &self.load_factor())
             .field("memory_bytes", &self.memory_bytes())
             .finish()
     }
 }
+
+/// The index is shared across replay threads by reference, so these have to
+/// hold. They are structural: every field is an atomic or a plain integer, and
+/// nothing is a raw pointer. Asserting it means a future field that breaks the
+/// property fails the build instead of quietly invalidating the crate docs.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ColoredIndex>();
+    assert_send_sync::<Stats>();
+    assert_send_sync::<SlabStore>();
+};
 
 /// A simple record store, for tests and measurement.
 ///

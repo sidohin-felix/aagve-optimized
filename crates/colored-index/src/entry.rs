@@ -84,15 +84,6 @@ impl Entry {
         )
     }
 
-    /// A negative-cache entry. It carries no record, so the arena slot is 0.
-    pub fn absent(fingerprint: u16) -> Self {
-        Self::new(Tier::Absent, fingerprint, 0)
-    }
-
-    pub fn in_flight(fingerprint: u16) -> Self {
-        Self::new(Tier::InFlight, fingerprint, 0)
-    }
-
     /// A tombstone keeps the fingerprint so a probe can still skip it quickly,
     /// but refers to no record.
     pub fn tombstone(fingerprint: u16) -> Self {
@@ -210,7 +201,10 @@ mod tests {
     fn zero_is_empty_and_nothing_else_is() {
         assert!(EMPTY.is_empty());
         assert!(!Entry::new(Tier::Ram, 0, 1).is_empty());
-        assert!(!Entry::absent(0).is_empty(), "absent is a real entry");
+        assert!(
+            !Entry::new(Tier::Absent, 0, 1).is_empty(),
+            "absent is a real entry"
+        );
         assert!(!Entry::tombstone(0).is_empty(), "a tombstone is not empty");
     }
 
@@ -257,9 +251,12 @@ mod tests {
             !ram.with_pinned(true).is_evictable(),
             "pinned is needed soon"
         );
-        assert!(!Entry::absent(1).is_evictable(), "nothing to reclaim");
         assert!(
-            !Entry::in_flight(1).is_evictable(),
+            !Entry::new(Tier::Absent, 1, 5).is_evictable(),
+            "nothing to reclaim"
+        );
+        assert!(
+            !Entry::new(Tier::InFlight, 1, 5).is_evictable(),
             "a loader is waiting on it"
         );
         assert!(!Entry::tombstone(1).is_evictable());

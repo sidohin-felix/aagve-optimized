@@ -1,0 +1,57 @@
+[Unit]
+Description=Solana verifying follower with ZMQ transfer stream
+Documentation=file:/data/solana/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=solana
+Group=solana
+
+WorkingDirectory=/data/solana
+Environment=FOLLOWER_CONFIG=/data/solana/config.json
+
+# The single most common reason an Agave node dies minutes after starting. The
+# default is 1024, and Agave opens a file per account storage file, so it
+# exhausts that almost at once. Setting it here is the proper fix: an
+# `ulimit -n` in a shell does not apply to a unit.
+LimitNOFILE=1000000
+LimitNPROC=1000000
+
+# run.sh refuses to start if the kernel is not tuned (net.core.rmem_max and
+# friends), failing loudly here rather than letting Agave die on an
+# "OS network limit test failed" that explains nothing. See INSTALL.md.
+ExecStart=/data/solana/run.sh
+
+# Ask the validator to shut down through its admin socket rather than taking
+# SIGTERM mid-write: it flushes the accounts write cache on the way out, and
+# being killed during that costs a full snapshot reload on the next start.
+#
+# --force skips waiting for a "restart window", which exists so a leader does
+# not abandon its slot. A follower never has one, so waiting would hang the
+# stop indefinitely.
+ExecStop=/data/solana/bin/agave-validator --ledger /data/solana/ledger exit --force --skip-health-check --skip-new-snapshot-check
+
+# Flushing accounts over a large state takes a while. Too short a timeout turns
+# every restart into SIGKILL, which is the thing ExecStop exists to avoid.
+TimeoutStopSec=300
+
+Restart=on-failure
+RestartSec=30
+
+# Agave writes its own log to validator.log via --log, so the journal only
+# carries the startup banner and anything escaping to stderr.
+StandardOutput=journal
+StandardError=journal
+
+# No reason to leave it more privileged than it needs. XDP is off (no_xdp), so
+# the node requires no network capabilities at all.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/data/solana
+
+[Install]
+WantedBy=multi-user.target
