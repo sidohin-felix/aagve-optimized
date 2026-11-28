@@ -1,0 +1,16 @@
+[package]
+name = "snapshot-reader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+
+[dependencies]
+colored-index = { workspace = true }
+accounts-lt-hash = { workspace = true }
+state-store = { workspace = true }
+memmap2 = "0.9"
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

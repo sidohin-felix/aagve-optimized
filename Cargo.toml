@@ -7,6 +7,7 @@ members = [
     "crates/mdbx-bench",
     "crates/state-store",
     "crates/accounts-lt-hash",
+    "crates/snapshot-reader",
     "crates/svm-runtime",
 ]
 resolver = "2"
@@ -22,6 +23,7 @@ follower-config = { path = "crates/follower-config" }
 colored-index = { path = "crates/colored-index" }
 state-store = { path = "crates/state-store" }
 accounts-lt-hash = { path = "crates/accounts-lt-hash" }
+snapshot-reader = { path = "crates/snapshot-reader" }
 agave-geyser-plugin-interface = "=8.0.0"
 solana-clock = "4.0.0"
 solana-message = "6.0.0"

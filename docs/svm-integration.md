@@ -125,8 +125,11 @@ follows mainnet" is still most of the work:
 9. **`alpenglow_migration_succeeded: false`.** Set that way because the test is
    pre-migration; a real Alpenglow follower must track it.
 
-Item 8 is now the one that decides whether this becomes a node: without mainnet
-state there is nothing real to replay or to hash. The rest is assembly.
+Item 8 is partly addressed: `crates/snapshot-reader` loads an Agave snapshot's
+accounts into the store, verified against bytes Agave wrote — but it has not
+been run against a real mainnet snapshot, and the snapshot's bank is not
+parsed, so the cluster's own hash is still not in hand. See
+[snapshot-bootstrap.md](snapshot-bootstrap.md). The rest is assembly.
 
 ## Running it
 

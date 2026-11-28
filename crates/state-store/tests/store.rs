@@ -701,3 +701,61 @@ fn bulk_load_maintains_the_hash() {
         "after overwriting keys that were already stored"
     );
 }
+
+/// A closed account must read as absent immediately, not once it happens to be
+/// evicted.
+///
+/// This was a real defect: `get` returned the zero-lamport record while it was
+/// still resident, so whether an account "existed" depended on cache state.
+/// The original closed-account test only passed because it evicted first.
+#[test]
+fn a_closed_account_reads_as_absent_without_waiting_for_eviction() {
+    let dir = TempStore::new("closed-resident");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    store.put(record(1, 500)).unwrap();
+    store.flush(1).unwrap();
+    assert!(store.get(&key(1)).unwrap().is_some());
+
+    // Close it. No flush yet: within a slot, a closed account is closed.
+    store.put(AccountRecord::empty(key(1), 0)).unwrap();
+    assert!(
+        store.get(&key(1)).unwrap().is_none(),
+        "closed before the flush must already read as absent"
+    );
+    assert!(store.get_uncached(&key(1)).unwrap().is_none());
+    assert_eq!(store.resident(), 1, "the record is still in RAM, though");
+
+    // And after the flush, still absent -- now from the negative cache.
+    store.flush(2).unwrap();
+    assert!(store.get(&key(1)).unwrap().is_none());
+    assert!(store.get_uncached(&key(1)).unwrap().is_none());
+
+    // The negative-cache entry means no disk read. Prove it by counting.
+    let before = store.stats().negative_hits;
+    assert!(store.get(&key(1)).unwrap().is_none());
+    assert!(store.get_uncached(&key(1)).unwrap().is_none());
+    assert_eq!(
+        store.stats().negative_hits,
+        before + 2,
+        "a closed account should be answered from the negative cache, \
+         not by reading MDBX"
+    );
+}
+
+/// Reopening the store, where nothing is resident, must agree with the
+/// in-memory answer.
+#[test]
+fn a_closed_account_is_still_absent_after_a_reopen() {
+    let dir = TempStore::new("closed-reopen");
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        store.put(record(1, 500)).unwrap();
+        store.put(record(2, 600)).unwrap();
+        store.flush(1).unwrap();
+        store.put(AccountRecord::empty(key(1), 0)).unwrap();
+        store.flush(2).unwrap();
+    }
+    let store = StateStore::open(dir.path(), small()).expect("reopens");
+    assert!(store.get(&key(1)).unwrap().is_none(), "closed stays closed");
+    assert!(store.get(&key(2)).unwrap().is_some(), "the other survives");
+}

@@ -1,0 +1,335 @@
+//! Reading account state out of an Agave snapshot.
+//!
+//! Without this, the store has nothing real in it: the lattice hash has
+//! nothing true to hash, the SVM has nothing true to execute, and the store's
+//! size numbers are extrapolations from a measurement script rather than from
+//! the state itself.
+//!
+//! # What a snapshot is
+//!
+//! A `snapshot-<slot>-<hash>.tar.zst` archive holds, among other things:
+//!
+//! ```text
+//! version                     the snapshot format version
+//! snapshots/<slot>/<slot>     the serialised bank, including the storage manifest
+//! accounts/<slot>.<id>        the account storage files -- the actual state
+//! ```
+//!
+//! The account files are what this reads. Their names carry the slot, which is
+//! what makes [`latest wins`](Loader) possible without parsing the bank.
+//!
+//! # The two things that make a reader correct
+//!
+//! **How much of each file is real.** An AppendVec is allocated larger than it
+//! is used and Agave records the written length in the bank's storage
+//! manifest. This reader does not parse the bank, so it stops at the first
+//! all-zero record header instead — see
+//! [`AppendVecReader::next_account`](appendvec::AppendVecReader::next_account)
+//! for why no real account can produce one. Where the exact length is known,
+//! pass only that many bytes.
+//!
+//! **Which copy of a pubkey wins.** A pubkey can appear in several storage
+//! files, one per slot it was written in, and the highest slot is the live
+//! one. The filename gives the slot, so [`Loader`] processes files in
+//! ascending slot order and lets later writes overwrite earlier ones. A
+//! zero-lamport account at the highest slot means the account is gone, and the
+//! store deletes it on flush.
+//!
+//! Processing in slot order rather than collecting into a map is what keeps
+//! this streaming: mainnet has hundreds of millions of accounts and their
+//! pubkeys alone would not fit in RAM.
+
+pub mod appendvec;
+pub mod scan;
+
+use {
+    appendvec::{AppendVecReader, ReadError},
+    colored_index::{AccountRecord, Pubkey},
+    state_store::{StateStore, StoreError},
+    std::path::{Path, PathBuf},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("reading {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("{path} is not a valid account storage file name; expected <slot>.<id>")]
+    BadFileName { path: String },
+    #[error("in {path}: {source}")]
+    Record { path: String, source: ReadError },
+    #[error("no account storage files found under {path}")]
+    NoAccountFiles { path: String },
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// One account storage file, with the slot its name carries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StorageFile {
+    /// Sorted on first, which is what gives latest-slot-wins.
+    pub slot: u64,
+    pub id: u64,
+    pub path: PathBuf,
+}
+
+/// List the account storage files under `dir`, in ascending slot order.
+///
+/// Accepts either a snapshot's `accounts/` directory or the extracted snapshot
+/// root, so a caller does not have to know which it has.
+pub fn storage_files(dir: impl AsRef<Path>) -> Result<Vec<StorageFile>, SnapshotError> {
+    let dir = dir.as_ref();
+    let accounts = dir.join("accounts");
+    let search = if accounts.is_dir() {
+        accounts
+    } else {
+        dir.to_path_buf()
+    };
+
+    let entries = std::fs::read_dir(&search).map_err(|source| SnapshotError::Io {
+        path: search.display().to_string(),
+        source,
+    })?;
+
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| SnapshotError::Io {
+            path: search.display().to_string(),
+            source,
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // `<slot>.<id>`. Anything else in the directory is not ours to read.
+        let Some((slot, id)) = name.split_once('.') else {
+            continue;
+        };
+        let (Ok(slot), Ok(id)) = (slot.parse::<u64>(), id.parse::<u64>()) else {
+            continue;
+        };
+        found.push(StorageFile { slot, id, path });
+    }
+    if found.is_empty() {
+        return Err(SnapshotError::NoAccountFiles {
+            path: search.display().to_string(),
+        });
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// What a load did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    /// Storage files read.
+    pub files: usize,
+    /// Records read, including dead ones and including several for one pubkey.
+    pub records: usize,
+    /// Records with zero lamports, which mean the account is gone.
+    pub dead: usize,
+    /// Account data bytes read, excluding the 136-byte headers.
+    pub data_bytes: usize,
+    /// The highest slot any file was named for.
+    pub highest_slot: u64,
+    /// Flushes performed while loading.
+    pub flushes: usize,
+}
+
+/// Loads a snapshot's accounts into a [`StateStore`].
+///
+/// Streams: files are read in ascending slot order and records are written
+/// straight through, with a flush every `flush_every` records to bound RAM.
+/// Nothing accumulates per-account state, so this works at mainnet scale.
+pub struct Loader {
+    flush_every: usize,
+}
+
+impl Default for Loader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Loader {
+    pub fn new() -> Self {
+        // Enough that a flush amortises over a decent batch, small enough that
+        // the RAM tier is not asked to hold more than it has room for. A
+        // caller that knows its store's capacity should set this.
+        Self {
+            flush_every: 100_000,
+        }
+    }
+
+    pub fn flush_every(mut self, records: usize) -> Self {
+        self.flush_every = records.max(1);
+        self
+    }
+
+    /// Load every account under `dir` into `store`, holding nothing per-account
+    /// in memory.
+    ///
+    /// The store ends up holding the state as of the highest slot seen, and its
+    /// checkpoint is set to that slot.
+    ///
+    /// # This is the slow path, measurably
+    ///
+    /// Accounts arrive in slot order, so MDBX sees random key insertions and
+    /// splits pages it could have filled. Measured over two million accounts
+    /// with a mean data length of 165 bytes (`examples/load_cost.rs`):
+    ///
+    /// | | on disk | rate |
+    /// | --- | --- | --- |
+    /// | this, slot order | 671 B/account | 71,000/s |
+    /// | [`Loader::load_sorted_in_memory`], key order | 319 B/account | 258,000/s |
+    ///
+    /// So a key-sorted bootstrap is **2.1x smaller on disk and 3.6x faster**.
+    /// Use it when the snapshot fits in RAM. At mainnet scale neither fits, and
+    /// the right answer is an external sort — see `docs/snapshot-bootstrap.md`.
+    pub fn load(
+        &self,
+        store: &mut StateStore,
+        dir: impl AsRef<Path>,
+    ) -> Result<LoadReport, SnapshotError> {
+        let files = storage_files(dir)?;
+        let mut report = LoadReport::default();
+        let mut since_flush = 0usize;
+
+        for file in &files {
+            report.files += 1;
+            report.highest_slot = report.highest_slot.max(file.slot);
+
+            let mapped = map_file(&file.path)?;
+            let mut reader = AppendVecReader::new(&mapped);
+            while let Some(next) = reader.next_account() {
+                let account = next.map_err(|source| SnapshotError::Record {
+                    path: file.path.display().to_string(),
+                    source,
+                })?;
+                report.records += 1;
+                report.data_bytes += account.data.len();
+                if account.is_dead() {
+                    report.dead += 1;
+                }
+                // A dead account is written too: `put` with zero lamports is
+                // how a deletion reaches the store, and it must override an
+                // earlier live write of the same pubkey.
+                store.put(account.to_record())?;
+                since_flush += 1;
+
+                if since_flush >= self.flush_every {
+                    store.flush(file.slot)?;
+                    store.maintain();
+                    report.flushes += 1;
+                    since_flush = 0;
+                }
+            }
+        }
+
+        // The final flush settles the checkpoint at the highest slot, so the
+        // store reports the slot its state actually corresponds to.
+        store.flush(report.highest_slot)?;
+        store.maintain();
+        report.flushes += 1;
+        Ok(report)
+    }
+}
+
+impl Loader {
+    /// Load by sorting every record by key first, then appending.
+    ///
+    /// Much cheaper per account than [`Loader::load`] — MDBX fills leaf pages
+    /// instead of splitting them — at the cost of holding **every account in
+    /// memory at once**. At roughly 165 bytes of data plus 32 of key plus the
+    /// record's own fields, a hundred million accounts would need tens of
+    /// gigabytes, so this is for snapshots that fit: a test cluster, a
+    /// development ledger, a verification run. Mainnet needs an external sort.
+    ///
+    /// Requires an **empty store**: it drops closed accounts rather than
+    /// writing them, which is only correct when there is nothing for them to
+    /// delete.
+    pub fn load_sorted_in_memory(
+        &self,
+        store: &mut StateStore,
+        dir: impl AsRef<Path>,
+    ) -> Result<LoadReport, SnapshotError> {
+        let files = storage_files(dir)?;
+        let mut report = LoadReport::default();
+
+        // (key, slot, record). Sorting on (key, slot) puts every copy of a
+        // pubkey together with the highest slot last, so a single pass keeps
+        // the winner -- the same latest-wins rule as `load`, decided here
+        // rather than by overwriting.
+        let mut all: Vec<(Pubkey, u64, AccountRecord)> = Vec::new();
+        for file in &files {
+            report.files += 1;
+            report.highest_slot = report.highest_slot.max(file.slot);
+            let mapped = map_file(&file.path)?;
+            let mut reader = AppendVecReader::new(&mapped);
+            while let Some(next) = reader.next_account() {
+                let account = next.map_err(|source| SnapshotError::Record {
+                    path: file.path.display().to_string(),
+                    source,
+                })?;
+                report.records += 1;
+                report.data_bytes += account.data.len();
+                if account.is_dead() {
+                    report.dead += 1;
+                }
+                all.push((account.pubkey, file.slot, account.to_record()));
+            }
+        }
+
+        all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let mut winners: Vec<AccountRecord> = Vec::new();
+        let mut i = 0;
+        while i < all.len() {
+            // The last entry for this key is the highest slot.
+            let mut j = i;
+            while j + 1 < all.len() && all[j + 1].0 == all[i].0 {
+                j += 1;
+            }
+            let (_, _, record) = &all[j];
+            // A closed account has nothing to delete in an empty store, so it
+            // is simply not written.
+            if record.lamports != 0 {
+                winners.push(record.clone());
+            }
+            i = j + 1;
+        }
+        drop(all);
+
+        let loaded = store.bulk_load(winners)?;
+        debug_assert_eq!(loaded.out_of_order, 0, "the input was sorted by key");
+        store.flush(report.highest_slot)?;
+        store.maintain();
+        report.flushes = 1;
+        Ok(report)
+    }
+}
+
+/// Map a storage file for reading.
+///
+/// Mapped rather than read: a mainnet storage file is hundreds of megabytes and
+/// the records are walked once, so there is no reason to copy it into the heap
+/// first.
+pub(crate) fn map_file(path: &Path) -> Result<memmap2::Mmap, SnapshotError> {
+    let file = std::fs::File::open(path).map_err(|source| SnapshotError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    // SAFETY: the file is read-only here and the records are parsed with bounds
+    // checks. A concurrent truncation by another process would be unsound, so
+    // this must only be pointed at a snapshot nothing else is writing — which
+    // is what an extracted snapshot is.
+    unsafe { memmap2::Mmap::map(&file) }.map_err(|source| SnapshotError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}

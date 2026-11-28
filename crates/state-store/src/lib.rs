@@ -211,6 +211,16 @@ pub enum StoreError {
     BadLtHash(String),
 }
 
+/// What a write batch produced, beyond the report the caller sees.
+struct BatchOutcome {
+    report: FlushReport,
+    /// The lattice hash the committed state now has.
+    new_total: LtHash,
+    /// Accounts deleted by this batch, with the record slot their index entry
+    /// points at, so the entry can become a negative-cache entry.
+    closed: Vec<(Pubkey, u64)>,
+}
+
 /// The store.
 ///
 /// Reads take `&self` and are safe to call from several replay threads at
@@ -348,8 +358,13 @@ impl StateStore {
         match self.index.lookup(key, &self.records) {
             Lookup::Resident { arena_slot } => {
                 self.stats.ram_hits.fetch_add(1, Ordering::Relaxed);
-                // The entry exists, so its record does.
-                Ok(self.record_at(arena_slot))
+                // The entry exists, so its record does -- but a record with
+                // zero lamports is a closed account, which is to say no
+                // account. Returning it would make the answer depend on
+                // whether the record happened to have been evicted yet, and a
+                // replayer whose view of an account's existence depends on
+                // cache state is not deterministic.
+                Ok(self.record_at(arena_slot).filter(|r| r.lamports != 0))
             }
             Lookup::Absent => {
                 self.stats.negative_hits.fetch_add(1, Ordering::Relaxed);
@@ -367,9 +382,20 @@ impl StateStore {
     /// For a caller that wants one account and does not want it to displace
     /// something hot — a one-off RPC-style query rather than replay.
     pub fn get_uncached(&self, key: &Pubkey) -> Result<Option<AccountRecord>, StoreError> {
-        if let Lookup::Resident { arena_slot } = self.index.lookup(key, &self.records) {
-            self.stats.ram_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(self.record_at(arena_slot).cloned());
+        match self.index.lookup(key, &self.records) {
+            Lookup::Resident { arena_slot } => {
+                self.stats.ram_hits.fetch_add(1, Ordering::Relaxed);
+                // Same rule as `get`: zero lamports is not an account.
+                return Ok(self
+                    .record_at(arena_slot)
+                    .filter(|r| r.lamports != 0)
+                    .cloned());
+            }
+            Lookup::Absent => {
+                self.stats.negative_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Lookup::InFlight | Lookup::Miss => {}
         }
         self.read_store(key)
     }
@@ -501,12 +527,21 @@ impl StateStore {
         batch.sort_unstable_by_key(|(key, _)| *key);
 
         match self.write_batch(&batch, slot) {
-            Ok((report, new_total)) => {
+            Ok(outcome) => {
                 // Only now, with the transaction committed, does the in-memory
                 // hash move. Before this point it still describes the state
                 // that is actually on disk.
-                self.lt_hash = new_total;
-                Ok(report)
+                self.lt_hash = outcome.new_total;
+                // A closed account is gone from MDBX, so its index entry
+                // becomes a negative-cache entry: a later lookup answers "no
+                // such account" without a disk read. The entry keeps pointing
+                // at its record, which is what the index needs for its
+                // full-key compare, so this costs no extra memory -- it is the
+                // same slot, relabelled.
+                for (key, arena_slot) in &outcome.closed {
+                    let _ = self.index.insert_absent(key, *arena_slot, &self.records);
+                }
+                Ok(outcome.report)
             }
             Err(e) => {
                 // Put the marks back: those changes exist only in RAM. The
@@ -527,11 +562,7 @@ impl StateStore {
     /// every blind write into a disk read, since a non-resident account's
     /// absence from RAM says nothing about whether it exists on disk — and
     /// getting that wrong would silently omit the old state from the hash.
-    fn write_batch(
-        &self,
-        batch: &[(Pubkey, u64)],
-        slot: u64,
-    ) -> Result<(FlushReport, LtHash), StoreError> {
+    fn write_batch(&self, batch: &[(Pubkey, u64)], slot: u64) -> Result<BatchOutcome, StoreError> {
         let txn = self.db.begin_rw_txn()?;
         let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
         let meta = txn.open_table(Some(TABLE_META))?;
@@ -541,6 +572,7 @@ impl StateStore {
         let mut deleted = 0usize;
         let mut value_bytes = 0usize;
         let mut delta = Delta::new();
+        let mut closed: Vec<(Pubkey, u64)> = Vec::new();
 
         for (key, arena_slot) in batch {
             let Some(rec) = u32::try_from(*arena_slot)
@@ -564,6 +596,7 @@ impl StateStore {
                 if txn.del(&accounts, key, None)? {
                     deleted += 1;
                 }
+                closed.push((*key, *arena_slot));
                 continue;
             }
             codec::encode(rec, &mut buf);
@@ -591,8 +624,8 @@ impl StateStore {
         )?;
         txn.commit()?;
 
-        Ok((
-            FlushReport {
+        Ok(BatchOutcome {
+            report: FlushReport {
                 written,
                 deleted,
                 value_bytes,
@@ -600,7 +633,8 @@ impl StateStore {
                 lt_hash_changes: delta.changes(),
             },
             new_total,
-        ))
+            closed,
+        })
     }
 
     /// The accounts lattice hash of the state as of the last flush.
