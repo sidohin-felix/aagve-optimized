@@ -218,7 +218,7 @@ fn the_validator_args_are_generated_from_the_config() {
                 "ledger": "/mnt/ledger",
                 "accounts_index_limit": "50GB",
                 "snapshot_interval_slots": 50000,
-                "limit_blockstore_size": 50000000,
+                "limit_blockstore_size": 100000000,
                 "replay_transactions_threads": 8,
                 "no_voting": true,
                 "private_rpc": true,
@@ -238,7 +238,7 @@ fn the_validator_args_are_generated_from_the_config() {
         "--ledger /mnt/ledger",
         "--accounts-index-limit 50GB",
         "--snapshot-interval-slots 50000",
-        "--limit-blockstore-size 50000000",
+        "--limit-blockstore-size 100000000",
         "--replay-transactions-threads 8",
         "--no-voting",
         "--private-rpc",
@@ -339,7 +339,7 @@ fn the_cluster_flags_a_node_needs_to_join_are_emitted() {
                 "expected_genesis_hash": "{MAINNET_GENESIS}",
                 "known_validators": ["{USDC}"],
                 "only_known_rpc": true,
-                "dynamic_port_range": "8000-8020",
+                "dynamic_port_range": "8000-8030",
                 "wal_recovery_mode": "skip_any_corrupted_record"
             }}
         }}"#
@@ -354,7 +354,7 @@ fn the_cluster_flags_a_node_needs_to_join_are_emitted() {
         &format!("--expected-genesis-hash {MAINNET_GENESIS}"),
         &format!("--known-validator {USDC}"),
         "--only-known-rpc",
-        "--dynamic-port-range 8000-8020",
+        "--dynamic-port-range 8000-8030",
         "--wal-recovery-mode skip_any_corrupted_record",
     ] {
         assert!(
@@ -420,5 +420,79 @@ fn the_shipped_config_can_actually_join_mainnet() {
         doc.validator.expected_genesis_hash.as_deref(),
         Some(MAINNET_GENESIS),
         "and pin the cluster it expects"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Minimums and defaults learned from actually starting a node
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_blockstore_limit_below_agaves_minimum_is_an_error() {
+    // The design note's 50_000_000 was for the legacy --limit-ledger-size,
+    // which had a lower floor than the --limit-blockstore-size that replaced
+    // it. Carrying the number across produced a config Agave rejects at
+    // startup, found only by running it.
+    let err = load(r#"{ "libpath": "x.so", "validator": { "limit_blockstore_size": 50000000 } }"#)
+        .expect_err("must reject");
+    assert!(
+        err.to_string().contains("100000000"),
+        "should name the minimum: {err}"
+    );
+
+    assert!(
+        load(r#"{ "libpath": "x.so", "validator": { "limit_blockstore_size": 100000000 } }"#)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_port_range_too_small_for_agave_is_an_error() {
+    let err = load(r#"{ "libpath": "x.so", "validator": { "dynamic_port_range": "8000-8020" } }"#)
+        .expect_err("must reject");
+    assert!(
+        err.to_string().contains("27"),
+        "should name the requirement: {err}"
+    );
+
+    assert!(
+        load(r#"{ "libpath": "x.so", "validator": { "dynamic_port_range": "8000-8030" } }"#)
+            .is_ok()
+    );
+    assert!(
+        load(r#"{ "libpath": "x.so", "validator": { "dynamic_port_range": "garbage" } }"#).is_err()
+    );
+}
+
+#[test]
+fn xdp_is_off_by_default_so_the_node_needs_no_capabilities() {
+    // Agave 5.0 enables XDP transmit by default and then refuses to start
+    // without CAP_NET_ADMIN and CAP_NET_RAW. A follower never transmits, so
+    // this default is inverted deliberately.
+    let doc = load(r#"{ "libpath": "x.so" }"#).expect("parses");
+    assert!(doc.validator.no_xdp, "--no-xdp should be the default here");
+    assert!(!doc.validator.no_port_check, "but the port check stays on");
+
+    let joined = doc.validator_args().join(" ");
+    assert!(joined.contains("--no-xdp"));
+    assert!(!joined.contains("--no-port-check"));
+}
+
+#[test]
+fn the_shipped_config_passes_the_checks_that_a_real_startup_enforces() {
+    // Every one of these was a bug in the shipped config, each of which
+    // stopped a real node dead.
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    let doc = Document::load(root.join("config.json")).expect("shipped config is valid");
+    let v = &doc.validator;
+    assert!(v.limit_blockstore_size.is_none_or(|l| l >= 100_000_000));
+    assert_eq!(v.dynamic_port_range.as_deref(), Some("8000-8030"));
+    assert!(
+        v.no_xdp,
+        "otherwise the node needs CAP_NET_ADMIN/CAP_NET_RAW"
+    );
+    assert!(
+        !v.only_known_rpc || !v.known_validators.is_empty(),
+        "only_known_rpc with no known validators blocks every snapshot source"
     );
 }

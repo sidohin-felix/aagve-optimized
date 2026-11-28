@@ -43,14 +43,9 @@
       "entrypoint5.mainnet-beta.solana.com:8001"
     ],
     "expected_genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
-    "known_validators": [
-      "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
-      "GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ",
-      "DE1bawNcRJB9rVm3buyMVfr8mBEoyyu73NBovf2oXJsJ",
-      "CakcnaRDHka2gXyfbEd2d3xsvkJkqsLw2akB3zsN1D2S"
-    ],
-    "only_known_rpc": true,
-    "dynamic_port_range": "8000-8020",
+    "known_validators": [],
+    "only_known_rpc": false,
+    "dynamic_port_range": "8000-8030",
     "wal_recovery_mode": "skip_any_corrupted_record",
     "accounts": "/mnt/accounts",
     "snapshots": "/mnt/snapshots",
@@ -64,14 +59,16 @@
     "no_incremental_snapshots": true,
     "snapshot_interval_slots": 50000,
     "maximum_full_snapshots_to_retain": 1,
-    "limit_blockstore_size": 50000000,
+    "limit_blockstore_size": 100000000,
     "log_messages_bytes_limit": 1024,
     "replay_transactions_threads": 8,
     "tpu_sigverify_threads": 1,
     "gossip_validators": [],
     "follower": false,
     "follower_no_serve_repair": false,
-    "extra_args": []
+    "extra_args": [],
+    "no_xdp": true,
+    "no_port_check": false
   },
   "mdbx_bench": {
     "accounts": 1000000,

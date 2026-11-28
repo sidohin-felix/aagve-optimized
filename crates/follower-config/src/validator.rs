@@ -77,6 +77,26 @@ pub struct ValidatorConfig {
     /// e.g. `skip_any_corrupted_record`, which lets the node recover from an
     /// unclean shutdown instead of refusing to open the blockstore.
     pub wal_recovery_mode: Option<String>,
+
+    /// Pass `--no-xdp`. **On by default here**, which is the opposite of
+    /// Agave's own default.
+    ///
+    /// Agave 5.0 enables XDP transmit by default, and that demands
+    /// `CAP_NET_ADMIN` and `CAP_NET_RAW` — without them the validator refuses
+    /// to start at all. A follower never transmits a transaction, so XDP
+    /// buys it nothing and the capabilities are pure privilege it should not
+    /// hold.
+    #[serde(default = "default_true")]
+    pub no_xdp: bool,
+
+    /// Pass `--no-port-check`, skipping the inbound UDP reachability probe.
+    ///
+    /// Needed behind a firewall that does not forward the dynamic port range.
+    /// Be clear about the cost: without inbound UDP the node receives no
+    /// Turbine shreds and must repair every block, which is slow and makes it
+    /// a poor peer. Use it to observe startup, not to run a real follower.
+    #[serde(default)]
+    pub no_port_check: bool,
     pub accounts: Option<String>,
     pub snapshots: Option<String>,
     pub log: Option<String>,
@@ -191,6 +211,41 @@ impl ValidatorConfig {
                 "validator.follower_no_serve_repair requires validator.follower".into(),
             ));
         }
+        // Agave's minimum, which is *not* the same as the minimum the legacy
+        // --limit-ledger-size flag accepted. Converting the design note's
+        // 50_000_000 across to the renamed flag produced a value Agave rejects
+        // at startup.
+        const MIN_BLOCKSTORE_SHREDS: u64 = 100_000_000;
+        if let Some(limit) = self.limit_blockstore_size {
+            if limit < MIN_BLOCKSTORE_SHREDS {
+                return Err(ConfigError::Invalid(format!(
+                    "validator.limit_blockstore_size must be at least \
+                     {MIN_BLOCKSTORE_SHREDS} shreds, got {limit}"
+                )));
+            }
+        }
+        // Agave wants a contiguous range of at least 27 ports.
+        const MIN_PORTS: u32 = 27;
+        if let Some(range) = &self.dynamic_port_range {
+            let parsed = range
+                .split_once('-')
+                .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
+            match parsed {
+                Some((lo, hi)) if hi > lo && hi - lo + 1 >= MIN_PORTS => {}
+                Some((lo, hi)) if hi >= lo => {
+                    return Err(ConfigError::Invalid(format!(
+                        "validator.dynamic_port_range {range:?} spans {} ports; Agave needs at \
+                         least {MIN_PORTS}",
+                        hi - lo + 1
+                    )))
+                }
+                _ => {
+                    return Err(ConfigError::Invalid(format!(
+                        "validator.dynamic_port_range {range:?} must be MIN-MAX"
+                    )))
+                }
+            }
+        }
         if self.binary.is_empty() {
             return Err(ConfigError::Invalid(
                 "validator.binary must not be empty".into(),
@@ -260,6 +315,8 @@ impl ValidatorConfig {
         args.push(config_path.display().to_string());
 
         for flag in [
+            (self.no_xdp, "--no-xdp"),
+            (self.no_port_check, "--no-port-check"),
             (self.no_voting, "--no-voting"),
             (self.private_rpc, "--private-rpc"),
             (self.only_known_rpc, "--only-known-rpc"),
