@@ -14,7 +14,7 @@ a reason worth understanding rather than just correcting.
 Reproduce with:
 
 ```bash
-python3 scripts/measure_account_churn.py --blocks 150 --out measurements/churn-mainnet.json
+python3 scripts/measure_account_churn.py   # churn.blocks = 150 in config.json
 ```
 
 Raw data: [../measurements/churn-mainnet.json](../measurements/churn-mainnet.json).
@@ -64,7 +64,8 @@ much less than the hot-account framing suggests.
 Reproduce with:
 
 ```bash
-cargo run --release -p mdbx-bench -- --accounts 3000000 --flush-batch 50235 --value-bytes 200
+# config.json: mdbx_bench.accounts = 3000000, flush_batch = 50235, value_bytes = 200
+cargo run --release -p mdbx-bench
 ```
 
 Measuring "bytes written" needed care. Two obvious methods both fail:

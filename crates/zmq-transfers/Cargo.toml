@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 agave-geyser-plugin-interface.workspace = true
+follower-config.workspace = true
 solana-clock.workspace = true
 solana-message.workspace = true
 solana-pubkey.workspace = true

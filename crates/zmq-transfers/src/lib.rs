@@ -42,8 +42,9 @@ use agave_geyser_plugin_interface::geyser_plugin_interface::{
 };
 use solana_clock::{BankId, Slot};
 
-use config::Config;
+use config::{Document, PluginConfig};
 use event::{SlotMarker, TxTransfers};
+use extract::ExtractOptions;
 use publisher::{Counters, Outbound, Publisher};
 use std::{
     collections::HashMap,
@@ -71,7 +72,7 @@ struct BankBuffer {
 }
 
 pub struct ZmqTransfers {
-    config: Option<Config>,
+    config: Option<PluginConfig>,
     publisher: Option<Publisher>,
     /// Buffered banks, keyed by `bank_id`. A `Mutex` rather than a lock-free
     /// map because the critical sections are short and the contention is a
@@ -109,7 +110,7 @@ impl ZmqTransfers {
         }
     }
 
-    fn cfg(&self) -> Option<&Config> {
+    fn cfg(&self) -> Option<&PluginConfig> {
         self.config.as_ref()
     }
 
@@ -199,7 +200,7 @@ impl ZmqTransfers {
         }
     }
 
-    fn maybe_log_stats(&self, cfg: &Config) {
+    fn maybe_log_stats(&self, cfg: &PluginConfig) {
         if cfg.stats_every_slots == 0 {
             return;
         }
@@ -251,8 +252,12 @@ impl GeyserPlugin for ZmqTransfers {
     }
 
     fn on_load(&mut self, config_file: &str, is_reload: bool) -> PluginResult<()> {
-        let cfg = Config::from_file(config_file)
-            .map_err(|e| GeyserPluginError::ConfigFileReadError { msg: e.to_string() })?;
+        // Agave passes the path it was given in --geyser-plugin-config. That
+        // file is the whole config document; the plugin takes its own section
+        // and ignores the rest.
+        let cfg = Document::load(config_file)
+            .map_err(|e| GeyserPluginError::ConfigFileReadError { msg: e.to_string() })?
+            .plugin;
 
         let publisher = Publisher::start(&cfg).map_err(|e| {
             GeyserPluginError::Custom(Box::new(std::io::Error::other(e.to_string())))
@@ -350,7 +355,7 @@ impl GeyserPlugin for ZmqTransfers {
         // SAFETY-free borrow juggling: `scratch` and `v5` both live until the
         // end of this function, and `view` borrows from both.
         let view = adapter::to_view(&v5, slot, &mut scratch, cfg.decode_instructions);
-        let messages = extract::extract(&view, &cfg.extract_options());
+        let messages = extract::extract(&view, &ExtractOptions::from(cfg));
 
         let mut map = match self.pending.lock() {
             Ok(m) => m,

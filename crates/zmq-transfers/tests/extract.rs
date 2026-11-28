@@ -880,7 +880,7 @@ fn memos_are_collected_only_when_asked() {
 #[test]
 fn real_transfers_survive_the_whole_pipeline() {
     use zmq_transfers::{
-        config::{Config, WireFormat},
+        config::{Document, WireFormat},
         event::{self, Header},
         publisher::{decode_payload, Outbound, Publisher},
     };
@@ -888,11 +888,17 @@ fn real_transfers_survive_the_whole_pipeline() {
     let dir = std::env::temp_dir().join(format!("zmq-xfer-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let endpoint = format!("ipc://{}/pub.sock", dir.display());
-    let cfg: Config = serde_json::from_value(serde_json::json!({
-        "libpath": "unused",
-        "endpoint": endpoint,
-    }))
-    .expect("config");
+    let cfg_path = dir.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "libpath": "unused",
+            "plugin": { "endpoint": endpoint },
+        })
+        .to_string(),
+    )
+    .expect("write config");
+    let cfg = Document::load(&cfg_path).expect("config").plugin;
     let publisher = Publisher::start(&cfg).expect("binds");
 
     let ctx = zmq::Context::new();

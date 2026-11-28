@@ -12,7 +12,7 @@
 //! per-slot markers are how a client detects what it missed.
 
 use crate::{
-    config::{Config, WireFormat},
+    config::{PluginConfig, WireFormat},
     event::{self, Header, SlotMarker, TxTransfers},
 };
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
@@ -92,7 +92,7 @@ impl Publisher {
     /// Binding happens on the worker thread because a `zmq::Socket` is not
     /// `Send`; the bind result is handed back over a one-shot channel so a bad
     /// endpoint still fails `on_load` rather than being discovered later.
-    pub fn start(cfg: &Config) -> Result<Self, PublishError> {
+    pub fn start(cfg: &PluginConfig) -> Result<Self, PublishError> {
         let (tx, rx) = bounded::<Outbound>(cfg.queue_capacity);
         let counters = Arc::new(Counters::default());
         let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);

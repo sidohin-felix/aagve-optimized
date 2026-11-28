@@ -1,0 +1,81 @@
+{
+  "libpath": "/opt/solana/lib/libzmq_transfers.so",
+
+  "plugin": {
+    "endpoint": "tcp://127.0.0.1:5556",
+    "wire_format": "msgpack",
+    "mints": [
+      "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+    ],
+    "publish_sol": false,
+    "publish_failed": false,
+    "decode_instructions": true,
+    "collect_memos": true,
+    "skip_fee_only_sol": true,
+    "publish_unconfirmed": false,
+    "queue_capacity": 65536,
+    "sndhwm": 100000,
+    "max_pending_banks": 512,
+    "max_pending_messages_per_bank": 200000,
+    "stats_every_slots": 1000
+  },
+
+  "subscriber": {
+    "endpoint": null,
+    "wire_format": null,
+    "mints": [
+      "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    ],
+    "sol": false,
+    "slots": true,
+    "all": false,
+    "limit": null,
+    "quiet": false
+  },
+
+  "validator": {
+    "binary": "agave-validator",
+    "identity": "/home/solana/validator-keypair.json",
+    "ledger": "/mnt/ledger",
+    "accounts": "/mnt/accounts",
+    "snapshots": "/mnt/snapshots",
+    "log": "/mnt/log/agave-validator.log",
+    "no_voting": true,
+    "private_rpc": true,
+    "rpc_bind_address": "127.0.0.1",
+    "rpc_port": 8899,
+    "accounts_index_limit": "25GB",
+    "accounts_db_write_cache_limit": "4GB",
+    "no_incremental_snapshots": true,
+    "snapshot_interval_slots": 50000,
+    "maximum_full_snapshots_to_retain": 1,
+    "limit_blockstore_size": 50000000,
+    "log_messages_bytes_limit": 1024,
+    "replay_transactions_threads": 8,
+    "tpu_sigverify_threads": 1,
+    "gossip_validators": [],
+    "follower": false,
+    "follower_no_serve_repair": false,
+    "extra_args": []
+  },
+
+  "mdbx_bench": {
+    "accounts": 1000000,
+    "flush_batch": 50235,
+    "value_bytes": 200,
+    "sizes_from": null,
+    "page_size": 4096,
+    "dir": null,
+    "keep": false
+  },
+
+  "churn": {
+    "rpc": "https://api.mainnet-beta.solana.com",
+    "blocks": 150,
+    "slot": null,
+    "out": "measurements/churn-mainnet.json",
+    "sample_sizes": 400,
+    "fixture_blocks": 20
+  }
+}

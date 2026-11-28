@@ -5,7 +5,7 @@
 //! client should break this test first.
 
 use zmq_transfers::{
-    config::{Config, WireFormat},
+    config::{Document, PluginConfig, WireFormat},
     event::{self, DecodedOp, Header, Leg, OpKind, SlotMarker, TxTransfers, HEADER_LEN},
     publisher::{decode_payload, Outbound, Publisher},
 };
@@ -160,13 +160,26 @@ fn slot_markers_round_trip() {
 // End to end over a real socket
 // ---------------------------------------------------------------------------
 
-fn test_config(endpoint: &str) -> Config {
-    serde_json::from_value(serde_json::json!({
-        "libpath": "unused-in-tests",
-        "endpoint": endpoint,
-        "wire_format": "msgpack",
-    }))
-    .expect("test config parses")
+/// A plugin section for tests, via a real config document so the tests
+/// exercise the same loading path the plugin does.
+fn test_config(endpoint: &str) -> PluginConfig {
+    let dir = std::env::temp_dir().join(format!(
+        "zmq-wire-cfg-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "libpath": "unused-in-tests",
+            "plugin": { "endpoint": endpoint, "wire_format": "msgpack" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Document::load(&path).expect("test config parses").plugin
 }
 
 /// Publish through a real PUB socket and read it back through a SUB socket.

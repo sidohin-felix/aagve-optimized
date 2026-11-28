@@ -15,7 +15,9 @@ accounts-index rework is worth it.
 | --- | --- |
 | [crates/zmq-transfers](crates/zmq-transfers) | The plugin: a `cdylib` the validator loads in-process |
 | [crates/zmq-subscriber](crates/zmq-subscriber) | `zmq-xfer-sub`, a test subscriber that prints the stream as JSON |
-| [config/](config) | Example plugin configs and the Tier 1 `agave-validator` invocation |
+| [config.json](config.json) | **The** config file. Every tool reads it; none takes flags |
+| [crates/follower-config](crates/follower-config) | The config document, shared by everything, plus `follower-args` |
+| [config/follower-tier1.sh](config/follower-tier1.sh) | Runs `agave-validator` with the flags `config.json` describes |
 | [scripts/make_fixtures.py](scripts/make_fixtures.py) | Pulls test fixtures from real mainnet blocks |
 | [patches/tier2-follower](patches/tier2-follower) | The Tier 2 `--follower` patch series for Agave |
 | [docs/tier2-follower-notes.md](docs/tier2-follower-notes.md) | What that patch does, and which Tier 2 items turned out to be wrong |
@@ -59,16 +61,31 @@ process, so a mismatched build is undefined behaviour, not a version error.
 cargo test
 ```
 
+Everything is configured by one file, [config.json](config.json), and **no tool
+takes command-line flags.** Each binary accepts a single optional positional
+argument — the config path — falling back to `$FOLLOWER_CONFIG` and then to
+`./config.json`.
+
+Edit `config.json`, then:
+
 ```bash
-LEDGER=/mnt/ledger PLUGIN_CONFIG=/opt/solana/etc/zmq-transfers.json \
-  ./config/follower-tier1.sh
+./config/follower-tier1.sh
 ```
 
-Then watch the stream:
+```bash
+./target/release/zmq-xfer-sub
+```
+
+The run script holds no flag list. `follower-args` turns the `validator`
+section into an `agave-validator` command line, so the flags are validated and
+unit-tested rather than being a shell string that drifts. To see what will run:
 
 ```bash
-./target/release/zmq-xfer-sub --mint EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v
+cargo run --release -p follower-config --bin follower-args
 ```
+
+`--geyser-plugin-config` points back at `config.json` itself, so the path is
+never written down twice.
 
 ## The stream
 
@@ -148,9 +165,25 @@ the fee. `publish_failed` is off by default.
 
 ## Configuration
 
-See [config/zmq-transfers.json](config/zmq-transfers.json). Unknown fields are
-rejected at startup: a typo in a flag should stop the node, not silently
-publish nothing for a week.
+One file, [config.json](config.json), with a section per tool:
+
+| Section | Read by |
+| --- | --- |
+| `libpath` (top level) | Agave, to `dlopen` the plugin. It must be at the top level, which is why everything else is nested |
+| `plugin` | the `zmq-transfers` Geyser plugin |
+| `subscriber` | `zmq-xfer-sub` |
+| `validator` | `follower-args`, which turns it into the `agave-validator` command line |
+| `mdbx_bench` | `mdbx-bench` |
+| `churn` | `scripts/measure_account_churn.py`, `scripts/make_fixtures.py` |
+
+Unknown fields **and** unknown section names are rejected at startup: a typo
+should stop the node, not silently publish nothing for a week.
+
+Two settings chain rather than being repeated, because a subscriber that
+disagrees with the publisher decodes nothing: `subscriber.endpoint` and
+`subscriber.wire_format` default to the plugin's when left `null`.
+
+### `plugin`
 
 | Field | Default | Notes |
 | --- | --- | --- |
@@ -167,6 +200,29 @@ publish nothing for a week.
 | `sndhwm` | 100000 | `ZMQ_SNDHWM`; `PUB` drops here |
 | `max_pending_banks` | 512 | evict if finalization notifications stop arriving |
 | `stats_every_slots` | 0 (off) | log a counter line every N slots |
+
+### Common variations
+
+Rather than ship near-duplicate config files, here are the fields to change:
+
+* **Watch every mint:** `plugin.mints: []`.
+* **Watch SOL and wrapped SOL:** `plugin.publish_sol: true` and
+  `plugin.mints: ["So11111111111111111111111111111111111111112"]`.
+* **Debug by eye:** `plugin.wire_format: "json"`, `plugin.stats_every_slots: 100`,
+  `subscriber.all: true`.
+* **Run the Tier 2 patched build:** `validator.follower: true` (and optionally
+  `validator.follower_no_serve_repair: true`). Stock Agave rejects these; see
+  [patches/tier2-follower](patches/tier2-follower).
+
+### `validator`
+
+Flags were checked against Agave `27e36ed`, and two traps are encoded in the
+types rather than left as comments: `--limit-ledger-size` has been renamed, so
+only `limit_blockstore_size` exists; and Agave *ignores*
+`--full-snapshot-interval-slots` when incremental snapshots are off, so only
+`snapshot_interval_slots` is exposed. `accounts_index_limit` is checked against
+the enumerated set Agave accepts, and `extra_args` passes anything unmodelled
+straight through.
 
 ## Tokens
 
@@ -217,8 +273,8 @@ a wrap is a lamport change with no explaining instruction. Because it is valid
 only on a native token account, its mint is known to be wrapped SOL even when
 the account's net balance over the transaction is zero and so produces no leg.
 
-[config/zmq-transfers-sol.json](config/zmq-transfers-sol.json) is a starting
-config for watching SOL and wrapped SOL together.
+To watch SOL and wrapped SOL together, set `plugin.publish_sol: true` and put
+the wSOL mint in `plugin.mints`.
 
 What this stream does **not** cover for SOL: anything that changes a lamport
 balance outside a transaction — epoch staking and voting rewards, and the
@@ -247,6 +303,9 @@ To refresh them from current mainnet:
 ```bash
 python3 scripts/make_fixtures.py
 ```
+
+It reads `churn.rpc`, `churn.slot` and `churn.fixture_blocks` from
+`config.json`; like everything else, it takes no flags.
 
 The wire tests pin the header layout byte for byte and run the publisher and
 the `zmq-xfer-sub` binary against each other over a real socket.

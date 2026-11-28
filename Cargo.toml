@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/zmq-transfers", "crates/zmq-subscriber", "crates/colored-index", "crates/mdbx-bench"]
+members = [
+    "crates/follower-config",
+    "crates/zmq-transfers",
+    "crates/zmq-subscriber",
+    "crates/colored-index",
+    "crates/mdbx-bench",
+]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +15,7 @@ rust-version = "1.98.1"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+follower-config = { path = "crates/follower-config" }
 agave-geyser-plugin-interface = "=8.0.0"
 solana-clock = "4.0.0"
 solana-message = "6.0.0"

@@ -34,11 +34,16 @@ slots, which is what sets the flush interval: if accounts repeat heavily, a
 longer interval writes each leaf page once instead of many times; if they do
 not, a longer interval buys nothing.
 
+Settings come from the ``churn`` section of ``config.json``; this script takes
+no flags. The one thing it cannot read from the config is which config to read,
+so that is an optional positional argument, falling back to ``$FOLLOWER_CONFIG``
+and then to ``./config.json``.
+
 Usage:
-    python3 scripts/measure_account_churn.py --blocks 120 --out churn.json
+    python3 scripts/measure_account_churn.py
+    python3 scripts/measure_account_churn.py path/to/config.json
 """
 
-import argparse
 import collections
 import http.client
 import json
@@ -129,23 +134,41 @@ def summarize(name, values):
     }
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--rpc", default=os.environ.get("SOLANA_RPC", DEFAULT_RPC))
-    ap.add_argument("--blocks", type=int, default=120)
-    ap.add_argument("--slot", type=int, default=None, help="start slot (default: recent finalized)")
-    ap.add_argument("--out", default="churn.json")
-    ap.add_argument(
-        "--sample-sizes",
-        type=int,
-        default=400,
-        help="how many touched accounts to size via getMultipleAccounts (0 to skip)",
-    )
-    args = ap.parse_args()
+def load_config(argv):
+    """The ``churn`` section of the one config file.
 
-    start = args.slot
+    Kept deliberately dumb: the Rust side validates the whole document, so this
+    only needs to read it and fall back to the same defaults.
+    """
+    explicit = argv[1] if len(argv) > 1 else None
+    if explicit in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
+    path = explicit or os.environ.get("FOLLOWER_CONFIG") or "config.json"
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        raise SystemExit(f"error: no config at {path!r}; pass one as the first argument")
+    except ValueError as e:
+        raise SystemExit(f"error: cannot parse {path!r}: {e}")
+    churn = doc.get("churn") or {}
+    return {
+        "rpc": churn.get("rpc", DEFAULT_RPC),
+        "blocks": int(churn.get("blocks", 150)),
+        "slot": churn.get("slot"),
+        "out": churn.get("out", "measurements/churn-mainnet.json"),
+        "sample_sizes": int(churn.get("sample_sizes", 400)),
+        "fixture_blocks": churn.get("fixture_blocks"),
+    }
+
+
+def main():
+    cfg = load_config(sys.argv)
+
+    start = cfg["slot"]
     if start is None:
-        start = rpc(args.rpc, "getSlot", [{"commitment": "finalized"}]) - 40
+        start = rpc(cfg["rpc"], "getSlot", [{"commitment": "finalized"}]) - 40
 
     per_slot = []           # (slot, declared, effective, changed) counts
     effective_sets = []     # ordered per-slot sets, for the window analysis
@@ -153,10 +176,10 @@ def main():
     skipped = 0
     slot = start
 
-    while len(per_slot) < args.blocks:
+    while len(per_slot) < cfg["blocks"]:
         try:
             block = rpc(
-                args.rpc,
+                cfg["rpc"],
                 "getBlock",
                 [
                     slot,
@@ -193,7 +216,7 @@ def main():
         tx_counts.append(len(block["transactions"]))
         if len(per_slot) % 10 == 0:
             print(
-                f"  {len(per_slot)}/{args.blocks} slots "
+                f"  {len(per_slot)}/{cfg["blocks"]} slots "
                 f"(latest: {len(effective)} effective writes, {len(block['transactions'])} txs)",
                 file=sys.stderr,
             )
@@ -232,21 +255,21 @@ def main():
     # prototype. dataSlice length 0 keeps the response tiny while still
     # returning `space`.
     sizes = []
-    if args.sample_sizes:
+    if cfg["sample_sizes"]:
         pool = []
         for s in effective_sets:
             pool.extend(s)
         # Deterministic spread across the sample rather than the first N, which
         # would be biased toward whatever one slot touched.
         uniq = sorted(set(pool))
-        step = max(1, len(uniq) // args.sample_sizes)
-        picks = uniq[::step][: args.sample_sizes]
+        step = max(1, len(uniq) // cfg["sample_sizes"])
+        picks = uniq[::step][: cfg["sample_sizes"]]
         print(f"  sizing {len(picks)} accounts...", file=sys.stderr)
         for i in range(0, len(picks), 100):
             chunk = picks[i : i + 100]
             try:
                 res = rpc(
-                    args.rpc,
+                    cfg["rpc"],
                     "getMultipleAccounts",
                     [chunk, {"encoding": "base64", "dataSlice": {"offset": 0, "length": 0}}],
                 )
@@ -262,7 +285,7 @@ def main():
     changed_counts = [p["lamports_changed"] for p in per_slot]
 
     out = {
-        "rpc": args.rpc,
+        "rpc": cfg["rpc"],
         "start_slot": start,
         "slots_measured": len(per_slot),
         "slots_skipped_or_failed": skipped,
@@ -297,9 +320,9 @@ def main():
         "sampled_sizes": sizes,
     }
 
-    with open(args.out, "w") as f:
+    with open(cfg["out"], "w") as f:
         json.dump(out, f, indent=2)
-    print(f"\nwrote {args.out}", file=sys.stderr)
+    print(f"\nwrote {cfg["out"]}", file=sys.stderr)
 
     for row in out["per_slot_distinct_accounts"]:
         print(

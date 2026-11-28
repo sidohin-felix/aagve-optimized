@@ -398,6 +398,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "059c31d7d36c43fe39d89e55711858b4da8be7eb6dabac23c7289b1a19489406"
 
 [[package]]
+name = "follower-config"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -546,6 +556,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mdbx-bench"
 version = "0.1.0"
 dependencies = [
+ "follower-config",
  "libmdbx",
  "mdbx-sys",
  "serde",
@@ -1467,6 +1478,7 @@ dependencies = [
 name = "zmq-subscriber"
 version = "0.1.0"
 dependencies = [
+ "follower-config",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -1492,6 +1504,7 @@ dependencies = [
  "agave-geyser-plugin-interface",
  "bs58",
  "crossbeam-channel",
+ "follower-config",
  "log",
  "rmp-serde",
  "serde",

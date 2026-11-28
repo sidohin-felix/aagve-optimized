@@ -221,62 +221,14 @@ fn fill_record(buf: &mut [u8], key: &[u8; 32], generation: u8) {
     }
 }
 
-struct Args {
-    accounts: u64,
-    flush_batch: u64,
-    value_bytes: Option<usize>,
-    sizes: Option<PathBuf>,
-    page_size: usize,
-    dir: PathBuf,
-    keep: bool,
-}
-
-fn usage() -> &'static str {
-    "\
-mdbx-bench — measure MDBX page structure and write amplification
-
-  --accounts N        accounts to bulk load (default 1000000)
-  --flush-batch K     distinct accounts to update in the measured flush
-                      (default 50235: the measured 150-slot window)
-  --value-bytes N     fixed value size instead of the measured distribution
-  --sizes PATH        churn measurement to take the size histogram from
-  --page-size N       MDBX page size, bytes (default 4096)
-  --dir PATH          where to put the database (default: a temp dir)
-  --keep              do not delete the database afterwards
-"
-}
-
-fn parse_args() -> Result<Args, String> {
-    let mut a = Args {
-        accounts: 1_000_000,
-        flush_batch: 50_235,
-        value_bytes: None,
-        sizes: None,
-        page_size: 4096,
-        dir: std::env::temp_dir().join(format!("mdbx-bench-{}", std::process::id())),
-        keep: false,
-    };
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        let mut val = || it.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--accounts" => a.accounts = val()?.parse().map_err(|_| "bad --accounts")?,
-            "--flush-batch" => a.flush_batch = val()?.parse().map_err(|_| "bad --flush-batch")?,
-            "--value-bytes" => {
-                a.value_bytes = Some(val()?.parse().map_err(|_| "bad --value-bytes")?)
-            }
-            "--sizes" => a.sizes = Some(PathBuf::from(val()?)),
-            "--page-size" => a.page_size = val()?.parse().map_err(|_| "bad --page-size")?,
-            "--dir" => a.dir = PathBuf::from(val()?),
-            "--keep" => a.keep = true,
-            "-h" | "--help" => {
-                print!("{}", usage());
-                std::process::exit(0);
-            }
-            other => return Err(format!("unknown argument {other:?}")),
-        }
-    }
-    Ok(a)
+fn usage() -> String {
+    format!(
+        "mdbx-bench [CONFIG]\n\n\
+         Reads the `mdbx_bench` section of CONFIG (default: ${}, else {}).\n\
+         All settings live there; this tool takes no flags.\n",
+        follower_config::PATH_ENV,
+        follower_config::DEFAULT_PATH
+    )
 }
 
 fn human(bytes: f64) -> String {
@@ -291,32 +243,42 @@ fn human(bytes: f64) -> String {
 }
 
 fn main() -> Result<(), String> {
-    let args = match parse_args() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("error: {e}\n\n{}", usage());
-            std::process::exit(2);
-        }
-    };
+    let explicit = std::env::args().nth(1);
+    if matches!(explicit.as_deref(), Some("-h") | Some("--help")) {
+        print!("{}", usage());
+        return Ok(());
+    }
+    let doc =
+        follower_config::Document::load_default(explicit.as_deref()).map_err(|e| e.to_string())?;
+    let cfg = &doc.mdbx_bench;
 
-    let model = match (&args.value_bytes, &args.sizes) {
+    let model = match (&cfg.value_bytes, &cfg.sizes_from) {
         (Some(n), _) => SizeModel::fixed(*n),
-        (None, Some(p)) => SizeModel::from_measurement(p)?,
+        (None, Some(p)) => SizeModel::from_measurement(&PathBuf::from(p))?,
+        // Close to the measured median of a *touched* account (137 B) plus the
+        // fixed record overhead.
         (None, None) => SizeModel::fixed(200),
     };
 
-    std::fs::create_dir_all(&args.dir).map_err(|e| format!("{}: {e}", args.dir.display()))?;
-    println!("database: {}", args.dir.display());
+    // A temp directory unless the config names one, so a default run leaves
+    // nothing behind on a disk that may be nearly full.
+    let dir =
+        cfg.dir.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("mdbx-bench-{}", std::process::id()))
+        });
+
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    println!("database: {}", dir.display());
     println!(
         "accounts: {}  page size: {} B  values: {} (mean {:.0} B)",
-        args.accounts,
-        args.page_size,
+        cfg.accounts,
+        cfg.page_size,
         model.label,
         model.mean()
     );
 
     let options = DatabaseOptions {
-        page_size: Some(PageSize::Set(args.page_size)),
+        page_size: Some(PageSize::Set(cfg.page_size)),
         max_tables: Some(4),
         mode: Mode::ReadWrite(ReadWriteOptions {
             // Durability here comes from the checkpoint-and-replay scheme in
@@ -336,7 +298,7 @@ fn main() -> Result<(), String> {
         ..Default::default()
     };
 
-    let db: Database<NoWriteMap> = Database::open_with_options(&args.dir, options)
+    let db: Database<NoWriteMap> = Database::open_with_options(&dir, options)
         .map_err(|e| format!("cannot open database: {e}"))?;
 
     // ---- bulk load -------------------------------------------------------
@@ -344,10 +306,10 @@ fn main() -> Result<(), String> {
     // Keys are generated then sorted, because the design's bootstrap plan
     // external-sorts the snapshot before loading so MDBX can append rather
     // than split pages on random inserts.
-    println!("\ngenerating and sorting {} keys...", args.accounts);
+    println!("\ngenerating and sorting {} keys...", cfg.accounts);
     let t0 = Instant::now();
     let mut rng = Rng(0x5EED_1234_5678_9ABC);
-    let mut keys: Vec<[u8; 32]> = (0..args.accounts).map(|_| rng.key()).collect();
+    let mut keys: Vec<[u8; 32]> = (0..cfg.accounts).map(|_| rng.key()).collect();
     keys.sort_unstable();
     keys.dedup();
     let n = keys.len() as u64;
@@ -444,11 +406,11 @@ fn main() -> Result<(), String> {
     // The free list is empty right after the load, so every page this
     // transaction dirties has to be allocated at the end of the file. The
     // growth in last_pgno is therefore exactly the pages written.
-    let k = args.flush_batch.min(n);
+    let k = cfg.flush_batch.min(n);
     println!("\n--- flush of {k} distinct accounts ---");
     let before = db.info().map_err(|e| format!("info: {e}"))?.last_pgno() as u64;
-    let data_file = args.dir.join("mdbx.dat");
-    let hashes_before = block_hashes(&data_file, args.page_size)
+    let data_file = dir.join("mdbx.dat");
+    let hashes_before = block_hashes(&data_file, cfg.page_size)
         .map_err(|e| format!("{}: {e}", data_file.display()))?;
 
     let mut pick = Rng(0xDEAD_BEEF_CAFE_0001);
@@ -493,7 +455,7 @@ fn main() -> Result<(), String> {
     let after = db.info().map_err(|e| format!("info: {e}"))?.last_pgno() as u64;
     let file_growth_pages = after.saturating_sub(before);
 
-    let hashes_after = block_hashes(&data_file, args.page_size)
+    let hashes_after = block_hashes(&data_file, cfg.page_size)
         .map_err(|e| format!("{}: {e}", data_file.display()))?;
     let pages_written = changed_blocks(&hashes_before, &hashes_after) as u64;
     let bytes_written = pages_written * page;
@@ -537,11 +499,11 @@ fn main() -> Result<(), String> {
         );
     }
 
-    if !args.keep {
-        let _ = std::fs::remove_dir_all(&args.dir);
-        println!("\nremoved {}", args.dir.display());
+    if !cfg.keep {
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("\nremoved {}", dir.display());
     } else {
-        println!("\nkept {}", args.dir.display());
+        println!("\nkept {}", dir.display());
     }
     Ok(())
 }

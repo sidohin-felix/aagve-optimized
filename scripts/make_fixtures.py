@@ -12,11 +12,15 @@ into outer-then-inner order with ``ix_path`` set, exactly as
 ``adapter::to_view`` does at runtime. A fixture is therefore what the plugin
 would hand the extractor for that transaction.
 
+Settings come from the ``churn`` section of ``config.json`` (``rpc``, ``slot``,
+and ``fixture_blocks`` for how many blocks to scan); this script takes no flags.
+Pass a config path as the single optional argument.
+
 Usage:
-    python3 scripts/make_fixtures.py [--slot N] [--blocks N] [--rpc URL]
+    python3 scripts/make_fixtures.py
+    python3 scripts/make_fixtures.py path/to/config.json
 """
 
-import argparse
 import collections
 import http.client
 import json
@@ -419,26 +423,45 @@ def b58decode(s):
     out = num.to_bytes((num.bit_length() + 7) // 8, "big") if num else b""
     pad = len(s) - len(s.lstrip("1"))
     return b"\x00" * pad + out
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
-    ap.add_argument("--slot", type=int, default=None, help="start slot; default: recent finalized")
-    ap.add_argument("--blocks", type=int, default=20)
-    args = ap.parse_args()
+def load_config(argv):
+    """The ``churn`` section of the one config file."""
+    explicit = argv[1] if len(argv) > 1 else None
+    if explicit in ("-h", "--help"):
+        print(__doc__)
+        raise SystemExit(0)
+    path = explicit or os.environ.get("FOLLOWER_CONFIG") or "config.json"
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        raise SystemExit(f"error: no config at {path!r}; pass one as the first argument")
+    except ValueError as e:
+        raise SystemExit(f"error: cannot parse {path!r}: {e}")
+    churn = doc.get("churn") or {}
+    return {
+        "rpc": churn.get("rpc", "https://api.mainnet-beta.solana.com"),
+        "slot": churn.get("slot"),
+        # Fixture hunting wants fewer blocks than a churn measurement.
+        "blocks": int(churn.get("fixture_blocks") or 20),
+    }
 
-    start = args.slot
+
+def main():
+    cfg = load_config(sys.argv)
+
+    start = cfg["slot"]
     if start is None:
-        start = rpc(args.rpc, "getSlot", [{"commitment": "finalized"}]) - 40
+        start = rpc(cfg["rpc"], "getSlot", [{"commitment": "finalized"}]) - 40
 
     os.makedirs(OUT_DIR, exist_ok=True)
     found = {}
     scanned = 0
 
     slot = start
-    while scanned < args.blocks:
+    while scanned < cfg["blocks"]:
         try:
             block = rpc(
-                args.rpc,
+                cfg["rpc"],
                 "getBlock",
                 [
                     slot,

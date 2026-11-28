@@ -5,10 +5,11 @@
 
 use std::{
     io::{BufRead, BufReader},
+    path::PathBuf,
     process::{Command, Stdio},
 };
 use zmq_transfers::{
-    config::Config,
+    config::{Document, PluginConfig},
     event::{DecodedOp, Leg, OpKind, SlotMarker, TxTransfers},
     publisher::{Outbound, Publisher},
 };
@@ -57,12 +58,27 @@ fn sample(mint: &str, slot: u64) -> TxTransfers {
     }
 }
 
-fn config(endpoint: &str) -> Config {
-    serde_json::from_value(serde_json::json!({
-        "libpath": "unused",
-        "endpoint": endpoint,
-    }))
-    .unwrap()
+/// Write a config document and return its path.
+///
+/// The subscriber binary takes no flags, so a test has to hand it a real
+/// config file — which is the point of what this tests.
+fn write_config(dir: &std::path::Path, endpoint: &str, mint: &str, limit: u64) -> PathBuf {
+    let path = dir.join("config.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "libpath": "unused",
+            "plugin": { "endpoint": endpoint },
+            "subscriber": { "mints": [mint], "limit": limit },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+fn plugin_config(path: &std::path::Path) -> PluginConfig {
+    Document::load(path).expect("config parses").plugin
 }
 
 /// Publish USDC and USDT while the subscriber filters USDC, and read its
@@ -73,10 +89,12 @@ fn the_cli_prints_the_mint_it_subscribed_to() {
     std::fs::create_dir_all(&dir).unwrap();
     let endpoint = format!("ipc://{}/pub.sock", dir.display());
 
-    let publisher = Publisher::start(&config(&endpoint)).expect("publisher binds");
+    let cfg_path = write_config(&dir, &endpoint, USDC, 1);
+    let publisher = Publisher::start(&plugin_config(&cfg_path)).expect("publisher binds");
 
+    // One positional argument, the config path. No flags.
     let mut child = Command::new(env!("CARGO_BIN_EXE_zmq-xfer-sub"))
-        .args(["--endpoint", &endpoint, "--mint", USDC, "--limit", "1"])
+        .arg(&cfg_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -139,14 +157,39 @@ fn the_cli_prints_the_mint_it_subscribed_to() {
 }
 
 #[test]
-fn the_cli_rejects_an_unknown_flag() {
+fn a_missing_config_is_a_usage_error() {
+    // There are no flags left to get wrong; the one way to invoke this
+    // wrongly is to point it at a config that is not there.
     let out = Command::new(env!("CARGO_BIN_EXE_zmq-xfer-sub"))
-        .arg("--not-a-flag")
+        .arg("/nonexistent/config.json")
         .output()
         .expect("runs");
     assert_eq!(out.status.code(), Some(2), "usage error exits 2");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--not-a-flag"), "names the flag: {stderr}");
+    assert!(
+        stderr.contains("/nonexistent/config.json"),
+        "names the config it could not read: {stderr}"
+    );
+}
+
+#[test]
+fn a_bad_config_is_reported_not_ignored() {
+    let dir = std::env::temp_dir().join(format!("zmq-cli-badcfg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    std::fs::write(&path, r#"{ "libpath": "x.so", "subscribr": {} }"#).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_zmq-xfer-sub"))
+        .arg(&path)
+        .output()
+        .expect("runs");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("subscribr"),
+        "a mistyped section must be named, not silently defaulted: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -157,14 +200,8 @@ fn the_cli_prints_usage() {
         .expect("runs");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for flag in [
-        "--endpoint",
-        "--mint",
-        "--sol",
-        "--slots",
-        "--json",
-        "--limit",
-    ] {
-        assert!(stdout.contains(flag), "usage should mention {flag}");
-    }
+    assert!(
+        stdout.contains("CONFIG") && stdout.contains("no flags"),
+        "usage should say it is config-driven: {stdout}"
+    );
 }
