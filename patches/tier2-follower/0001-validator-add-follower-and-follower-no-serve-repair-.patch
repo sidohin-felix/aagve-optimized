@@ -1,0 +1,70 @@
+From 16daabbf85b49e596ee9b38bb188fc2adf826bcf Mon Sep 17 00:00:00 2001
+From: sidohin-felix <sidohin.felix@gmail.com>
+Date: Sat, 28 Nov 2026 22:13:20 +0400
+Subject: [PATCH 1/4] validator: add --follower and --follower-no-serve-repair
+ flags
+
+Define the CLI surface for follower mode. Nothing reads them yet.
+
+A follower verifies the chain but never votes and never produces blocks, so
+the services that exist only to serve a leader are dead weight. --no-voting
+does not help: it only clears the vote keypairs in core/src/validator.rs, and
+every service is still constructed.
+
+--restricted-repair-only-mode is not the answer either. It calls remove_tvu(),
+so the node is no longer advertised as a Turbine destination and has to repair
+every block it wants, which costs far more than the services it saves.
+
+Serving repair is kept under its own flag rather than implied by --follower:
+declining to answer repair makes this node a worse peer for the cluster, which
+is a choice an operator should make deliberately.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ validator/src/commands/run/args.rs | 33 ++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/validator/src/commands/run/args.rs b/validator/src/commands/run/args.rs
+index c9f8ed2..965afe9 100644
+--- a/validator/src/commands/run/args.rs
++++ b/validator/src/commands/run/args.rs
+@@ -208,6 +208,39 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a,
+             .takes_value(false)
+             .help("Launch validator without voting"),
+     )
++    .arg(
++        Arg::with_name("follower")
++            .long("follower")
++            .takes_value(false)
++            .help(
++                "Run as a verifying follower: skip the services that only a voting, \
++                 block-producing node needs",
++            )
++            .long_help(
++                "Run as a verifying follower. The node still receives shreds over Turbine, \
++                 replays every transaction and tracks finality, but the services that exist \
++                 only to serve a leader are never constructed: the TPU, meaning both QUIC \
++                 servers, TPU sigverify, banking, forwarding and broadcast. The corresponding \
++                 ports are not published in gossip, so peers do not send transactions here. The \
++                 --no-voting flag is implicit when this flag is enabled. Unlike \
++                 --restricted-repair-only-mode, the TVU is left intact, so the node keeps \
++                 receiving blocks over Turbine instead of having to repair every one of them.",
++            ),
++    )
++    .arg(
++        Arg::with_name("follower_no_serve_repair")
++            .long("follower-no-serve-repair")
++            .takes_value(false)
++            .requires("follower")
++            .help("With --follower, also stop answering repair requests from other nodes")
++            .long_help(
++                "With --follower, also stop answering repair requests from other nodes: the \
++                 ServeRepairService is not constructed and the repair port is not published in \
++                 gossip. This saves CPU and outbound bandwidth at the cost of making this node a \
++                 worse peer for the rest of the cluster, so it is deliberately not implied by \
++                 --follower. The node can still request repair for itself.",
++            ),
++    )
+     .arg(
+         Arg::with_name("restricted_repair_only_mode")
+             .long("restricted-repair-only-mode")

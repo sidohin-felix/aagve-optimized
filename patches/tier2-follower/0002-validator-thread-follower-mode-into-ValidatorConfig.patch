@@ -1,0 +1,123 @@
+From f1804e5b0699a24334aeb7ea0d6630ab2bf5dbbb Mon Sep 17 00:00:00 2001
+From: sidohin-felix <sidohin.felix@gmail.com>
+Date: Sat, 28 Nov 2026 22:13:34 +0400
+Subject: [PATCH 2/4] validator: thread follower mode into ValidatorConfig
+
+Adds ValidatorConfig::follower_mode and ::follower_serve_repair, reads the two
+flags in execute.rs, and stops publishing the sockets a follower never serves.
+
+--follower implies --no-voting, matching how --restricted-repair-only-mode
+already behaves.
+
+The gossip side is separate from the service side. node.info.remove_tpu() and
+friends only drop the socket from this node's ContactInfo advertisement
+(gossip/src/contact_info.rs), so peers stop sending there; they do not stop
+the service from being constructed. That is the next commit. Both halves are
+needed: dropping the service while still advertising the port would black-hole
+transactions that peers forward here.
+
+The TVU ports stay published. That is the whole difference from
+--restricted-repair-only-mode, which removes them and so forces the node to
+repair every block instead of receiving it over Turbine.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/validator.rs                  | 11 +++++++++++
+ local-cluster/src/validator_configs.rs |  2 ++
+ validator/src/commands/run/execute.rs  | 27 +++++++++++++++++++++++++-
+ 3 files changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index 36dc888..665d37b 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -322,6 +322,15 @@ pub struct ValidatorConfig {
+     pub expected_bank_hash: Option<Hash>,
+     pub expected_shred_version: Option<u16>,
+     pub voting_disabled: bool,
++    /// Run as a verifying follower: skip constructing the services that exist
++    /// only to serve a leader. Implies `voting_disabled`.
++    ///
++    /// This is not the same as `voting_disabled`, which only clears the vote
++    /// keypairs — every service is still built and running under that flag.
++    pub follower_mode: bool,
++    /// Answer repair requests from other nodes. Only consulted in
++    /// `follower_mode`; a normal validator always serves repair.
++    pub follower_serve_repair: bool,
+     pub account_paths: Vec<PathBuf>,
+     pub rpc_config: JsonRpcConfig,
+     /// Specifies which plugins to start up with
+@@ -402,6 +411,8 @@ impl ValidatorConfig {
+             expected_bank_hash: None,
+             expected_shred_version: None,
+             voting_disabled: false,
++            follower_mode: false,
++            follower_serve_repair: true,
+             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
+             blockstore_options: BlockstoreOptions::default_for_tests(),
+             account_paths: Vec::new(),
+diff --git a/local-cluster/src/validator_configs.rs b/local-cluster/src/validator_configs.rs
+index 7a2bc31..e923f7c 100644
+--- a/local-cluster/src/validator_configs.rs
++++ b/local-cluster/src/validator_configs.rs
+@@ -11,6 +11,8 @@ pub fn safe_clone_config(config: &ValidatorConfig) -> ValidatorConfig {
+         expected_bank_hash: config.expected_bank_hash,
+         expected_shred_version: config.expected_shred_version,
+         voting_disabled: config.voting_disabled,
++        follower_mode: config.follower_mode,
++        follower_serve_repair: config.follower_serve_repair,
+         account_paths: config.account_paths.clone(),
+         rpc_config: config.rpc_config.clone(),
+         on_start_geyser_plugin_config_files: config.on_start_geyser_plugin_config_files.clone(),
+diff --git a/validator/src/commands/run/execute.rs b/validator/src/commands/run/execute.rs
+index 4d70ff4..56a6b5d 100644
+--- a/validator/src/commands/run/execute.rs
++++ b/validator/src/commands/run/execute.rs
+@@ -381,6 +381,9 @@ pub fn execute(
+     let contact_debug_interval = value_t_or_exit!(matches, "contact_debug_interval", u64);
+ 
+     let restricted_repair_only_mode = matches.is_present("restricted_repair_only_mode");
++    let follower_mode = matches.is_present("follower");
++    // Only meaningful with --follower; clap enforces that with `.requires()`.
++    let follower_no_serve_repair = matches.is_present("follower_no_serve_repair");
+     let use_direct_io = !matches.is_present("no_accounts_db_snapshots_direct_io");
+     let accounts_db_config =
+         args::accounts_db_config::new_config(matches, &ledger_path, &num_threads, use_direct_io)?;
+@@ -469,7 +472,11 @@ pub fn execute(
+             )
+         }),
+         pubsub_config: run_args.pub_sub_config,
+-        voting_disabled: matches.is_present("no_voting") || restricted_repair_only_mode,
++        voting_disabled: matches.is_present("no_voting")
++            || restricted_repair_only_mode
++            || follower_mode,
++        follower_mode,
++        follower_serve_repair: !follower_no_serve_repair,
+         wait_for_supermajority: value_t!(matches, "wait_for_supermajority", Slot).ok(),
+         known_validators: run_args.known_validators,
+         repair_validators,
+@@ -640,6 +647,24 @@ pub fn execute(
+         node.sockets.ip_echo = None;
+     }
+ 
++    if follower_mode {
++        // A follower accepts no transactions, so publishing the TPU ports only
++        // invites traffic it will drop. The TVU ports stay published: this node
++        // still wants blocks over Turbine, which is the whole difference from
++        // --restricted-repair-only-mode.
++        node.info.remove_tpu();
++        node.info.remove_tpu_forwards();
++        // It never votes, so it has no reason to be sent consensus messages.
++        // Staked nodes push only to the staked set anyway
++        // (votor/src/peer_list_updater.rs), so for an unstaked node this is
++        // mostly a statement of intent.
++        node.info.remove_alpenglow();
++
++        if follower_no_serve_repair {
++            node.info.remove_serve_repair();
++        }
++    }
++
+     if !private_rpc {
+         macro_rules! set_socket {
+             ($method:ident, $addr:expr, $name:literal) => {

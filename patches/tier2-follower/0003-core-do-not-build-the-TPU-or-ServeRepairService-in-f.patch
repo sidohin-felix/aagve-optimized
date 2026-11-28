@@ -1,0 +1,247 @@
+From 8431c38d522ba6c6d9dec7872c74c18037fc7eb4 Mon Sep 17 00:00:00 2001
+From: sidohin-felix <sidohin.felix@gmail.com>
+Date: Sat, 28 Nov 2026 22:13:58 +0400
+Subject: [PATCH 3/4] core: do not build the TPU or ServeRepairService in
+ follower mode
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Makes Validator::tpu and Validator::serve_repair_service Option, skips
+constructing them, and makes join() conditional.
+
+The TPU is the large win: FetchStage, SigVerifyStage, BankingStage, the
+forwarding stage, BroadcastStage, two stake-weighted QUIC servers, the TPU
+entry notifier and the staked-nodes updater service. None of it does anything
+on a node that never holds a leader slot, and the two QUIC servers hold open
+listening sockets for traffic the node would only drop.
+
+Nothing else needs what the TPU consumed. transaction_recorder and
+entry_receiver come from the PohRecorder, which is still built because
+ReplayStage resets it and reads shared_leader_state(). transaction_status_sender
+is cloned for the TVU before the TPU takes the original, so transaction
+notifications — and any Geyser plugin consuming them — are unaffected.
+
+banking_control_receiver is dropped explicitly rather than at the end of
+Validator::new, so an admin RPC call that tries to steer banking fails fast
+instead of being accepted into a channel nobody reads.
+
+ServeRepairService is only skipped under --follower-no-serve-repair. Requesting
+repair is a separate path inside the TVU's RepairService and is untouched, so
+the node still repairs its own gaps.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/validator.rs | 166 ++++++++++++++++++++++++++----------------
+ 1 file changed, 104 insertions(+), 62 deletions(-)
+
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index 665d37b..0dda635 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -672,12 +672,15 @@ pub struct Validator {
+     sample_performance_service: Option<SamplePerformanceService>,
+     stats_reporter_service: StatsReporterService,
+     gossip_service: GossipService,
+-    serve_repair_service: ServeRepairService,
++    /// `None` in follower mode with `--follower-no-serve-repair`.
++    serve_repair_service: Option<ServeRepairService>,
+     completed_data_sets_service: Option<CompletedDataSetsService>,
+     snapshot_packager_service: SnapshotPackagerService,
+     poh_recorder: Arc<RwLock<PohRecorder>>,
+     block_creation_loop: BlockCreationLoop,
+-    tpu: Tpu,
++    /// `None` in follower mode: a node that never produces blocks has nothing
++    /// to broadcast and accepts no transactions.
++    tpu: Option<Tpu>,
+     tvu: Tvu,
+     ip_echo_server: Option<solana_net_utils::IpEchoServer>,
+     pub cluster_info: Arc<ClusterInfo>,
+@@ -1564,13 +1567,25 @@ impl Validator {
+ 
+         let (verified_vote_sender, verified_vote_receiver) = EvictingSender::new_bounded(4096);
+ 
+-        let serve_repair_service = ServeRepairService::new(
+-            serve_repair,
+-            node.sockets.serve_repair,
+-            socket_addr_space,
+-            stats_reporter_sender,
+-            exit.clone(),
+-        );
++        // A follower can decline to answer repair requests from other nodes.
++        // It still *requests* repair for itself: that path lives in the TVU's
++        // RepairService, which is untouched.
++        let serve_repair_service =
++            (!config.follower_mode || config.follower_serve_repair).then(|| {
++                ServeRepairService::new(
++                    serve_repair,
++                    node.sockets.serve_repair,
++                    socket_addr_space,
++                    stats_reporter_sender,
++                    exit.clone(),
++                )
++            });
++        if serve_repair_service.is_none() {
++            warn!(
++                "follower mode: not serving repair requests. This node is a less useful peer \
++                 to the rest of the cluster."
++            );
++        }
+ 
+         let vote_history = process_blockstore.process().map_err(|e| {
+             ValidatorError::Other(format!(
+@@ -1672,56 +1687,81 @@ impl Validator {
+                 cancel: cancel.clone(),
+             }
+         };
++        // `banking_control_sender` is handed to the admin RPC service below
++        // whether or not the TPU exists. With no TPU the receiver is dropped,
++        // so an admin RPC call that tries to steer banking gets a send error
++        // rather than silently doing nothing.
+         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
+-        let tpu = Tpu::new_with_client(
+-            &cluster_info,
+-            &poh_recorder,
+-            transaction_recorder,
+-            entry_receiver,
+-            TpuSockets {
+-                broadcast: node.sockets.broadcast,
+-                transactions_quic: node.sockets.tpu_quic,
+-                transactions_forwards_quic: node.sockets.tpu_forwards_quic,
+-                vote_forwarding_client: node.sockets.tpu_vote_forwarding_client,
+-            },
+-            transaction_status_sender,
+-            entry_notification_sender,
+-            blockstore.clone(),
+-            leader_schedule_cache.clone(),
+-            turbine_xdp_sender,
+-            tpu_xdp_sender,
+-            exit.clone(),
+-            node.info.shred_version(),
+-            bank_forks.clone(),
+-            alpenglow_slot_clock,
+-            tpu_forwarding_client_config,
+-            &identity_keypair,
+-            config.runtime_config.log_messages_bytes_limit,
+-            &staked_nodes,
+-            config.staked_nodes_overrides.clone(),
+-            banking_channels,
+-            tpu_quic_server_config,
+-            tpu_fwd_quic_server_config,
+-            prioritization_fee_cache,
+-            tpu_sigverify_threads,
+-            config.block_production_method.clone(),
+-            config.block_production_num_workers,
+-            config.block_production_scheduler_config.clone(),
+-            execution_arenas,
+-            config.filter_keys.clone(),
+-            config.enable_block_production_forwarding,
+-            config.generator_config.clone(),
+-            key_notifiers.clone(),
+-            banking_control_receiver,
+-            config.enable_scheduler_bindings.then(|| {
+-                (
+-                    ledger_path.join("scheduler_bindings.ipc"),
+-                    banking_control_sender.clone(),
+-                )
+-            }),
+-            cancel,
+-            votor_event_sender.clone(),
+-        );
++        let tpu = if config.follower_mode {
++            // A follower never produces a block, so none of the TPU exists for
++            // it: two QUIC servers, TPU sigverify, banking stage, the
++            // forwarding stage, broadcast, the TPU entry notifier and the
++            // staked-nodes updater. `node.info.remove_tpu()` in the validator
++            // binary stops peers sending transactions here in the first place.
++            //
++            // The values the TPU would have taken ownership of — the
++            // PohRecorder's `transaction_recorder` and `entry_receiver`, the
++            // banking channels, the execution arenas, the TPU XDP sender — are
++            // simply never consumed and drop at the end of this function.
++            // Replay's `transaction_status_sender` is a separate clone and is
++            // unaffected, so a Geyser transfer stream keeps working.
++            info!("follower mode: not starting the TPU");
++            // Dropped here rather than at the end of the function so that an
++            // admin RPC caller gets an immediate send error instead of a
++            // request that goes nowhere.
++            drop(banking_control_receiver);
++            None
++        } else {
++            Some(Tpu::new_with_client(
++                &cluster_info,
++                &poh_recorder,
++                transaction_recorder,
++                entry_receiver,
++                TpuSockets {
++                    broadcast: node.sockets.broadcast,
++                    transactions_quic: node.sockets.tpu_quic,
++                    transactions_forwards_quic: node.sockets.tpu_forwards_quic,
++                    vote_forwarding_client: node.sockets.tpu_vote_forwarding_client,
++                },
++                transaction_status_sender,
++                entry_notification_sender,
++                blockstore.clone(),
++                leader_schedule_cache.clone(),
++                turbine_xdp_sender,
++                tpu_xdp_sender,
++                exit.clone(),
++                node.info.shred_version(),
++                bank_forks.clone(),
++                alpenglow_slot_clock,
++                tpu_forwarding_client_config,
++                &identity_keypair,
++                config.runtime_config.log_messages_bytes_limit,
++                &staked_nodes,
++                config.staked_nodes_overrides.clone(),
++                banking_channels,
++                tpu_quic_server_config,
++                tpu_fwd_quic_server_config,
++                prioritization_fee_cache,
++                tpu_sigverify_threads,
++                config.block_production_method.clone(),
++                config.block_production_num_workers,
++                config.block_production_scheduler_config.clone(),
++                execution_arenas,
++                config.filter_keys.clone(),
++                config.enable_block_production_forwarding,
++                config.generator_config.clone(),
++                key_notifiers.clone(),
++                banking_control_receiver,
++                config.enable_scheduler_bindings.then(|| {
++                    (
++                        ledger_path.join("scheduler_bindings.ipc"),
++                        banking_control_sender.clone(),
++                    )
++                }),
++                cancel,
++                votor_event_sender.clone(),
++            ))
++        };
+ 
+         datapoint_info!(
+             "validator-new",
+@@ -1930,9 +1970,9 @@ impl Validator {
+             .expect("snapshot_packager_service");
+ 
+         self.gossip_service.join().expect("gossip_service");
+-        self.serve_repair_service
+-            .join()
+-            .expect("serve_repair_service");
++        if let Some(serve_repair_service) = self.serve_repair_service {
++            serve_repair_service.join().expect("serve_repair_service");
++        }
+         self.stats_reporter_service
+             .join()
+             .expect("stats_reporter_service");
+@@ -1945,7 +1985,9 @@ impl Validator {
+         if let Some(xdp_transmitter) = self.xdp_transmitter {
+             xdp_transmitter.join().expect("xdp_transmitter");
+         }
+-        self.tpu.join().expect("tpu");
++        if let Some(tpu) = self.tpu {
++            tpu.join().expect("tpu");
++        }
+         self.tvu.join().expect("tvu");
+         // TSS can drain safely once its producers have stopped.
+         if let Some(transaction_status_service) = self.transaction_status_service {

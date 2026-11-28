@@ -1,0 +1,30 @@
+[package]
+name = "zmq-transfers"
+description = "Agave Geyser plugin publishing finalized SOL/SPL/Token-2022 transfers on a ZMQ PUB socket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+agave-geyser-plugin-interface.workspace = true
+solana-clock.workspace = true
+solana-message.workspace = true
+solana-pubkey.workspace = true
+solana-signature.workspace = true
+solana-transaction.workspace = true
+bs58.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rmp-serde.workspace = true
+zmq.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bs58.workspace = true
+serde_json.workspace = true

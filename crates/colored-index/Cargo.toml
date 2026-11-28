@@ -1,0 +1,11 @@
+[package]
+name = "colored-index"
+description = "8-byte-per-entry colored-pointer index over an in-RAM active set of Solana accounts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]

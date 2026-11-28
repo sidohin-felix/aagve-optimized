@@ -1,0 +1,397 @@
+{
+  "account_keys": [
+    "UefH3puXamELzCJf98CcU5MXN5Y2nskSVa6ojoz4ErF",
+    "58dFGmmRhxhiamLSsDg9M7GfzzRVQqNYHb73YyzG69uL",
+    "6d8aCdiYsrK3rW3zR5g8FdPCoay3FBJeitKg1sXBqEvc",
+    "BBASvkp3X8QnAuGnDifTiTD3oQUCwrhEbQoBmCYHrhge",
+    "E6QSXaxL3WnGTUVvrBSrVJLQGrjZ1r6UpJYnsMxQzVYr",
+    "FYJvwBKrT3B3T2fhPXUqMWkbZPwMEhgD7FMWfuFGA37a",
+    "FesNU9t7AXPHU4QuxuxQbUUVhq9FWyam6ECzfByJTWgD",
+    "HDh3tp6yB4AJBSyCUhviKVQR2rTLZj13xHFimS2VZHLZ",
+    "11111111111111111111111111111111",
+    "ComputeBudget111111111111111111111111111111",
+    "So11111111111111111111111111111111111111112",
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+    "8kU18Nn9wotByZh1BXujenH3B53mZBGK68Ls4PaYcFnZ",
+    "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw",
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+    "GS4CU59F31iL7aR2Q8zVS8DRrcRnXX1yjQ66TqNVQnaR"
+  ],
+  "err": null,
+  "fee": 105000,
+  "focus_mint": "BBASvkp3X8QnAuGnDifTiTD3oQUCwrhEbQoBmCYHrhge",
+  "index": 282,
+  "instructions": [
+    {
+      "accounts": [],
+      "data_b58": "Fj2Eoy",
+      "ix_path": [
+        0
+      ],
+      "program_id_index": 9,
+      "stack_height": 1
+    },
+    {
+      "accounts": [],
+      "data_b58": "3Jv73z5Y9SRV",
+      "ix_path": [
+        1
+      ],
+      "program_id_index": 9,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        1,
+        0,
+        8,
+        17,
+        13
+      ],
+      "data_b58": "gCzGGoTR6NG",
+      "ix_path": [
+        2
+      ],
+      "program_id_index": 13,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        0,
+        1
+      ],
+      "data_b58": "3Bxs4bfKKxdAFcEb",
+      "ix_path": [
+        2,
+        0
+      ],
+      "program_id_index": 8,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        17
+      ],
+      "data_b58": "21448NTnPMYUBkX8r9jEFxTDwZLpRuMLK1DvLqnTnY2KanDHkamRv28Jp3E8mK2KhLZVPwgA9RcMwyPGweKKzcAkxgkfdyCSAqdWdUSPSMMpNwcCspHnM3Ma43pT44eBECDqg8q51dTUKYT",
+      "ix_path": [
+        2,
+        1
+      ],
+      "program_id_index": 13,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        0,
+        5,
+        0,
+        10,
+        8,
+        11
+      ],
+      "data_b58": "2",
+      "ix_path": [
+        3
+      ],
+      "program_id_index": 16,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        10
+      ],
+      "data_b58": "84eT",
+      "ix_path": [
+        3,
+        0
+      ],
+      "program_id_index": 11,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        0,
+        5
+      ],
+      "data_b58": "111135fAZn8PZBEU8J8iUmUTdbmBE6po1LhhgEJXngDjhxmUTshDA8EHdXaMJUsXdMg3PE",
+      "ix_path": [
+        3,
+        1
+      ],
+      "program_id_index": 8,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        5
+      ],
+      "data_b58": "P",
+      "ix_path": [
+        3,
+        2
+      ],
+      "program_id_index": 11,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        5,
+        10
+      ],
+      "data_b58": "6McMLDFMhpS34cUHpkJKY6SWk2FfMSY9T9QjxJKVoMPHD",
+      "ix_path": [
+        3,
+        3
+      ],
+      "program_id_index": 11,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        0,
+        4,
+        0,
+        14,
+        8,
+        12
+      ],
+      "data_b58": "2",
+      "ix_path": [
+        4
+      ],
+      "program_id_index": 16,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        0,
+        2,
+        0,
+        3,
+        8,
+        12
+      ],
+      "data_b58": "2",
+      "ix_path": [
+        5
+      ],
+      "program_id_index": 16,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        1,
+        15,
+        0,
+        10,
+        14,
+        3,
+        5,
+        4,
+        2,
+        6,
+        7,
+        11,
+        12,
+        17,
+        13
+      ],
+      "data_b58": "DKdmmkf3icpFbe2R1KFFjHfv6gZ7LZZGLfvdrUgNtANK",
+      "ix_path": [
+        6
+      ],
+      "program_id_index": 13,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        6,
+        10,
+        5,
+        1
+      ],
+      "data_b58": "i2eFA4xTiCiGQ",
+      "ix_path": [
+        6,
+        0
+      ],
+      "program_id_index": 11,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        7,
+        14,
+        4,
+        1
+      ],
+      "data_b58": "ifnJm6bKa7Bdw",
+      "ix_path": [
+        6,
+        1
+      ],
+      "program_id_index": 12,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        2,
+        3,
+        0
+      ],
+      "data_b58": "7WF2QnWe3NRV",
+      "ix_path": [
+        6,
+        2
+      ],
+      "program_id_index": 12,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        17
+      ],
+      "data_b58": "6kXLCq19rCromPAP1jyMFtgfTpMgv149jknpWZprePm7VWRDdrjpo2Fjc37E6yCjCETkmztiSj2ACFboxKBFhuEEnDbecLs6W9hEv5zem9TSBDS51iC6k4p5n52QWQXz4uPKmrUdH1yoQC7ppLQxcapyZiGdMVPFjFR4pHuZ7SsrUrobomZ7PiisZgmqSdAZbD7kRUCPXt6my6XitJJ46VtEwfCMaLXN3QMUt2GdyE1P6JVmYSnRQbJuvpaxX9KTeGGCSRaeKgv5UvAMgmaqRK8BKA9Vu7vF9ShET5Wsz9DH82V32zFEyDAfKgDdoKSQKdTZ4s8BN4gpMKQzRYV7T6LGLzY36KWMAAHiDdP23Djnw2ENA1q9",
+      "ix_path": [
+        6,
+        3
+      ],
+      "program_id_index": 13,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        5,
+        0,
+        0
+      ],
+      "data_b58": "A",
+      "ix_path": [
+        7
+      ],
+      "program_id_index": 11,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        2,
+        0,
+        0
+      ],
+      "data_b58": "A",
+      "ix_path": [
+        8
+      ],
+      "program_id_index": 12,
+      "stack_height": 1
+    }
+  ],
+  "name": "burn",
+  "note": "Redemption or a CCTP burn: supply falls with no counterparty.",
+  "post_balances": [
+    202438404547,
+    2179320,
+    0,
+    1066800,
+    1513840,
+    0,
+    1488444,
+    1513840,
+    1,
+    1,
+    1934806776637,
+    240230698,
+    75027702,
+    1260746836,
+    2865120,
+    9272823,
+    3388612899,
+    4641093
+  ],
+  "post_token_balances": [
+    {
+      "account_index": 4,
+      "amount": "141519145404662",
+      "decimals": 6,
+      "mint": "8kU18Nn9wotByZh1BXujenH3B53mZBGK68Ls4PaYcFnZ",
+      "owner": "UefH3puXamELzCJf98CcU5MXN5Y2nskSVa6ojoz4ErF",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "account_index": 6,
+      "amount": "4",
+      "decimals": 9,
+      "mint": "So11111111111111111111111111111111111111112",
+      "owner": "58dFGmmRhxhiamLSsDg9M7GfzzRVQqNYHb73YyzG69uL",
+      "program_id": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "account_index": 7,
+      "amount": "125290171",
+      "decimals": 6,
+      "mint": "8kU18Nn9wotByZh1BXujenH3B53mZBGK68Ls4PaYcFnZ",
+      "owner": "58dFGmmRhxhiamLSsDg9M7GfzzRVQqNYHb73YyzG69uL",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    }
+  ],
+  "pre_balances": [
+    76404176052,
+    2108200,
+    1513840,
+    1066800,
+    1513840,
+    0,
+    126034379219,
+    1513840,
+    1,
+    1,
+    1934806776637,
+    240230698,
+    75027702,
+    1260746836,
+    2865120,
+    9272823,
+    3388612899,
+    4641093
+  ],
+  "pre_token_balances": [
+    {
+      "account_index": 2,
+      "amount": "4184281735631",
+      "decimals": 9,
+      "mint": "BBASvkp3X8QnAuGnDifTiTD3oQUCwrhEbQoBmCYHrhge",
+      "owner": "UefH3puXamELzCJf98CcU5MXN5Y2nskSVa6ojoz4ErF",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "account_index": 4,
+      "amount": "46622994221",
+      "decimals": 6,
+      "mint": "8kU18Nn9wotByZh1BXujenH3B53mZBGK68Ls4PaYcFnZ",
+      "owner": "UefH3puXamELzCJf98CcU5MXN5Y2nskSVa6ojoz4ErF",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "account_index": 6,
+      "amount": "126032890779",
+      "decimals": 9,
+      "mint": "So11111111111111111111111111111111111111112",
+      "owner": "58dFGmmRhxhiamLSsDg9M7GfzzRVQqNYHb73YyzG69uL",
+      "program_id": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "account_index": 7,
+      "amount": "141472647700612",
+      "decimals": 6,
+      "mint": "8kU18Nn9wotByZh1BXujenH3B53mZBGK68Ls4PaYcFnZ",
+      "owner": "58dFGmmRhxhiamLSsDg9M7GfzzRVQqNYHb73YyzG69uL",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    }
+  ],
+  "signature": "2wg6Rxbzmo6ggmYDkbJdMpXuyU1BMdZzDCPjv7LvhXRt6ndaTU5yi9y3P7XefLkVhderFGyF9q588ddYWdDcHHcm",
+  "slot": 475059274,
+  "static_key_count": 18,
+  "version": "legacy"
+}

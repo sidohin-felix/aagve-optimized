@@ -1,0 +1,19 @@
+{
+  "libpath": "/opt/solana/lib/libzmq_transfers.so",
+  "endpoint": "tcp://127.0.0.1:5556",
+  "wire_format": "msgpack",
+  "mints": [
+    "So11111111111111111111111111111111111111112"
+  ],
+  "publish_sol": true,
+  "publish_failed": false,
+  "decode_instructions": true,
+  "collect_memos": true,
+  "skip_fee_only_sol": true,
+  "publish_unconfirmed": false,
+  "queue_capacity": 262144,
+  "sndhwm": 400000,
+  "max_pending_banks": 512,
+  "max_pending_messages_per_bank": 400000,
+  "stats_every_slots": 1000
+}

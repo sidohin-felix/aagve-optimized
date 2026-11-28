@@ -1,0 +1,1431 @@
+{
+  "rpc": "https://api.mainnet-beta.solana.com",
+  "start_slot": 475052845,
+  "slots_measured": 150,
+  "slots_skipped_or_failed": 0,
+  "transactions": {
+    "total": 53023,
+    "mean_per_slot": 353.5
+  },
+  "per_slot_distinct_accounts": [
+    {
+      "metric": "writable_declared (upper bound)",
+      "slots": 150,
+      "min": 372,
+      "p50": 1329,
+      "mean": 1359.7,
+      "p90": 1743,
+      "p99": 2141,
+      "max": 2321
+    },
+    {
+      "metric": "writable_effective (tight upper bound)",
+      "slots": 150,
+      "min": 356,
+      "p50": 1082,
+      "mean": 1085.6,
+      "p90": 1307,
+      "p99": 1746,
+      "max": 1839
+    },
+    {
+      "metric": "lamports_changed (lower bound)",
+      "slots": 150,
+      "min": 116,
+      "p50": 336,
+      "mean": 348.8,
+      "p90": 435,
+      "p99": 615,
+      "max": 860
+    }
+  ],
+  "windows_effective": {
+    "1": {
+      "slots_per_window": 1,
+      "windows_sampled": 150,
+      "mean_distinct_in_window": 1085.6,
+      "naive_sum": 1085.6,
+      "dedup_ratio": 1.0,
+      "mean_distinct_per_slot_amortized": 1085.6
+    },
+    "2": {
+      "slots_per_window": 2,
+      "windows_sampled": 75,
+      "mean_distinct_in_window": 1794.2,
+      "naive_sum": 2171.2,
+      "dedup_ratio": 0.826,
+      "mean_distinct_per_slot_amortized": 897.1
+    },
+    "5": {
+      "slots_per_window": 5,
+      "windows_sampled": 30,
+      "mean_distinct_in_window": 3478.4,
+      "naive_sum": 5428.0,
+      "dedup_ratio": 0.641,
+      "mean_distinct_per_slot_amortized": 695.7
+    },
+    "10": {
+      "slots_per_window": 10,
+      "windows_sampled": 15,
+      "mean_distinct_in_window": 5840.2,
+      "naive_sum": 10856.0,
+      "dedup_ratio": 0.538,
+      "mean_distinct_per_slot_amortized": 584.0
+    },
+    "20": {
+      "slots_per_window": 20,
+      "windows_sampled": 7,
+      "mean_distinct_in_window": 10113.4,
+      "naive_sum": 21712.0,
+      "dedup_ratio": 0.466,
+      "mean_distinct_per_slot_amortized": 505.7
+    },
+    "50": {
+      "slots_per_window": 50,
+      "windows_sampled": 3,
+      "mean_distinct_in_window": 20738.0,
+      "naive_sum": 54280.0,
+      "dedup_ratio": 0.382,
+      "mean_distinct_per_slot_amortized": 414.8
+    },
+    "100": {
+      "slots_per_window": 100,
+      "windows_sampled": 1,
+      "mean_distinct_in_window": 38161.0,
+      "naive_sum": 108560.0,
+      "dedup_ratio": 0.352,
+      "mean_distinct_per_slot_amortized": 381.6
+    },
+    "150": {
+      "slots_per_window": 150,
+      "windows_sampled": 1,
+      "mean_distinct_in_window": 50235.0,
+      "naive_sum": 162840.0,
+      "dedup_ratio": 0.308,
+      "mean_distinct_per_slot_amortized": 334.9
+    }
+  },
+  "account_sizes": {
+    "sampled": 247,
+    "min": 0,
+    "p50": 137,
+    "mean": 5484.4,
+    "p90": 301,
+    "p99": 10240,
+    "max": 1185216,
+    "histogram": {
+      "0": 85,
+      "64": 25,
+      "128": 108,
+      "256": 5,
+      "512": 8,
+      "1024": 5,
+      "2048": 2,
+      "4096": 1,
+      "8192": 6,
+      "65536": 1,
+      "1048576": 1
+    }
+  },
+  "slots": [
+    {
+      "slot": 475052845,
+      "txs": 234,
+      "writable_declared": 1088,
+      "writable_effective": 903,
+      "lamports_changed": 276
+    },
+    {
+      "slot": 475052846,
+      "txs": 289,
+      "writable_declared": 1309,
+      "writable_effective": 1115,
+      "lamports_changed": 271
+    },
+    {
+      "slot": 475052847,
+      "txs": 333,
+      "writable_declared": 1806,
+      "writable_effective": 1107,
+      "lamports_changed": 358
+    },
+    {
+      "slot": 475052848,
+      "txs": 216,
+      "writable_declared": 1565,
+      "writable_effective": 1325,
+      "lamports_changed": 432
+    },
+    {
+      "slot": 475052849,
+      "txs": 184,
+      "writable_declared": 912,
+      "writable_effective": 738,
+      "lamports_changed": 190
+    },
+    {
+      "slot": 475052850,
+      "txs": 286,
+      "writable_declared": 1456,
+      "writable_effective": 1031,
+      "lamports_changed": 328
+    },
+    {
+      "slot": 475052851,
+      "txs": 480,
+      "writable_declared": 1989,
+      "writable_effective": 1394,
+      "lamports_changed": 505
+    },
+    {
+      "slot": 475052852,
+      "txs": 189,
+      "writable_declared": 954,
+      "writable_effective": 716,
+      "lamports_changed": 263
+    },
+    {
+      "slot": 475052853,
+      "txs": 568,
+      "writable_declared": 1857,
+      "writable_effective": 1377,
+      "lamports_changed": 552
+    },
+    {
+      "slot": 475052854,
+      "txs": 428,
+      "writable_declared": 1657,
+      "writable_effective": 1250,
+      "lamports_changed": 444
+    },
+    {
+      "slot": 475052855,
+      "txs": 276,
+      "writable_declared": 1287,
+      "writable_effective": 1026,
+      "lamports_changed": 340
+    },
+    {
+      "slot": 475052856,
+      "txs": 332,
+      "writable_declared": 896,
+      "writable_effective": 498,
+      "lamports_changed": 249
+    },
+    {
+      "slot": 475052857,
+      "txs": 616,
+      "writable_declared": 1723,
+      "writable_effective": 1135,
+      "lamports_changed": 457
+    },
+    {
+      "slot": 475052858,
+      "txs": 536,
+      "writable_declared": 1975,
+      "writable_effective": 1528,
+      "lamports_changed": 524
+    },
+    {
+      "slot": 475052859,
+      "txs": 478,
+      "writable_declared": 1750,
+      "writable_effective": 1461,
+      "lamports_changed": 510
+    },
+    {
+      "slot": 475052860,
+      "txs": 288,
+      "writable_declared": 1407,
+      "writable_effective": 1178,
+      "lamports_changed": 416
+    },
+    {
+      "slot": 475052861,
+      "txs": 303,
+      "writable_declared": 1324,
+      "writable_effective": 1043,
+      "lamports_changed": 354
+    },
+    {
+      "slot": 475052862,
+      "txs": 273,
+      "writable_declared": 1252,
+      "writable_effective": 1037,
+      "lamports_changed": 321
+    },
+    {
+      "slot": 475052863,
+      "txs": 406,
+      "writable_declared": 1545,
+      "writable_effective": 1215,
+      "lamports_changed": 363
+    },
+    {
+      "slot": 475052864,
+      "txs": 299,
+      "writable_declared": 1387,
+      "writable_effective": 1152,
+      "lamports_changed": 314
+    },
+    {
+      "slot": 475052865,
+      "txs": 273,
+      "writable_declared": 1218,
+      "writable_effective": 1011,
+      "lamports_changed": 262
+    },
+    {
+      "slot": 475052866,
+      "txs": 330,
+      "writable_declared": 1485,
+      "writable_effective": 1113,
+      "lamports_changed": 303
+    },
+    {
+      "slot": 475052867,
+      "txs": 350,
+      "writable_declared": 1476,
+      "writable_effective": 1173,
+      "lamports_changed": 343
+    },
+    {
+      "slot": 475052868,
+      "txs": 395,
+      "writable_declared": 1211,
+      "writable_effective": 990,
+      "lamports_changed": 309
+    },
+    {
+      "slot": 475052869,
+      "txs": 449,
+      "writable_declared": 1329,
+      "writable_effective": 1134,
+      "lamports_changed": 336
+    },
+    {
+      "slot": 475052870,
+      "txs": 474,
+      "writable_declared": 1809,
+      "writable_effective": 1561,
+      "lamports_changed": 454
+    },
+    {
+      "slot": 475052871,
+      "txs": 445,
+      "writable_declared": 1387,
+      "writable_effective": 1188,
+      "lamports_changed": 376
+    },
+    {
+      "slot": 475052872,
+      "txs": 280,
+      "writable_declared": 1308,
+      "writable_effective": 1114,
+      "lamports_changed": 321
+    },
+    {
+      "slot": 475052873,
+      "txs": 310,
+      "writable_declared": 1301,
+      "writable_effective": 1077,
+      "lamports_changed": 324
+    },
+    {
+      "slot": 475052874,
+      "txs": 297,
+      "writable_declared": 1318,
+      "writable_effective": 1106,
+      "lamports_changed": 382
+    },
+    {
+      "slot": 475052875,
+      "txs": 322,
+      "writable_declared": 1296,
+      "writable_effective": 1118,
+      "lamports_changed": 361
+    },
+    {
+      "slot": 475052876,
+      "txs": 352,
+      "writable_declared": 1296,
+      "writable_effective": 1073,
+      "lamports_changed": 360
+    },
+    {
+      "slot": 475052877,
+      "txs": 298,
+      "writable_declared": 1374,
+      "writable_effective": 1121,
+      "lamports_changed": 418
+    },
+    {
+      "slot": 475052878,
+      "txs": 337,
+      "writable_declared": 1278,
+      "writable_effective": 1097,
+      "lamports_changed": 370
+    },
+    {
+      "slot": 475052879,
+      "txs": 331,
+      "writable_declared": 1372,
+      "writable_effective": 1173,
+      "lamports_changed": 352
+    },
+    {
+      "slot": 475052880,
+      "txs": 300,
+      "writable_declared": 1357,
+      "writable_effective": 1140,
+      "lamports_changed": 431
+    },
+    {
+      "slot": 475052881,
+      "txs": 334,
+      "writable_declared": 1571,
+      "writable_effective": 1226,
+      "lamports_changed": 389
+    },
+    {
+      "slot": 475052882,
+      "txs": 268,
+      "writable_declared": 1099,
+      "writable_effective": 884,
+      "lamports_changed": 278
+    },
+    {
+      "slot": 475052883,
+      "txs": 345,
+      "writable_declared": 1406,
+      "writable_effective": 1184,
+      "lamports_changed": 408
+    },
+    {
+      "slot": 475052884,
+      "txs": 232,
+      "writable_declared": 1173,
+      "writable_effective": 842,
+      "lamports_changed": 253
+    },
+    {
+      "slot": 475052885,
+      "txs": 286,
+      "writable_declared": 1205,
+      "writable_effective": 1002,
+      "lamports_changed": 282
+    },
+    {
+      "slot": 475052886,
+      "txs": 273,
+      "writable_declared": 1109,
+      "writable_effective": 961,
+      "lamports_changed": 275
+    },
+    {
+      "slot": 475052887,
+      "txs": 347,
+      "writable_declared": 1343,
+      "writable_effective": 1077,
+      "lamports_changed": 324
+    },
+    {
+      "slot": 475052888,
+      "txs": 691,
+      "writable_declared": 2141,
+      "writable_effective": 1839,
+      "lamports_changed": 860
+    },
+    {
+      "slot": 475052889,
+      "txs": 266,
+      "writable_declared": 1101,
+      "writable_effective": 928,
+      "lamports_changed": 275
+    },
+    {
+      "slot": 475052890,
+      "txs": 246,
+      "writable_declared": 937,
+      "writable_effective": 750,
+      "lamports_changed": 216
+    },
+    {
+      "slot": 475052891,
+      "txs": 301,
+      "writable_declared": 1230,
+      "writable_effective": 1081,
+      "lamports_changed": 302
+    },
+    {
+      "slot": 475052892,
+      "txs": 302,
+      "writable_declared": 1183,
+      "writable_effective": 993,
+      "lamports_changed": 310
+    },
+    {
+      "slot": 475052893,
+      "txs": 257,
+      "writable_declared": 1185,
+      "writable_effective": 1041,
+      "lamports_changed": 320
+    },
+    {
+      "slot": 475052894,
+      "txs": 309,
+      "writable_declared": 1270,
+      "writable_effective": 1058,
+      "lamports_changed": 353
+    },
+    {
+      "slot": 475052895,
+      "txs": 331,
+      "writable_declared": 1268,
+      "writable_effective": 1050,
+      "lamports_changed": 397
+    },
+    {
+      "slot": 475052896,
+      "txs": 342,
+      "writable_declared": 1513,
+      "writable_effective": 1142,
+      "lamports_changed": 392
+    },
+    {
+      "slot": 475052897,
+      "txs": 271,
+      "writable_declared": 1152,
+      "writable_effective": 948,
+      "lamports_changed": 369
+    },
+    {
+      "slot": 475052898,
+      "txs": 329,
+      "writable_declared": 1514,
+      "writable_effective": 959,
+      "lamports_changed": 354
+    },
+    {
+      "slot": 475052899,
+      "txs": 332,
+      "writable_declared": 1467,
+      "writable_effective": 1079,
+      "lamports_changed": 421
+    },
+    {
+      "slot": 475052900,
+      "txs": 444,
+      "writable_declared": 1493,
+      "writable_effective": 1199,
+      "lamports_changed": 433
+    },
+    {
+      "slot": 475052901,
+      "txs": 349,
+      "writable_declared": 1376,
+      "writable_effective": 1199,
+      "lamports_changed": 451
+    },
+    {
+      "slot": 475052902,
+      "txs": 278,
+      "writable_declared": 1288,
+      "writable_effective": 1156,
+      "lamports_changed": 371
+    },
+    {
+      "slot": 475052903,
+      "txs": 267,
+      "writable_declared": 1096,
+      "writable_effective": 944,
+      "lamports_changed": 304
+    },
+    {
+      "slot": 475052904,
+      "txs": 396,
+      "writable_declared": 1743,
+      "writable_effective": 1482,
+      "lamports_changed": 615
+    },
+    {
+      "slot": 475052905,
+      "txs": 305,
+      "writable_declared": 1306,
+      "writable_effective": 1106,
+      "lamports_changed": 402
+    },
+    {
+      "slot": 475052906,
+      "txs": 301,
+      "writable_declared": 1316,
+      "writable_effective": 1171,
+      "lamports_changed": 412
+    },
+    {
+      "slot": 475052907,
+      "txs": 346,
+      "writable_declared": 1371,
+      "writable_effective": 1167,
+      "lamports_changed": 423
+    },
+    {
+      "slot": 475052908,
+      "txs": 196,
+      "writable_declared": 847,
+      "writable_effective": 731,
+      "lamports_changed": 258
+    },
+    {
+      "slot": 475052909,
+      "txs": 263,
+      "writable_declared": 1110,
+      "writable_effective": 917,
+      "lamports_changed": 416
+    },
+    {
+      "slot": 475052910,
+      "txs": 275,
+      "writable_declared": 1125,
+      "writable_effective": 924,
+      "lamports_changed": 363
+    },
+    {
+      "slot": 475052911,
+      "txs": 220,
+      "writable_declared": 912,
+      "writable_effective": 725,
+      "lamports_changed": 304
+    },
+    {
+      "slot": 475052912,
+      "txs": 568,
+      "writable_declared": 2129,
+      "writable_effective": 1746,
+      "lamports_changed": 603
+    },
+    {
+      "slot": 475052913,
+      "txs": 269,
+      "writable_declared": 1089,
+      "writable_effective": 943,
+      "lamports_changed": 254
+    },
+    {
+      "slot": 475052914,
+      "txs": 263,
+      "writable_declared": 1174,
+      "writable_effective": 887,
+      "lamports_changed": 240
+    },
+    {
+      "slot": 475052915,
+      "txs": 301,
+      "writable_declared": 1363,
+      "writable_effective": 1096,
+      "lamports_changed": 397
+    },
+    {
+      "slot": 475052916,
+      "txs": 265,
+      "writable_declared": 1313,
+      "writable_effective": 1041,
+      "lamports_changed": 326
+    },
+    {
+      "slot": 475052917,
+      "txs": 230,
+      "writable_declared": 1257,
+      "writable_effective": 1081,
+      "lamports_changed": 327
+    },
+    {
+      "slot": 475052918,
+      "txs": 314,
+      "writable_declared": 1346,
+      "writable_effective": 1104,
+      "lamports_changed": 360
+    },
+    {
+      "slot": 475052919,
+      "txs": 310,
+      "writable_declared": 1208,
+      "writable_effective": 972,
+      "lamports_changed": 340
+    },
+    {
+      "slot": 475052920,
+      "txs": 286,
+      "writable_declared": 1272,
+      "writable_effective": 943,
+      "lamports_changed": 267
+    },
+    {
+      "slot": 475052921,
+      "txs": 239,
+      "writable_declared": 964,
+      "writable_effective": 843,
+      "lamports_changed": 302
+    },
+    {
+      "slot": 475052922,
+      "txs": 260,
+      "writable_declared": 1336,
+      "writable_effective": 1170,
+      "lamports_changed": 402
+    },
+    {
+      "slot": 475052923,
+      "txs": 308,
+      "writable_declared": 1195,
+      "writable_effective": 1011,
+      "lamports_changed": 350
+    },
+    {
+      "slot": 475052924,
+      "txs": 266,
+      "writable_declared": 1153,
+      "writable_effective": 972,
+      "lamports_changed": 329
+    },
+    {
+      "slot": 475052925,
+      "txs": 296,
+      "writable_declared": 1196,
+      "writable_effective": 1013,
+      "lamports_changed": 341
+    },
+    {
+      "slot": 475052926,
+      "txs": 306,
+      "writable_declared": 1277,
+      "writable_effective": 1096,
+      "lamports_changed": 409
+    },
+    {
+      "slot": 475052927,
+      "txs": 296,
+      "writable_declared": 1365,
+      "writable_effective": 1172,
+      "lamports_changed": 320
+    },
+    {
+      "slot": 475052928,
+      "txs": 251,
+      "writable_declared": 1272,
+      "writable_effective": 1080,
+      "lamports_changed": 355
+    },
+    {
+      "slot": 475052929,
+      "txs": 356,
+      "writable_declared": 1569,
+      "writable_effective": 1088,
+      "lamports_changed": 381
+    },
+    {
+      "slot": 475052930,
+      "txs": 270,
+      "writable_declared": 1325,
+      "writable_effective": 1078,
+      "lamports_changed": 365
+    },
+    {
+      "slot": 475052931,
+      "txs": 290,
+      "writable_declared": 1378,
+      "writable_effective": 1167,
+      "lamports_changed": 410
+    },
+    {
+      "slot": 475052932,
+      "txs": 285,
+      "writable_declared": 1480,
+      "writable_effective": 1241,
+      "lamports_changed": 403
+    },
+    {
+      "slot": 475052933,
+      "txs": 259,
+      "writable_declared": 1142,
+      "writable_effective": 964,
+      "lamports_changed": 333
+    },
+    {
+      "slot": 475052934,
+      "txs": 243,
+      "writable_declared": 1188,
+      "writable_effective": 996,
+      "lamports_changed": 348
+    },
+    {
+      "slot": 475052935,
+      "txs": 322,
+      "writable_declared": 1360,
+      "writable_effective": 1128,
+      "lamports_changed": 373
+    },
+    {
+      "slot": 475052936,
+      "txs": 201,
+      "writable_declared": 888,
+      "writable_effective": 709,
+      "lamports_changed": 206
+    },
+    {
+      "slot": 475052937,
+      "txs": 269,
+      "writable_declared": 1152,
+      "writable_effective": 963,
+      "lamports_changed": 272
+    },
+    {
+      "slot": 475052938,
+      "txs": 271,
+      "writable_declared": 1158,
+      "writable_effective": 941,
+      "lamports_changed": 271
+    },
+    {
+      "slot": 475052939,
+      "txs": 268,
+      "writable_declared": 1057,
+      "writable_effective": 879,
+      "lamports_changed": 274
+    },
+    {
+      "slot": 475052940,
+      "txs": 281,
+      "writable_declared": 1337,
+      "writable_effective": 1120,
+      "lamports_changed": 318
+    },
+    {
+      "slot": 475052941,
+      "txs": 319,
+      "writable_declared": 1349,
+      "writable_effective": 1167,
+      "lamports_changed": 308
+    },
+    {
+      "slot": 475052942,
+      "txs": 276,
+      "writable_declared": 1297,
+      "writable_effective": 1072,
+      "lamports_changed": 327
+    },
+    {
+      "slot": 475052943,
+      "txs": 334,
+      "writable_declared": 1375,
+      "writable_effective": 1118,
+      "lamports_changed": 312
+    },
+    {
+      "slot": 475052944,
+      "txs": 239,
+      "writable_declared": 1268,
+      "writable_effective": 1059,
+      "lamports_changed": 280
+    },
+    {
+      "slot": 475052945,
+      "txs": 238,
+      "writable_declared": 1062,
+      "writable_effective": 898,
+      "lamports_changed": 228
+    },
+    {
+      "slot": 475052946,
+      "txs": 328,
+      "writable_declared": 1479,
+      "writable_effective": 1249,
+      "lamports_changed": 285
+    },
+    {
+      "slot": 475052947,
+      "txs": 410,
+      "writable_declared": 1384,
+      "writable_effective": 1046,
+      "lamports_changed": 305
+    },
+    {
+      "slot": 475052948,
+      "txs": 856,
+      "writable_declared": 2321,
+      "writable_effective": 1738,
+      "lamports_changed": 551
+    },
+    {
+      "slot": 475052949,
+      "txs": 459,
+      "writable_declared": 1636,
+      "writable_effective": 1259,
+      "lamports_changed": 355
+    },
+    {
+      "slot": 475052950,
+      "txs": 488,
+      "writable_declared": 1759,
+      "writable_effective": 1421,
+      "lamports_changed": 435
+    },
+    {
+      "slot": 475052951,
+      "txs": 556,
+      "writable_declared": 1586,
+      "writable_effective": 1234,
+      "lamports_changed": 384
+    },
+    {
+      "slot": 475052952,
+      "txs": 183,
+      "writable_declared": 765,
+      "writable_effective": 524,
+      "lamports_changed": 168
+    },
+    {
+      "slot": 475052953,
+      "txs": 416,
+      "writable_declared": 1091,
+      "writable_effective": 762,
+      "lamports_changed": 260
+    },
+    {
+      "slot": 475052954,
+      "txs": 428,
+      "writable_declared": 1134,
+      "writable_effective": 801,
+      "lamports_changed": 295
+    },
+    {
+      "slot": 475052955,
+      "txs": 390,
+      "writable_declared": 1228,
+      "writable_effective": 887,
+      "lamports_changed": 310
+    },
+    {
+      "slot": 475052956,
+      "txs": 905,
+      "writable_declared": 1959,
+      "writable_effective": 1420,
+      "lamports_changed": 424
+    },
+    {
+      "slot": 475052957,
+      "txs": 630,
+      "writable_declared": 1847,
+      "writable_effective": 1307,
+      "lamports_changed": 450
+    },
+    {
+      "slot": 475052958,
+      "txs": 463,
+      "writable_declared": 1274,
+      "writable_effective": 978,
+      "lamports_changed": 264
+    },
+    {
+      "slot": 475052959,
+      "txs": 519,
+      "writable_declared": 1532,
+      "writable_effective": 1182,
+      "lamports_changed": 351
+    },
+    {
+      "slot": 475052960,
+      "txs": 508,
+      "writable_declared": 1882,
+      "writable_effective": 1563,
+      "lamports_changed": 498
+    },
+    {
+      "slot": 475052961,
+      "txs": 452,
+      "writable_declared": 1299,
+      "writable_effective": 960,
+      "lamports_changed": 307
+    },
+    {
+      "slot": 475052962,
+      "txs": 415,
+      "writable_declared": 1320,
+      "writable_effective": 988,
+      "lamports_changed": 297
+    },
+    {
+      "slot": 475052963,
+      "txs": 429,
+      "writable_declared": 1370,
+      "writable_effective": 991,
+      "lamports_changed": 290
+    },
+    {
+      "slot": 475052964,
+      "txs": 547,
+      "writable_declared": 1622,
+      "writable_effective": 1269,
+      "lamports_changed": 388
+    },
+    {
+      "slot": 475052965,
+      "txs": 370,
+      "writable_declared": 1493,
+      "writable_effective": 1118,
+      "lamports_changed": 344
+    },
+    {
+      "slot": 475052966,
+      "txs": 394,
+      "writable_declared": 1528,
+      "writable_effective": 1181,
+      "lamports_changed": 354
+    },
+    {
+      "slot": 475052967,
+      "txs": 440,
+      "writable_declared": 1384,
+      "writable_effective": 1065,
+      "lamports_changed": 307
+    },
+    {
+      "slot": 475052968,
+      "txs": 375,
+      "writable_declared": 1499,
+      "writable_effective": 1188,
+      "lamports_changed": 368
+    },
+    {
+      "slot": 475052969,
+      "txs": 370,
+      "writable_declared": 1594,
+      "writable_effective": 1306,
+      "lamports_changed": 402
+    },
+    {
+      "slot": 475052970,
+      "txs": 83,
+      "writable_declared": 388,
+      "writable_effective": 356,
+      "lamports_changed": 116
+    },
+    {
+      "slot": 475052971,
+      "txs": 108,
+      "writable_declared": 372,
+      "writable_effective": 360,
+      "lamports_changed": 119
+    },
+    {
+      "slot": 475052972,
+      "txs": 870,
+      "writable_declared": 2125,
+      "writable_effective": 1286,
+      "lamports_changed": 429
+    },
+    {
+      "slot": 475052973,
+      "txs": 609,
+      "writable_declared": 1969,
+      "writable_effective": 1498,
+      "lamports_changed": 451
+    },
+    {
+      "slot": 475052974,
+      "txs": 374,
+      "writable_declared": 1426,
+      "writable_effective": 1157,
+      "lamports_changed": 335
+    },
+    {
+      "slot": 475052975,
+      "txs": 456,
+      "writable_declared": 1649,
+      "writable_effective": 1283,
+      "lamports_changed": 357
+    },
+    {
+      "slot": 475052976,
+      "txs": 332,
+      "writable_declared": 1276,
+      "writable_effective": 989,
+      "lamports_changed": 309
+    },
+    {
+      "slot": 475052977,
+      "txs": 430,
+      "writable_declared": 1501,
+      "writable_effective": 1196,
+      "lamports_changed": 319
+    },
+    {
+      "slot": 475052978,
+      "txs": 478,
+      "writable_declared": 1470,
+      "writable_effective": 1210,
+      "lamports_changed": 373
+    },
+    {
+      "slot": 475052979,
+      "txs": 415,
+      "writable_declared": 1638,
+      "writable_effective": 1333,
+      "lamports_changed": 412
+    },
+    {
+      "slot": 475052980,
+      "txs": 345,
+      "writable_declared": 1340,
+      "writable_effective": 1084,
+      "lamports_changed": 303
+    },
+    {
+      "slot": 475052981,
+      "txs": 359,
+      "writable_declared": 1382,
+      "writable_effective": 1082,
+      "lamports_changed": 290
+    },
+    {
+      "slot": 475052982,
+      "txs": 318,
+      "writable_declared": 1223,
+      "writable_effective": 980,
+      "lamports_changed": 283
+    },
+    {
+      "slot": 475052983,
+      "txs": 415,
+      "writable_declared": 1343,
+      "writable_effective": 1070,
+      "lamports_changed": 322
+    },
+    {
+      "slot": 475052984,
+      "txs": 335,
+      "writable_declared": 1365,
+      "writable_effective": 1065,
+      "lamports_changed": 287
+    },
+    {
+      "slot": 475052985,
+      "txs": 343,
+      "writable_declared": 1184,
+      "writable_effective": 888,
+      "lamports_changed": 251
+    },
+    {
+      "slot": 475052986,
+      "txs": 379,
+      "writable_declared": 1420,
+      "writable_effective": 1102,
+      "lamports_changed": 334
+    },
+    {
+      "slot": 475052987,
+      "txs": 424,
+      "writable_declared": 1476,
+      "writable_effective": 1193,
+      "lamports_changed": 331
+    },
+    {
+      "slot": 475052988,
+      "txs": 369,
+      "writable_declared": 1457,
+      "writable_effective": 1161,
+      "lamports_changed": 382
+    },
+    {
+      "slot": 475052989,
+      "txs": 378,
+      "writable_declared": 1305,
+      "writable_effective": 1031,
+      "lamports_changed": 283
+    },
+    {
+      "slot": 475052990,
+      "txs": 341,
+      "writable_declared": 1280,
+      "writable_effective": 963,
+      "lamports_changed": 297
+    },
+    {
+      "slot": 475052991,
+      "txs": 422,
+      "writable_declared": 1305,
+      "writable_effective": 1004,
+      "lamports_changed": 310
+    },
+    {
+      "slot": 475052992,
+      "txs": 379,
+      "writable_declared": 1392,
+      "writable_effective": 1110,
+      "lamports_changed": 326
+    },
+    {
+      "slot": 475052993,
+      "txs": 373,
+      "writable_declared": 1356,
+      "writable_effective": 1088,
+      "lamports_changed": 368
+    },
+    {
+      "slot": 475052994,
+      "txs": 349,
+      "writable_declared": 1236,
+      "writable_effective": 973,
+      "lamports_changed": 305
+    }
+  ],
+  "sampled_sizes": [
+    170,
+    137,
+    0,
+    165,
+    0,
+    165,
+    80,
+    170,
+    112,
+    137,
+    1832,
+    0,
+    0,
+    0,
+    0,
+    165,
+    165,
+    0,
+    165,
+    165,
+    170,
+    0,
+    820,
+    0,
+    137,
+    301,
+    165,
+    165,
+    165,
+    0,
+    112,
+    165,
+    0,
+    170,
+    0,
+    170,
+    0,
+    170,
+    112,
+    0,
+    0,
+    165,
+    165,
+    170,
+    301,
+    165,
+    0,
+    165,
+    0,
+    170,
+    165,
+    0,
+    2264,
+    0,
+    82,
+    165,
+    165,
+    170,
+    165,
+    165,
+    208,
+    170,
+    10240,
+    0,
+    165,
+    80,
+    0,
+    80,
+    0,
+    0,
+    137,
+    0,
+    301,
+    0,
+    8624,
+    165,
+    165,
+    112,
+    0,
+    0,
+    10136,
+    0,
+    0,
+    0,
+    0,
+    0,
+    165,
+    112,
+    170,
+    0,
+    165,
+    0,
+    137,
+    0,
+    0,
+    0,
+    0,
+    161,
+    165,
+    0,
+    0,
+    112,
+    0,
+    165,
+    165,
+    0,
+    137,
+    752,
+    0,
+    0,
+    165,
+    112,
+    0,
+    0,
+    0,
+    165,
+    112,
+    170,
+    165,
+    170,
+    65548,
+    137,
+    137,
+    165,
+    0,
+    10240,
+    165,
+    170,
+    137,
+    0,
+    536,
+    165,
+    134,
+    1728,
+    112,
+    137,
+    118,
+    0,
+    170,
+    137,
+    160,
+    106,
+    168,
+    1832,
+    80,
+    0,
+    0,
+    0,
+    5360,
+    80,
+    624,
+    10240,
+    137,
+    0,
+    137,
+    0,
+    0,
+    170,
+    170,
+    170,
+    301,
+    0,
+    165,
+    2008,
+    0,
+    165,
+    1268,
+    0,
+    0,
+    637,
+    170,
+    0,
+    637,
+    0,
+    0,
+    170,
+    206,
+    170,
+    165,
+    165,
+    165,
+    170,
+    0,
+    165,
+    165,
+    80,
+    0,
+    232,
+    165,
+    165,
+    165,
+    1185216,
+    170,
+    113,
+    170,
+    170,
+    165,
+    0,
+    165,
+    0,
+    0,
+    0,
+    2092,
+    137,
+    0,
+    0,
+    0,
+    0,
+    165,
+    170,
+    112,
+    80,
+    192,
+    752,
+    112,
+    165,
+    0,
+    179,
+    0,
+    170,
+    170,
+    154,
+    80,
+    170,
+    112,
+    165,
+    301,
+    0,
+    137,
+    8660,
+    0,
+    0,
+    170,
+    165,
+    170,
+    0,
+    170,
+    0,
+    0,
+    0,
+    0,
+    0,
+    170,
+    82,
+    0,
+    904,
+    165
+  ]
+}

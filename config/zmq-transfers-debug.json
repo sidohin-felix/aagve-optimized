@@ -1,0 +1,19 @@
+{
+  "libpath": "target/release/libzmq_transfers.so",
+  "endpoint": "tcp://127.0.0.1:5556",
+  "wire_format": "json",
+  "mints": [
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+  ],
+  "publish_sol": false,
+  "publish_failed": true,
+  "decode_instructions": true,
+  "collect_memos": true,
+  "skip_fee_only_sol": true,
+  "publish_unconfirmed": false,
+  "queue_capacity": 4096,
+  "sndhwm": 10000,
+  "max_pending_banks": 64,
+  "max_pending_messages_per_bank": 50000,
+  "stats_every_slots": 100
+}

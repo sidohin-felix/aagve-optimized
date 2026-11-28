@@ -1,0 +1,251 @@
+{
+  "account_keys": [
+    "2d9ZUDi7m1bNK6ruwRR1EaADZwPse8mv7PZXMLAcjw7d",
+    "LandX6RsjjnfaxfYAFTZX1TW9Cgfe9HFStj9nRDd5SK",
+    "3KJzYqwYFW7QPr5sX8o1gSgwarMWRwVQCAVV5UWumWqS",
+    "3zWBokynGdXaKDtjbzYrH11XgM883nfVyBwoL4xisp4T",
+    "5YxQFdt3Tr9zJLvkFccqXVUwhdTWJQc1fFg2YPbxvxeD",
+    "6EZawQb7CpRd6ecXPXVokWKy2o81TWePu4Vfr8yrUcaR",
+    "6hkwnG6FUxLsPPci5JD3CQsPEyoayc3Lc1xni1kFtSM6",
+    "98jxyBDo7kncMKfhQ6LfpqJrtjARxeHEp4acnbnqb84q",
+    "AKbotZVF3zr9i4Cz2Lv34s6SydytjdidruoGTnvwPxFh",
+    "GV6quokbfYmms2zf8xym2oPx3nR1t7JkzH4EEwkvviKw",
+    "GpX5H7NMZphZrEP8Y1kqEWWjDfswREZ87BPERN6HQiUp",
+    "11111111111111111111111111111111",
+    "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+    "So11111111111111111111111111111111111111112",
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "akbot8bSHSnuVrtbaidktybvua7LnJ7PSwmFG2WbVwf",
+    "4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf",
+    "8Wf5TiAheLUqBrKXeYg2JtAFFMWtKdG2BSFgqUcPVwTt",
+    "Ce6TQqeHC9p8KetsN6JsjHK7UTZk7nasjjnr7XxXp9F1",
+    "J1Fcxcd7zC272nDxLtD5Ta5iFAM2dDhXaA8GFFFzqzyD"
+  ],
+  "err": null,
+  "fee": 10000,
+  "focus_mint": "J1Fcxcd7zC272nDxLtD5Ta5iFAM2dDhXaA8GFFFzqzyD",
+  "index": 459,
+  "instructions": [
+    {
+      "accounts": [
+        0,
+        1
+      ],
+      "data_b58": "3Bxs46KChmhFZqno",
+      "ix_path": [
+        0
+      ],
+      "program_id_index": 11,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        0,
+        3,
+        8,
+        17,
+        20,
+        13,
+        15,
+        14,
+        9,
+        7,
+        6,
+        0,
+        2,
+        5,
+        10,
+        18,
+        4,
+        11,
+        19,
+        12
+      ],
+      "data_b58": "8w6qnxh3kfjej6GjRYBCzirpSvwJa8hRvgGP",
+      "ix_path": [
+        1
+      ],
+      "program_id_index": 16,
+      "stack_height": 1
+    },
+    {
+      "accounts": [
+        17,
+        20,
+        13,
+        15,
+        14,
+        9,
+        7,
+        6,
+        0,
+        2,
+        5,
+        10,
+        18,
+        4,
+        11,
+        19,
+        12
+      ],
+      "data_b58": "3c5s1W8njd3WJmTUCdKdjUKpkgC81TZyZ",
+      "ix_path": [
+        1,
+        0
+      ],
+      "program_id_index": 12,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        2,
+        20,
+        7,
+        0
+      ],
+      "data_b58": "j6oTPsaLJEqY9",
+      "ix_path": [
+        1,
+        1
+      ],
+      "program_id_index": 15,
+      "stack_height": 3
+    },
+    {
+      "accounts": [
+        19
+      ],
+      "data_b58": "SCQRJTkdhJVxhanBg5D2aqhupoMvMkefxsEokMn7WDdHMF5K2ns77PDtfWpag7nCJDNhJ2ZvqofrC9XYuAKvbWDyy56JjV56vK9yDiSnuATyhCtM7enZyer7ebiinYxsToyUG2Tree6xPxxMkZ3N3TqQBCYZ1jABFLrjVaS9hN6X38AcBNAGebbZsVQfmZXYKqZuKvCXyaLfKid33dBDTSEPHJz4Z9GEh9CCd44KybthFDU8RBewgt1nxpWCqZbsjBToSf8n8xCeSK96FMzffAUc15ASaLy292FSQNJyLZAwDC8gSbRGK9H3pe7im7Qh3faCN9DTSBAccE27XW9vdh1Q7dDZoDvyzsF7dwWrfNnCmmddEzgmpBfbaGiigvXeKbhqBozWeQWW3Y7hRF3YAgk68B4XZD788eVj9dQenepuU13Fo5ihJizUkdxn1vtcezxtB2JzFtW1tK9Ngjwc915m122WLbNoudBJkNp5FSLnegUnSwzAf3Jc9w6eaTvPxrf8ipEtB8i1zQvyVZBpoVMtihEDKfeQ5b34iLwWBHiP",
+      "ix_path": [
+        1,
+        2
+      ],
+      "program_id_index": 12,
+      "stack_height": 3
+    },
+    {
+      "accounts": [
+        0,
+        8
+      ],
+      "data_b58": "3Bxs4AsuncYwTDFM",
+      "ix_path": [
+        1,
+        3
+      ],
+      "program_id_index": 11,
+      "stack_height": 2
+    },
+    {
+      "accounts": [
+        2,
+        0,
+        0
+      ],
+      "data_b58": "A",
+      "ix_path": [
+        1,
+        4
+      ],
+      "program_id_index": 15,
+      "stack_height": 2
+    }
+  ],
+  "name": "account_closed",
+  "note": "Token account drained and closed inside the transaction: it appears only in pre.",
+  "post_balances": [
+    5497602467,
+    1346554000,
+    0,
+    5892800,
+    9559743291,
+    2274658750,
+    0,
+    1513840,
+    312535484011,
+    55951370572,
+    1346200,
+    1,
+    9923759947,
+    1934806776637,
+    240230698,
+    75027702,
+    833120,
+    4089924191,
+    37292293,
+    168261611,
+    2570480
+  ],
+  "post_token_balances": [
+    {
+      "account_index": 5,
+      "amount": "2273170310",
+      "decimals": 9,
+      "mint": "So11111111111111111111111111111111111111112",
+      "owner": "2d9ZUDi7m1bNK6ruwRR1EaADZwPse8mv7PZXMLAcjw7d",
+      "program_id": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "account_index": 7,
+      "amount": "321363716966811",
+      "decimals": 6,
+      "mint": "J1Fcxcd7zC272nDxLtD5Ta5iFAM2dDhXaA8GFFFzqzyD",
+      "owner": "GV6quokbfYmms2zf8xym2oPx3nR1t7JkzH4EEwkvviKw",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    }
+  ],
+  "pre_balances": [
+    5087876861,
+    1346054000,
+    2039290,
+    5892800,
+    9557759982,
+    2274658750,
+    0,
+    1513840,
+    312531360816,
+    56365673392,
+    1346200,
+    1,
+    9923759947,
+    1934806776637,
+    240230698,
+    75027702,
+    833120,
+    4089924191,
+    37292293,
+    168261611,
+    2570480
+  ],
+  "pre_token_balances": [
+    {
+      "account_index": 2,
+      "amount": "2007029743083",
+      "decimals": 6,
+      "mint": "J1Fcxcd7zC272nDxLtD5Ta5iFAM2dDhXaA8GFFFzqzyD",
+      "owner": "2d9ZUDi7m1bNK6ruwRR1EaADZwPse8mv7PZXMLAcjw7d",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    },
+    {
+      "account_index": 5,
+      "amount": "2273170310",
+      "decimals": 9,
+      "mint": "So11111111111111111111111111111111111111112",
+      "owner": "2d9ZUDi7m1bNK6ruwRR1EaADZwPse8mv7PZXMLAcjw7d",
+      "program_id": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+    },
+    {
+      "account_index": 7,
+      "amount": "319356687223728",
+      "decimals": 6,
+      "mint": "J1Fcxcd7zC272nDxLtD5Ta5iFAM2dDhXaA8GFFFzqzyD",
+      "owner": "GV6quokbfYmms2zf8xym2oPx3nR1t7JkzH4EEwkvviKw",
+      "program_id": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    }
+  ],
+  "signature": "2t4L1tABvuMh4mdJKmW6c837xHxqvwfYJySnyAqPfMHSon317GmTa9eabDXKB7ZaFiTJS4USF3cJHPg4nwTS8smg",
+  "slot": 475059276,
+  "static_key_count": 21,
+  "version": "1"
+}

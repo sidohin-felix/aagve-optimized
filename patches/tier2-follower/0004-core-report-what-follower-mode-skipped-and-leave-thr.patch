@@ -1,0 +1,84 @@
+From 4825aa2f41d8c107c20ae48c7e24a2a59e0e18f0 Mon Sep 17 00:00:00 2001
+From: sidohin-felix <sidohin.felix@gmail.com>
+Date: Sat, 28 Nov 2026 22:14:06 +0400
+Subject: [PATCH 4/4] core: report what follower mode skipped, and leave thread
+ pools alone
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Logs one line at startup naming the services that were and were not built, so
+an operator can confirm --follower took effect, and tags the validator-new
+datapoint with follower_mode.
+
+No thread pool is resized automatically, which is a deliberate departure from
+the original plan. Of the pools that default to every core
+(validator/src/cli/thread_args.rs), rayon-global and
+replay-transactions-threads are both spent on replay — the verification this
+node exists to perform — so shrinking them makes the node slower at its one
+job. The TPU pools are not resized either; they are simply never created,
+because the TPU is not built. tvu-receive-threads and tvu-retransmit-threads
+size sockets as well as threads and have hard minimums, so they are not free
+to lower.
+
+tvu-bls-shred-sigverify-threads in particular must NOT be pinned to 1 on a
+follower, contrary to the original plan: that pool verifies the block-footer
+finalization certificates, which is the only way a non-voting node learns what
+is final.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/validator.rs | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index 0dda635..abf76cc 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -1763,6 +1763,38 @@ impl Validator {
+             ))
+         };
+ 
++        if config.follower_mode {
++            // Say plainly what was and was not built, so an operator can
++            // confirm the flag took effect without reading thread dumps.
++            //
++            // No thread pool is resized automatically here. The pools that
++            // default to every core are rayon-global and
++            // replay-transactions-threads, and both are spent on replay, which
++            // *is* the verification this node exists to do — cutting them
++            // slows the node down rather than saving it anything. The TPU
++            // pools are gone because the TPU is gone, not because they were
++            // resized. tvu-shred-sigverify-threads and
++            // tvu-bls-shred-sigverify-threads both stay: the first verifies
++            // incoming shreds, and the second verifies the block-footer
++            // finalization certificates this node depends on to learn what is
++            // final, since it receives no votes.
++            info!(
++                "follower mode: skipped TPU (quic servers, sigverify, banking, forwarding, \
++                 broadcast){}; kept TVU, replay, gossip, PohRecorder, BlockCreationLoop, votor \
++                 and the BLS sigverifier. Thread pools unchanged: rayon={} \
++                 replay_transactions={} tvu_shred_sigverify={} tvu_bls_shred_sigverify={}",
++                if serve_repair_service.is_none() {
++                    " and ServeRepairService"
++                } else {
++                    ""
++                },
++                config.rayon_global_threads,
++                config.replay_transactions_threads,
++                config.tvu_shred_sigverify_threads,
++                config.tvu_bls_sigverify_threads,
++            );
++        }
++
+         datapoint_info!(
+             "validator-new",
+             ("id", id.to_string(), String),
+@@ -1771,6 +1803,7 @@ impl Validator {
+             ("elapsed_ms", start_time.elapsed().as_millis() as i64, i64),
+             ("waited_for_supermajority", waited_for_supermajority, bool),
+             ("shred_version", shred_version as i64, i64),
++            ("follower_mode", config.follower_mode, bool),
+         );
+ 
+         *start_progress.write().unwrap() = ValidatorStartProgress::Running;

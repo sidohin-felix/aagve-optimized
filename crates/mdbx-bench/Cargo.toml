@@ -1,0 +1,17 @@
+[package]
+name = "mdbx-bench"
+description = "Measures MDBX page utilization and write volume for a Solana account store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mdbx-bench"
+path = "src/main.rs"
+
+[dependencies]
+libmdbx.workspace = true
+mdbx-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
