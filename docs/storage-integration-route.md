@@ -1,0 +1,156 @@
+# Which way the store gets into a node
+
+The design note offered two routes and called the choice open:
+
+> - New replayer on `solana-svm` (accounts via `AccountLoadCallback`). Cleanest
+>   storage layer, but bank-level logic must be reimplemented and kept in sync
+>   with Agave. This is what Mithril did in Go.
+> - Replace `accounts-db` behind Agave's `Bank`. Reuses all bank logic, but
+>   touches a very large API.
+
+Everything built so far serves the first route. This is the measurement that
+decides whether it should.
+
+## Measured, against the Agave tree and its history
+
+| | lines | commits, last 6 months |
+| --- | --- | --- |
+| `accounts-db` | 33,791 | **302** |
+| `runtime` | 72,003 | **466** |
+| `runtime/src/bank.rs` | 7,411 | 159 |
+| `svm` | 12,302 | 141 |
+| `program-runtime` | 15,244 | 99 |
+| `svm-callback` | — | **6** |
+| `lattice-hash` | — | 8 |
+
+Commit counts are from the GitHub API for `anza-xyz/agave`, not from the local
+shallow clone, which has five commits and would have reported nonsense.
+
+### There is no trait
+
+`AccountsDb` is not abstracted. `BankRc` holds a concrete `Arc<Accounts>`,
+which holds a concrete `Arc<AccountsDb>`, and `accounts-db` declares no trait
+for a storage backend — its eight public traits are `IsZeroLamport`,
+`Contains`, `IsLoadable`, `StorableAccounts`, `SecondaryIndexEntry`,
+`AccountsUpdateNotifierInterface`, `IndexValue` and `DiskIndexValue`, none of
+which is a seam for a different store.
+
+So route 2 is **a fork, not a plugin**. That is worth stating plainly because
+"replace accounts-db behind Bank" sounds like implementing an interface, and it
+is not.
+
+### But the seam is small, and the design note was wrong about it
+
+Across `runtime`, `core`, `ledger`, `rpc` and `validator`, only **24 distinct
+names** are reached on an `accounts_db` binding:
+
+```text
+accounts_index  add_root  add_root_and_flush_write_cache
+alive_account_count_in_slot  as_ref  calculate_accounts_lt_hash_at_startup_from_index
+clean_accounts_for_tests  contains  enable_bank_drop_callback  finish_startup
+generate_index  generate_index_from  get_storages  initialize_storages
+latest_full_snapshot_slot  mark_banks_removed  next_id  notify_bank_creation
+paths  print_accounts_stats  purge_slot  set_latest_full_snapshot_slot
+skip_initial_hash_calc  stats
+```
+
+Almost all of it is **startup, snapshot and slot lifecycle** — not the
+per-transaction path. The per-transaction path goes through the `Accounts`
+wrapper's 18 public methods, of which the ones that matter are `load`,
+`load_with_filter`, `load_do_not_populate_read_cache`, `store_accounts`,
+`lock_accounts`, `unlock_accounts` and `add_root`.
+
+And `AccountsDb`'s public *fields* are barely used from outside: `storage` 0
+uses, `accounts_cache` 0, `write_version` 0, `shrink_stats` 0,
+`accounts_index` 2. So the struct's internals are genuinely internal, despite
+being declared `pub`.
+
+Coupling by file: `runtime` 23 of 85 files, `validator` 10 of 41, `core` 5 of
+90, `ledger` 2 of 45, `rpc` 1 of 19 — and **`svm` 0 of 39**, because the SVM
+already reaches accounts only through the callback this repo implements.
+
+"A very large API" is not what the tree says. The contract is roughly 40
+entry points, most of them lifecycle.
+
+## The asymmetry that actually decides it
+
+Not size — failure mode.
+
+**Route 1 fails silently.** You reimplement bank behaviour, so every one of
+those 466 runtime commits is a behavioural change you must notice and mirror.
+Nothing checks you. A missed fee rounding, a missed feature gate, a missed
+sysvar update compiles cleanly and diverges from consensus. Your only oracle is
+the accounts lattice hash — which this repo now has, and which tells you *that*
+you diverged, long after *why*.
+
+**Route 2 fails loudly.** You run Agave's actual bank, so all 466 commits of
+consensus behaviour come for free and correctness there is upstream's problem.
+What you own is the storage layer behind ~40 entry points, and when upstream
+changes one of them you get a build error. Most of those 302 accounts-db
+commits land in code you replaced, so they are not rebases — they are changes
+you can ignore.
+
+For a system whose entire purpose is to be trusted about chain state, prefer
+the failure mode the compiler catches.
+
+## Recommendation: route 2, scoped so the follower never writes snapshots
+
+A large part of `accounts-db` exists to bound storage growth and keep snapshots
+servable, not to serve reads:
+
+| | lines |
+| --- | --- |
+| `ancient_append_vecs.rs` | 2,627 |
+| `append_vec.rs` | 2,524 |
+| `split_file/` | 4,013 |
+| `accounts_index.rs` | 2,494 |
+| `accounts_cache.rs` + `read_only_accounts_cache.rs` | 1,550 |
+
+plus 32 functions in `accounts_db.rs` whose names contain `shrink`, `clean` or
+`ancient`.
+
+A verifying follower that **bootstraps from someone else's snapshots and never
+serves its own** does not need that machinery. MDBX bounds growth by reusing
+pages; there are no append-vecs to shrink, no ancient storages to combine, and
+no snapshot archive to produce. That removes most of the hard half of
+accounts-db from scope, and it is a property of the product, not a shortcut:
+a follower is not a snapshot source.
+
+What this repo already has maps onto route 2 directly:
+
+- `colored-index` + `state-store` replace the index, the storage files and both
+  caches — the four things `AccountsDb` actually holds.
+- `accounts-lt-hash` serves
+  `calculate_accounts_lt_hash_at_startup_from_index`, which is literally one of
+  the 24 seam methods, and already computes the same value Agave does.
+- `snapshot-reader` serves `initialize_storages` / `generate_index`, the
+  startup path.
+- `svm-runtime` stops being the integration path and becomes what it is good
+  at: a harness for exercising the store against the real SVM in isolation.
+  That is ~270 lines, and its tests remain useful.
+
+So nothing substantial is thrown away by choosing route 2, and the `svm-runtime`
+work is what proved the store can serve the SVM at all.
+
+## First milestone, if route 2 is taken
+
+Narrow and falsifiable: **a forked `agave-validator` that replays mainnet
+blocks with `AccountsDb`'s read and write path served by `state-store`, and
+whose accounts lattice hash matches the cluster's.**
+
+That requires, in order:
+
+1. A machine that can hold mainnet state and ledger. Everything below is
+   blocked on this; the current box has 32 GB of RAM against the 128–192 GB
+   this needs.
+2. A real snapshot, read by `snapshot-reader`, to stand up
+   `initialize_storages` and `generate_index` — plus parsing the bank, which is
+   where the cluster's own lattice hash lives.
+3. The `Accounts` load/store/lock path backed by `state-store`, with the
+   lifecycle methods (`add_root`, `purge_slot`,
+   `add_root_and_flush_write_cache`) mapped onto flush and checkpoint.
+4. Replay, and then the comparison that makes all of it mean something: our
+   hash against the bank's.
+
+Step 4 is the first point at which this project can claim to be *correct*
+rather than merely self-consistent.

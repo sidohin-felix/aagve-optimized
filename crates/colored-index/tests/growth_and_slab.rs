@@ -294,9 +294,27 @@ fn concurrent_reads_and_inserts_never_see_a_torn_or_wrong_record() {
         Arc, Barrier,
     };
 
+    // Miri interprets every instruction and models every atomic, so it is
+    // orders of magnitude slower. At the native sizes this test never
+    // finishes under it -- a 45-minute run timed out. The shape is what
+    // matters for soundness (five threads, concurrent insert and lookup, a
+    // torn-record check on every hit), not the iteration count, so Miri runs
+    // the same test small enough to complete.
+    #[cfg(miri)]
+    const N: u64 = 40;
+    #[cfg(not(miri))]
     const N: u64 = 4_000;
-    let slab = Arc::new(RecordSlab::<AccountRecord>::with_capacity(20_000));
-    let idx = Arc::new(ColoredIndex::with_capacity(20_000));
+    #[cfg(miri)]
+    const CAPACITY: usize = 400;
+    #[cfg(not(miri))]
+    const CAPACITY: usize = 20_000;
+    #[cfg(miri)]
+    const CHECK_LIMIT: u64 = 400;
+    #[cfg(not(miri))]
+    const CHECK_LIMIT: u64 = 200_000;
+
+    let slab = Arc::new(RecordSlab::<AccountRecord>::with_capacity(CAPACITY));
+    let idx = Arc::new(ColoredIndex::with_capacity(CAPACITY));
 
     // Seed half, so readers have something to find while writers add more.
     let mut seeded = Vec::new();
@@ -346,7 +364,7 @@ fn concurrent_reads_and_inserts_never_see_a_torn_or_wrong_record() {
                             checked += 1;
                         }
                     }
-                    if checked > 200_000 {
+                    if checked > CHECK_LIMIT {
                         break;
                     }
                 }
