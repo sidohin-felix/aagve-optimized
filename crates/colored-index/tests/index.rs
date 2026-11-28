@@ -781,3 +781,58 @@ fn probe_limit_hits_are_counted_so_a_clogged_table_is_visible() {
         "a full table must report probes that gave up, not fail silently"
     );
 }
+
+#[test]
+fn replacing_a_dirty_entry_keeps_it_dirty() {
+    // The defect: `put` overwrote an existing entry "preserving nothing", so
+    // replacing the record for an account with unflushed changes cleared its
+    // dirty mark. The change was then never written to the store and nothing
+    // reported it. It also leaked the dirty counter: a caller that re-marked
+    // afterwards saw a clean entry and incremented again, so a thousand
+    // updates to one account reported a thousand dirty entries.
+    let (idx, store, keys) = populated(1000, 10);
+    let k = keys[0];
+    assert!(idx.set_dirty(&k, &store));
+    assert_eq!(idx.dirty_len(), 1);
+
+    // Replace the record, as a store does when an account changes again
+    // before the flush.
+    for i in 0..1_000u64 {
+        let slot = store.alloc(k);
+        idx.insert_resident(&k, slot, &store).expect("replaces");
+        assert!(
+            idx.dirty_len() == 1,
+            "still exactly one dirty account after {i} replacements, got {}",
+            idx.dirty_len()
+        );
+    }
+
+    // And the change is still pending, so the flush will pick it up.
+    let dirty = idx.take_dirty();
+    assert_eq!(
+        dirty.len(),
+        1,
+        "the unflushed change must survive replacement"
+    );
+    assert_eq!(store.key_at(dirty[0]), Some(k));
+}
+
+#[test]
+fn a_closed_account_entry_keeps_a_pending_flush() {
+    // Same hazard through insert_absent: an account dirtied and then closed
+    // still needs its deletion written, so replacing a dirty resident entry
+    // with a negative-cache entry must not drop the mark.
+    let (idx, store, keys) = populated(1000, 5);
+    let k = keys[0];
+    idx.set_dirty(&k, &store);
+    assert_eq!(idx.dirty_len(), 1);
+
+    let slot = store.alloc(k);
+    idx.insert_absent(&k, slot, &store).expect("inserts");
+    assert_eq!(
+        idx.dirty_len(),
+        1,
+        "the deletion still has to reach the store"
+    );
+    assert_eq!(idx.lookup(&k, &store), Lookup::Absent);
+}

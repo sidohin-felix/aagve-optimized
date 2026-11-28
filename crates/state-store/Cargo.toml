@@ -1,0 +1,14 @@
+[package]
+name = "state-store"
+description = "Two-tier Solana account store: colored-pointer RAM tier over MDBX on NVMe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+colored-index.workspace = true
+libmdbx.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]

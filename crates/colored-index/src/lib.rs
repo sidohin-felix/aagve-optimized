@@ -443,9 +443,27 @@ impl ColoredIndex {
                 // fingerprint alone would let one key overwrite another's
                 // entry.
                 if e.fingerprint() == fp && store.key_at(e.arena_slot()).as_ref() == Some(key) {
-                    // Same key: overwrite in place, preserving nothing — the
-                    // caller decides the new flags.
-                    if self.cas(i, e, new) {
+                    // Same key: overwrite in place, but **carry the dirty bit
+                    // forward**.
+                    //
+                    // An earlier version preserved nothing, on the reasoning
+                    // that the caller decides the new flags. That lost writes:
+                    // replacing the record for an account with unflushed
+                    // changes cleared its dirty mark, so the change was never
+                    // written and nothing said so. It also leaked the dirty
+                    // counter, since the caller's follow-up `set_dirty` saw a
+                    // clean entry and incremented again — a thousand updates
+                    // to one account reported a thousand dirty entries.
+                    //
+                    // Preserving it is the safe direction: an extra flush of
+                    // an account that did not need one costs a page write,
+                    // whereas a missed flush loses state.
+                    let replacement = if e.is_dirty() {
+                        new.with_dirty(true)
+                    } else {
+                        new
+                    };
+                    if self.cas(i, e, replacement) {
                         if e.tier() == Tier::Tombstone {
                             self.live.fetch_add(1, Ordering::Relaxed);
                             self.tombstones.fetch_sub(1, Ordering::Relaxed);

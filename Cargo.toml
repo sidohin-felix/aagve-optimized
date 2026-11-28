@@ -5,6 +5,7 @@ members = [
     "crates/zmq-subscriber",
     "crates/colored-index",
     "crates/mdbx-bench",
+    "crates/state-store",
 ]
 resolver = "2"
 
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 follower-config = { path = "crates/follower-config" }
+colored-index = { path = "crates/colored-index" }
 agave-geyser-plugin-interface = "=8.0.0"
 solana-clock = "4.0.0"
 solana-message = "6.0.0"
