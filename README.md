@@ -26,6 +26,9 @@ accounts-index rework is worth it.
 | [scripts/measure_account_churn.py](scripts/measure_account_churn.py) | Measures distinct accounts written per slot from mainnet |
 | [docs/colored-pointers-mdbx-design.md](docs/colored-pointers-mdbx-design.md) | The MDBX + colored-pointer store design |
 | [docs/colored-pointers-measurements.md](docs/colored-pointers-measurements.md) | Measured numbers, and which design claims survived |
+| [crates/state-store](crates/state-store) | The account store: colored-pointer index + record slab over MDBX |
+| [crates/svm-runtime](crates/svm-runtime) | Serves accounts from the store to the Solana VM, and executes transactions against it |
+| [docs/svm-integration.md](docs/svm-integration.md) | What the SVM integration proves, and the much longer list of what it does not |
 | [docs/solana-follower-plan.md](docs/solana-follower-plan.md) | The original design note |
 
 ## Building
