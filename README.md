@@ -28,6 +28,8 @@ accounts-index rework is worth it.
 | [docs/colored-pointers-measurements.md](docs/colored-pointers-measurements.md) | Measured numbers, and which design claims survived |
 | [crates/state-store](crates/state-store) | The account store: colored-pointer index + record slab over MDBX |
 | [crates/svm-runtime](crates/svm-runtime) | Serves accounts from the store to the Solana VM, and executes transactions against it |
+| [crates/accounts-lt-hash](crates/accounts-lt-hash) | The accounts lattice hash: the state's correctness oracle, bit-identical to Agave's |
+| [docs/accounts-lattice-hash.md](docs/accounts-lattice-hash.md) | How the hash is computed and verified, what it costs, and what it does not yet prove |
 | [docs/svm-integration.md](docs/svm-integration.md) | What the SVM integration proves, and the much longer list of what it does not |
 | [docs/solana-follower-plan.md](docs/solana-follower-plan.md) | The original design note |
 

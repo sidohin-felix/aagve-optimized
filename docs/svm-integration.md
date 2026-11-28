@@ -110,10 +110,14 @@ follows mainnet" is still most of the work:
    is constructed in the test. A replayer must compute compute-budget limits and
    fees from the transaction's own compute-budget instructions, and check nonce
    and blockhash age — which needs the blockhash queue and `SlotHashes`.
-6. **No accounts lattice hash.** This is the big one: without it there is no way
-   to check that our state matches the cluster's. The lattice hash is the
-   correctness oracle for everything above, and `inspect_account` — the hook
-   Agave feeds it from — is deliberately empty here.
+6. ~~**No accounts lattice hash.**~~ Since added: see
+   [accounts-lattice-hash.md](accounts-lattice-hash.md). The store now
+   maintains it incrementally, bit-identically to Agave, and `svm-runtime`'s
+   `an_executed_transaction_leaves_a_verifiable_state_hash` checks that a
+   transfer executed here leaves a hash matching a full rescan. What is still
+   missing is anything to *compare* it with: nothing fetches the cluster's
+   hash, and the store holds no mainnet state. `inspect_account` remains empty
+   — the hash is computed in the store's flush, not fed from this hook.
 7. **No account locking and no parallelism.** Agave replays batches in parallel
    under account locks. This executes one batch on one thread.
 8. **No bootstrap.** The store starts empty. Nothing loads mainnet state from an
@@ -121,8 +125,8 @@ follows mainnet" is still most of the work:
 9. **`alpenglow_migration_succeeded: false`.** Set that way because the test is
    pre-migration; a real Alpenglow follower must track it.
 
-Items 6 and 8 are the ones that decide whether this becomes a node. The rest is
-assembly.
+Item 8 is now the one that decides whether this becomes a node: without mainnet
+state there is nothing real to replay or to hash. The rest is assembly.
 
 ## Running it
 

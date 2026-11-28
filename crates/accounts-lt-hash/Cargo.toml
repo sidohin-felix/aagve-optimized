@@ -1,0 +1,14 @@
+[package]
+name = "accounts-lt-hash"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+
+[dependencies]
+colored-index = { workspace = true }
+# The consensus-relevant primitive, used rather than reimplemented: the hash
+# is only useful if it is bit-identical to the cluster's.
+solana-lattice-hash = { version = "=4.4.2", features = ["agave-unstable-api"] }
+blake3 = "1"
+thiserror.workspace = true

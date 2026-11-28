@@ -51,6 +51,7 @@
 
 pub mod codec;
 
+use accounts_lt_hash::{record_lt_hash, Checksum, Delta, LtHash};
 use colored_index::{
     AccountRecord, ColoredIndex, InsertError, Lookup, Pubkey, RecordSlab, SlabFull,
 };
@@ -70,6 +71,10 @@ const TABLE_META: &str = "meta";
 const META_CHECKPOINT_SLOT: &[u8] = b"checkpoint_slot";
 /// Key in `meta` for the store's schema version.
 const META_SCHEMA: &[u8] = b"schema_version";
+/// The accounts lattice hash of the state as of the checkpoint slot. Written in
+/// the same transaction as the records it summarises, so a store is never
+/// consistent with a hash it has not fully written.
+const META_LT_HASH: &[u8] = b"accounts_lt_hash";
 
 /// Bumped when the on-disk layout changes in a way an older build would
 /// misread. Checked on open.
@@ -126,6 +131,9 @@ pub struct FlushReport {
     pub value_bytes: usize,
     /// The checkpoint this flush recorded.
     pub checkpoint_slot: u64,
+    /// Accounts whose lattice hash actually moved. Lower than `written` when a
+    /// record was rewritten with the same hashed fields.
+    pub lt_hash_changes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -199,6 +207,8 @@ pub enum StoreError {
     IndexFull(InsertError),
     #[error("record_capacity ({records}) must be at least active_accounts ({active})")]
     BadConfig { records: usize, active: usize },
+    #[error("the stored accounts lattice hash is unreadable: {0}")]
+    BadLtHash(String),
 }
 
 /// The store.
@@ -213,6 +223,10 @@ pub struct StateStore {
     db: Database<NoWriteMap>,
     path: PathBuf,
     config: StoreConfig,
+    /// The accounts lattice hash of the state as of the last flush. Only
+    /// `flush` and `bulk_load` move it, and only once their MDBX transaction
+    /// has committed, so it never describes state that is not on disk.
+    lt_hash: LtHash,
     pub stats: StoreStats,
 }
 
@@ -248,8 +262,10 @@ impl StateStore {
                 source,
             })?;
 
-        // Create the tables and settle the schema version in one transaction,
-        // so a fresh store is never left half-initialised.
+        // Create the tables, settle the schema version and read back the
+        // lattice hash in one transaction, so a fresh store is never left
+        // half-initialised.
+        let lt_hash;
         {
             let txn = db.begin_rw_txn()?;
             let accounts = txn.create_table(Some(TABLE_ACCOUNTS), Default::default())?;
@@ -276,6 +292,15 @@ impl StateStore {
                     }
                 }
             }
+            // A store written before the hash existed has no entry, which is
+            // indistinguishable from an empty store. Both start at the
+            // identity; see `lt_hash` for why that is a real caveat and not a
+            // detail.
+            lt_hash = match txn.get::<Vec<u8>>(&meta, META_LT_HASH)? {
+                Some(bytes) => accounts_lt_hash::decode(&bytes)
+                    .map_err(|e| StoreError::BadLtHash(e.to_string()))?,
+                None => LtHash::identity(),
+            };
             txn.commit()?;
         }
 
@@ -285,6 +310,7 @@ impl StateStore {
             db,
             path,
             config,
+            lt_hash,
             stats: StoreStats::default(),
         })
     }
@@ -454,6 +480,9 @@ impl StateStore {
     pub fn flush(&mut self, slot: u64) -> Result<FlushReport, StoreError> {
         let dirty = self.index.take_dirty();
         if dirty.is_empty() {
+            // Nothing dirty, so the hash cannot have moved and the stored
+            // one is already right. The checkpoint slot is not advanced on
+            // disk either, which is correct: no new state was committed.
             return Ok(FlushReport {
                 checkpoint_slot: slot,
                 ..Default::default()
@@ -472,16 +501,37 @@ impl StateStore {
         batch.sort_unstable_by_key(|(key, _)| *key);
 
         match self.write_batch(&batch, slot) {
-            Ok(report) => Ok(report),
+            Ok((report, new_total)) => {
+                // Only now, with the transaction committed, does the in-memory
+                // hash move. Before this point it still describes the state
+                // that is actually on disk.
+                self.lt_hash = new_total;
+                Ok(report)
+            }
             Err(e) => {
-                // Put the marks back: those changes exist only in RAM.
+                // Put the marks back: those changes exist only in RAM. The
+                // hash is untouched, so it still matches what is on disk.
                 self.index.restore_dirty(&dirty);
                 Err(e)
             }
         }
     }
 
-    fn write_batch(&self, batch: &[(Pubkey, u64)], slot: u64) -> Result<FlushReport, StoreError> {
+    /// Write the batch and return the report together with the lattice hash
+    /// the committed state now has.
+    ///
+    /// The hash is computed here, rather than in `put`, because this is the one
+    /// place the *previous* value of every changed account is cheaply in hand:
+    /// MDBX is about to be asked for that key's page anyway, so reading the old
+    /// record first is a warm read. Computing it in `put` would instead turn
+    /// every blind write into a disk read, since a non-resident account's
+    /// absence from RAM says nothing about whether it exists on disk — and
+    /// getting that wrong would silently omit the old state from the hash.
+    fn write_batch(
+        &self,
+        batch: &[(Pubkey, u64)],
+        slot: u64,
+    ) -> Result<(FlushReport, LtHash), StoreError> {
         let txn = self.db.begin_rw_txn()?;
         let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
         let meta = txn.open_table(Some(TABLE_META))?;
@@ -490,6 +540,7 @@ impl StateStore {
         let mut written = 0usize;
         let mut deleted = 0usize;
         let mut value_bytes = 0usize;
+        let mut delta = Delta::new();
 
         for (key, arena_slot) in batch {
             let Some(rec) = u32::try_from(*arena_slot)
@@ -498,10 +549,18 @@ impl StateStore {
             else {
                 continue;
             };
+            // The authoritative previous state, whatever RAM happens to hold.
+            // A key that is absent hashes to the identity, which is also what a
+            // zero-lamport account hashes to, so creation needs no special
+            // case.
+            let before = Self::stored_lt_hash(&txn, &accounts, key)?;
+            delta.change(&before, &record_lt_hash(rec));
+
             if rec.lamports == 0 {
                 // A closed account. Deleting is what keeps the store from
                 // accumulating husks, and the index holds it as a
-                // negative-cache entry.
+                // negative-cache entry. Its hash is the identity, so the delta
+                // above has already removed it from the total.
                 if txn.del(&accounts, key, None)? {
                     deleted += 1;
                 }
@@ -513,22 +572,108 @@ impl StateStore {
             written += 1;
         }
 
-        // The checkpoint goes in the same transaction as the records, so the
-        // store is never consistent with a slot it has not fully written.
+        let new_total = delta.applied_to(&self.lt_hash);
+
+        // The checkpoint and the hash go in the same transaction as the
+        // records, so the store is never consistent with a slot — or a hash —
+        // it has not fully written.
         txn.put(
             &meta,
             META_CHECKPOINT_SLOT,
             slot.to_le_bytes(),
             WriteFlags::UPSERT,
         )?;
+        txn.put(
+            &meta,
+            META_LT_HASH,
+            accounts_lt_hash::encode(&new_total),
+            WriteFlags::UPSERT,
+        )?;
         txn.commit()?;
 
-        Ok(FlushReport {
-            written,
-            deleted,
-            value_bytes,
-            checkpoint_slot: slot,
-        })
+        Ok((
+            FlushReport {
+                written,
+                deleted,
+                value_bytes,
+                checkpoint_slot: slot,
+                lt_hash_changes: delta.changes(),
+            },
+            new_total,
+        ))
+    }
+
+    /// The accounts lattice hash of the state as of the last flush.
+    ///
+    /// This is the number the cluster also publishes, so a follower that
+    /// computes a different one has diverged. It is bit-identical to Agave's
+    /// -- pinned against Agave's own known-answer vector in
+    /// `accounts-lt-hash/tests/vectors.rs`.
+    ///
+    /// Two caveats, both real:
+    ///
+    /// * It describes the state **as of the last flush**, not after the last
+    ///   `put`. The hash is computed inside the flush transaction, because that
+    ///   is the only place the previous on-disk value of every changed account
+    ///   is cheaply in hand. A per-slot hash therefore needs a per-slot flush.
+    /// * It is only meaningful if the store's whole history was hashed. A store
+    ///   whose accounts arrived before this existed, or through a path that did
+    ///   not maintain it, reports a hash over the changes it saw rather than
+    ///   over its contents, and there is no way to tell the two apart from the
+    ///   value. Rebuilding it means scanning every account.
+    pub fn lt_hash(&self) -> &LtHash {
+        &self.lt_hash
+    }
+
+    /// A 32-byte digest of [`StateStore::lt_hash`], for logging and comparison
+    /// where 2 KiB is unwieldy.
+    pub fn lt_hash_checksum(&self) -> Checksum {
+        self.lt_hash.checksum()
+    }
+
+    /// Recompute the lattice hash by scanning every stored account.
+    ///
+    /// This is the ground truth the incrementally maintained
+    /// [`StateStore::lt_hash`] is supposed to equal, and the only way to
+    /// establish a hash for a store whose history was not hashed. It reads the
+    /// whole table, so it costs a full pass over the store — minutes at
+    /// mainnet scale, not something to do per slot.
+    ///
+    /// Note that it hashes what is **on disk**, so anything dirty in RAM is not
+    /// included. Flush first, or the two will differ by exactly those changes.
+    pub fn recompute_lt_hash(&self) -> Result<LtHash, StoreError> {
+        let txn = self.db.begin_ro_txn()?;
+        let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
+        let mut cursor = txn.cursor(&accounts)?;
+        let mut total = LtHash::identity();
+        for row in cursor.iter_start::<Vec<u8>, Vec<u8>>() {
+            let (key, value) = row?;
+            let key: Pubkey = key
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::BadLtHash(format!("a key is {} bytes", key.len())))?;
+            total.mix_in(&record_lt_hash(&codec::decode(key, &value)?));
+        }
+        Ok(total)
+    }
+
+    /// Adopt a hash computed by [`StateStore::recompute_lt_hash`], persisting
+    /// it alongside the current checkpoint.
+    ///
+    /// For a store that was built before the hash was maintained: scan, then
+    /// adopt, and from then on the incremental path keeps it current.
+    pub fn adopt_lt_hash(&mut self, hash: LtHash) -> Result<(), StoreError> {
+        let txn = self.db.begin_rw_txn()?;
+        let meta = txn.open_table(Some(TABLE_META))?;
+        txn.put(
+            &meta,
+            META_LT_HASH,
+            accounts_lt_hash::encode(&hash),
+            WriteFlags::UPSERT,
+        )?;
+        txn.commit()?;
+        self.lt_hash = hash;
+        Ok(())
     }
 
     /// The slot the store is consistent with, or `None` for a fresh store.
@@ -570,6 +715,7 @@ impl StateStore {
         let mut value_bytes = 0usize;
         let mut last: Option<Pubkey> = None;
 
+        let mut delta = Delta::new();
         for rec in records {
             let append = match last {
                 Some(prev) if rec.key <= prev => {
@@ -586,26 +732,59 @@ impl StateStore {
             // disagrees — its comparator, not ours, decides — fall back rather
             // than fail the load, and count it, since a load that cannot
             // append is much slower and the caller should know.
+            // A successful APPEND proves the key was past the end of the
+            // table, so nothing was stored under it and the old hash is the
+            // identity. Only the fallback paths can be overwriting something,
+            // and only those pay for a read to find out.
+            let mut before = LtHash::identity();
             if append {
                 match txn.put(&accounts, rec.key, &buf, WriteFlags::APPEND) {
                     Ok(()) => {}
                     Err(libmdbx::Error::KeyMismatch) => {
                         out_of_order += 1;
+                        before = Self::stored_lt_hash(&txn, &accounts, &rec.key)?;
                         txn.put(&accounts, rec.key, &buf, WriteFlags::UPSERT)?;
                     }
                     Err(e) => return Err(e.into()),
                 }
             } else {
+                before = Self::stored_lt_hash(&txn, &accounts, &rec.key)?;
                 txn.put(&accounts, rec.key, &buf, WriteFlags::UPSERT)?;
             }
+            delta.change(&before, &record_lt_hash(&rec));
             loaded += 1;
         }
+        let new_total = delta.applied_to(&self.lt_hash);
+        {
+            let meta = txn.open_table(Some(TABLE_META))?;
+            txn.put(
+                &meta,
+                META_LT_HASH,
+                accounts_lt_hash::encode(&new_total),
+                WriteFlags::UPSERT,
+            )?;
+        }
         txn.commit()?;
+        self.lt_hash = new_total;
         Ok(BulkLoadReport {
             loaded,
             out_of_order,
             value_bytes,
+            lt_hash_changes: delta.changes(),
         })
+    }
+
+    /// The lattice hash of whatever is stored under `key`, or the identity if
+    /// nothing is.
+    fn stored_lt_hash<K: libmdbx::TransactionKind>(
+        txn: &libmdbx::Transaction<'_, K, NoWriteMap>,
+        accounts: &libmdbx::Table<'_>,
+        key: &Pubkey,
+    ) -> Result<LtHash, StoreError> {
+        match txn.get::<Vec<u8>>(accounts, key)? {
+            Some(bytes) => Ok(record_lt_hash(&codec::decode(*key, &bytes)?)),
+            None => Ok(LtHash::identity()),
+        }
     }
 
     /// Free RAM by evicting clean, unpinned residents and reclaiming their
@@ -665,6 +844,8 @@ pub struct BulkLoadReport {
     /// to be.
     pub out_of_order: usize,
     pub value_bytes: usize,
+    /// Accounts mixed into the lattice hash.
+    pub lt_hash_changes: usize,
 }
 
 /// What [`StateStore::maintain`] did.

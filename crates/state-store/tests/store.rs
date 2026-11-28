@@ -1,5 +1,6 @@
 //! The two-tier store: RAM over MDBX.
 
+use accounts_lt_hash::LtHash;
 use colored_index::{AccountRecord, Pubkey};
 use state_store::{StateStore, StoreConfig, StoreError, SCHEMA_VERSION};
 
@@ -450,5 +451,253 @@ fn ram_usage_is_reported_and_is_small_next_to_the_records() {
     assert!(
         bytes > (1 << 17) * 8,
         "ram_bytes should include the record slab, got {bytes}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The accounts lattice hash
+// ---------------------------------------------------------------------------
+
+/// The invariant the whole thing rests on: the hash maintained incrementally
+/// from per-flush deltas must equal the hash of a full scan of the store.
+///
+/// If these ever disagree, the incremental path has a bug and the follower
+/// would report a wrong state hash while believing it was right.
+#[test]
+fn the_incremental_hash_equals_a_full_rescan() {
+    let dir = TempStore::new("lthash-rescan");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    assert_eq!(
+        *store.lt_hash(),
+        LtHash::identity(),
+        "an empty store hashes to the identity"
+    );
+
+    // Several flushes, with creations, updates and deletions mixed in, so the
+    // incremental path has to get every case right.
+    for round in 0..5u64 {
+        for i in 0..40u64 {
+            let n = round * 40 + i;
+            store.put(record(n, 1_000 + n)).expect("put");
+        }
+        if round > 0 {
+            // Update accounts written in an earlier round, which by now are
+            // only on disk for some of them -- the case `put` alone cannot see.
+            for i in 0..10u64 {
+                let n = (round - 1) * 40 + i;
+                store.put(record(n, 5_000_000 + n)).expect("update");
+            }
+        }
+        if round > 1 {
+            for i in 20..25u64 {
+                let n = (round - 2) * 40 + i;
+                store.put(record(n, 0)).expect("close");
+            }
+        }
+        let report = store.flush(100 + round).expect("flush");
+        assert!(report.lt_hash_changes > 0, "round {round} changed nothing");
+
+        let scanned = store.recompute_lt_hash().expect("rescan");
+        assert_eq!(
+            *store.lt_hash(),
+            scanned,
+            "after flushing slot {}, the incremental hash diverged from a rescan",
+            100 + round
+        );
+    }
+}
+
+#[test]
+fn the_hash_survives_a_reopen() {
+    let dir = TempStore::new("lthash-reopen");
+    let expected;
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        for n in 0..50u64 {
+            store.put(record(n, 7_000 + n)).expect("put");
+        }
+        store.flush(42).expect("flush");
+        expected = store.lt_hash().clone();
+        assert_ne!(expected, LtHash::identity());
+    }
+    let store = StateStore::open(dir.path(), small()).expect("reopens");
+    assert_eq!(
+        *store.lt_hash(),
+        expected,
+        "the hash must come back from the checkpoint, not start over"
+    );
+    assert_eq!(store.recompute_lt_hash().expect("rescan"), expected);
+}
+
+/// Closing every account must return the hash to the identity, because a
+/// zero-lamport account hashes to the identity and so contributes nothing.
+#[test]
+fn emptying_the_store_returns_the_hash_to_the_identity() {
+    let dir = TempStore::new("lthash-empty");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    for n in 0..30u64 {
+        store.put(record(n, 1_000 + n)).expect("put");
+    }
+    store.flush(1).expect("flush");
+    assert_ne!(*store.lt_hash(), LtHash::identity());
+
+    for n in 0..30u64 {
+        store.put(record(n, 0)).expect("close");
+    }
+    let report = store.flush(2).expect("flush");
+    assert_eq!(report.deleted, 30);
+    assert_eq!(
+        *store.lt_hash(),
+        LtHash::identity(),
+        "a store with no live accounts must hash to the identity again"
+    );
+}
+
+/// The order accounts are written in, and how they are split across flushes,
+/// must not change the result. This is the homomorphic property doing its job.
+#[test]
+fn the_hash_is_independent_of_write_order_and_flush_boundaries() {
+    let one = TempStore::new("lthash-order-a");
+    let other = TempStore::new("lthash-order-b");
+
+    // All in one flush, ascending.
+    let mut a = StateStore::open(one.path(), small()).expect("opens");
+    for n in 0..60u64 {
+        a.put(record(n, 2_000 + n)).expect("put");
+    }
+    a.flush(9).expect("flush");
+
+    // Descending, split across three flushes.
+    let mut b = StateStore::open(other.path(), small()).expect("opens");
+    for chunk in [40..60u64, 20..40u64, 0..20u64] {
+        for n in chunk.rev() {
+            b.put(record(n, 2_000 + n)).expect("put");
+        }
+        b.flush(9).expect("flush");
+    }
+
+    assert_eq!(*a.lt_hash(), *b.lt_hash());
+}
+
+/// Rewriting a record with identical hashed fields is not a change. Only
+/// `rent_epoch` differs here, and Agave does not hash it.
+#[test]
+fn rewriting_identical_state_does_not_count_as_a_change() {
+    let dir = TempStore::new("lthash-noop");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    let mut rec = record(1, 500);
+    store.put(rec.clone()).expect("put");
+    store.flush(1).expect("flush");
+    let before = store.lt_hash().clone();
+
+    rec.rent_epoch = rec.rent_epoch.wrapping_add(1);
+    store.put(rec).expect("put again");
+    let report = store.flush(2).expect("flush");
+
+    assert_eq!(report.written, 1, "it is still written to disk");
+    assert_eq!(
+        report.lt_hash_changes, 0,
+        "but rent_epoch is not hashed, so the hash did not move"
+    );
+    assert_eq!(*store.lt_hash(), before);
+}
+
+/// A store built without the hash can adopt one by scanning.
+#[test]
+fn a_rescanned_hash_can_be_adopted_and_then_maintained() {
+    let dir = TempStore::new("lthash-adopt");
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        for n in 0..20u64 {
+            store.put(record(n, 3_000 + n)).expect("put");
+        }
+        store.flush(1).expect("flush");
+
+        // Pretend the hash was never maintained.
+        store.adopt_lt_hash(LtHash::identity()).expect("clobber");
+        assert_eq!(*store.lt_hash(), LtHash::identity());
+
+        let scanned = store.recompute_lt_hash().expect("rescan");
+        store.adopt_lt_hash(scanned.clone()).expect("adopt");
+        assert_eq!(*store.lt_hash(), scanned);
+
+        // And it stays correct from here on.
+        store.put(record(99, 12_345)).expect("put");
+        store.flush(2).expect("flush");
+        assert_eq!(*store.lt_hash(), store.recompute_lt_hash().expect("rescan"));
+    }
+    // It was persisted, not just held in memory.
+    let reopened = StateStore::open(dir.path(), small()).expect("reopens");
+    assert_eq!(
+        *reopened.lt_hash(),
+        reopened.recompute_lt_hash().expect("rescan")
+    );
+}
+
+/// A hash that cannot be decoded must stop the store from opening. Starting
+/// over from the identity would look fine and be wrong.
+#[test]
+fn an_unreadable_stored_hash_is_refused_rather_than_ignored() {
+    use libmdbx::{Database, DatabaseOptions, NoWriteMap, WriteFlags};
+    let dir = TempStore::new("lthash-corrupt");
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        store.put(record(1, 100)).expect("put");
+        store.flush(1).expect("flush");
+    }
+    {
+        let db: Database<NoWriteMap> = Database::open_with_options(
+            dir.path(),
+            DatabaseOptions {
+                max_tables: Some(4),
+                ..Default::default()
+            },
+        )
+        .expect("reopen raw");
+        let txn = db.begin_rw_txn().expect("rw");
+        let meta = txn.open_table(Some("meta")).expect("meta");
+        txn.put(&meta, b"accounts_lt_hash", b"short", WriteFlags::UPSERT)
+            .expect("corrupt");
+        txn.commit().expect("commit");
+    }
+    let Err(err) = StateStore::open(dir.path(), small()) else {
+        panic!("opening must fail rather than silently start from the identity");
+    };
+    assert!(
+        matches!(err, StoreError::BadLtHash(_)),
+        "unexpected error: {err}"
+    );
+}
+
+/// Bulk load is the bootstrap path and must maintain the hash too, including
+/// when its append fast path falls back.
+#[test]
+fn bulk_load_maintains_the_hash() {
+    let dir = TempStore::new("lthash-bulk");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    let mut sorted: Vec<AccountRecord> = (0..100u64).map(|n| record(n, 4_000 + n)).collect();
+    sorted.sort_by_key(|r| r.key);
+    let report = store.bulk_load(sorted).expect("bulk load");
+    assert_eq!(report.loaded, 100);
+    assert_eq!(report.lt_hash_changes, 100);
+    assert_eq!(
+        *store.lt_hash(),
+        store.recompute_lt_hash().expect("rescan"),
+        "after a sorted bulk load"
+    );
+
+    // Load some of the same keys again with different balances: these go down
+    // the overwrite path, which must mix the old state out.
+    let mut again: Vec<AccountRecord> = (0..30u64).map(|n| record(n, 9_000_000 + n)).collect();
+    again.sort_by_key(|r| r.key);
+    store.bulk_load(again).expect("second bulk load");
+    assert_eq!(
+        *store.lt_hash(),
+        store.recompute_lt_hash().expect("rescan"),
+        "after overwriting keys that were already stored"
     );
 }

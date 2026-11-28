@@ -6,6 +6,7 @@ members = [
     "crates/colored-index",
     "crates/mdbx-bench",
     "crates/state-store",
+    "crates/accounts-lt-hash",
     "crates/svm-runtime",
 ]
 resolver = "2"
@@ -20,6 +21,7 @@ license = "Apache-2.0"
 follower-config = { path = "crates/follower-config" }
 colored-index = { path = "crates/colored-index" }
 state-store = { path = "crates/state-store" }
+accounts-lt-hash = { path = "crates/accounts-lt-hash" }
 agave-geyser-plugin-interface = "=8.0.0"
 solana-clock = "4.0.0"
 solana-message = "6.0.0"

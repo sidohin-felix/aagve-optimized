@@ -433,3 +433,105 @@ fn a_store_error_is_counted_and_not_mistaken_for_a_missing_account() {
         other => panic!("commit must refuse after a failed load, got {other:?}"),
     }
 }
+
+/// End to end: the SVM executes, the store commits, and the accounts lattice
+/// hash of the result matches a full rescan of what landed on disk.
+///
+/// This is the chain that matters. Each link was tested on its own; this is the
+/// one that says a transaction executed by the real runtime leaves the store
+/// with a state hash that is self-consistent — and, because the per-account
+/// hash is pinned to Agave's own known-answer vector, comparable with the
+/// cluster's.
+#[test]
+fn an_executed_transaction_leaves_a_verifiable_state_hash() {
+    use accounts_lt_hash::LtHash;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_store(dir.path());
+    sysvars::install(&store, SLOT, EPOCH, TIMESTAMP).expect("install sysvars");
+
+    let payer = Keypair::new();
+    let sender = Keypair::new();
+    let recipient = Pubkey::new_unique();
+    fund(&store, &payer.pubkey(), 10_000_000);
+    fund(&store, &sender.pubkey(), 5_000_000);
+
+    // Everything written so far is a flush of its own, so the hash below is
+    // attributable to the transaction rather than to the setup.
+    store.flush(SLOT - 1).expect("flush the setup");
+    let before = store.lt_hash().clone();
+    assert_ne!(before, LtHash::identity());
+    assert_eq!(
+        before,
+        store.recompute_lt_hash().expect("rescan"),
+        "the setup itself must already be consistent"
+    );
+
+    let fork = Arc::new(RwLock::new(SingleFork));
+    let batch = processor(&store, &fork);
+    let accounts = StoreAccounts::new(&store);
+    batch.fill_missing_sysvar_cache_entries(&accounts);
+
+    let amount = 1_234_567u64;
+    let tx = sanitize(Transaction::new_signed_with_payer(
+        &[system_instruction::transfer(
+            &sender.pubkey(),
+            &recipient,
+            amount,
+        )],
+        Some(&payer.pubkey()),
+        &[&payer, &sender],
+        Hash::default(),
+    ));
+
+    let output = batch.load_and_execute_sanitized_transactions(
+        &accounts,
+        std::slice::from_ref(&tx),
+        vec![check_result(2)],
+        &environment(&batch),
+        &TransactionProcessingConfig::default(),
+    );
+    assert!(output.processing_results[0].was_processed_with_successful_result());
+    assert_eq!(accounts.load_errors(), 0);
+
+    let report = accounts.commit(&output.processing_results).expect("commit");
+    assert_eq!(report.committed, 1);
+
+    let flushed = store.flush(SLOT).expect("flush");
+    assert!(flushed.lt_hash_changes >= 3, "payer, sender and recipient");
+
+    let after = store.lt_hash().clone();
+    assert_ne!(after, before, "executing a transfer must change the hash");
+    assert_eq!(
+        after,
+        store.recompute_lt_hash().expect("rescan"),
+        "the hash after execution must match a full scan of the store"
+    );
+
+    // And the hash is reproducible from the state alone: a store rebuilt by
+    // writing the same final balances arrives at the same hash, whatever path
+    // got it there.
+    let rebuilt_dir = tempfile::tempdir().expect("tempdir");
+    let mut rebuilt = open_store(rebuilt_dir.path());
+    sysvars::install(&rebuilt, SLOT, EPOCH, TIMESTAMP).expect("sysvars");
+    for key in [&payer.pubkey(), &sender.pubkey(), &recipient] {
+        let record = store
+            .get_uncached(&key.to_bytes())
+            .expect("read")
+            .expect("present");
+        rebuilt.put(record).expect("put");
+    }
+    // The system program account too, since it is part of the state.
+    let sys = store
+        .get_uncached(&solana_sdk_ids::system_program::id().to_bytes())
+        .expect("read")
+        .expect("present");
+    rebuilt.put(sys).expect("put");
+    rebuilt.flush(SLOT).expect("flush");
+
+    assert_eq!(
+        *rebuilt.lt_hash(),
+        after,
+        "the hash depends on the state, not on how the state was reached"
+    );
+}

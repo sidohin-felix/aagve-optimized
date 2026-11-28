@@ -38,4 +38,5 @@ solana-system-interface = { version = "2.0", features = ["bincode"] }
 solana-keypair = "4.0"
 solana-signer = "4.0"
 tempfile = "3"
+accounts-lt-hash = { workspace = true }
 libmdbx = { workspace = true }

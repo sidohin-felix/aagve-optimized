@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "accounts-lt-hash"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "colored-index",
+ "solana-lattice-hash",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "agave-geyser-plugin-interface"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2500,6 +2510,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-lattice-hash"
+version = "4.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a5e488429ff25225d6dad4335d7b07c8a93df12679cff26b89b169af385bc5f"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "bs58",
+ "bytemuck",
+]
+
+[[package]]
 name = "solana-loader-v3-interface"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3289,6 +3311,7 @@ dependencies = [
 name = "state-store"
 version = "0.1.0"
 dependencies = [
+ "accounts-lt-hash",
  "colored-index",
  "libmdbx",
  "thiserror 2.0.21",
@@ -3316,6 +3339,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "svm-runtime"
 version = "0.1.0"
 dependencies = [
+ "accounts-lt-hash",
  "bincode",
  "colored-index",
  "libmdbx",

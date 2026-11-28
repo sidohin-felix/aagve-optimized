@@ -8,7 +8,9 @@ license.workspace = true
 
 [dependencies]
 colored-index.workspace = true
+accounts-lt-hash.workspace = true
 libmdbx.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+accounts-lt-hash.workspace = true
