@@ -36,6 +36,19 @@ statically, so the validator host needs no libzmq package, only the C++ runtime
 (`libstdc++` on Linux) that libzmq itself pulls in. Building needs a working
 C++ toolchain.
 
+On Ubuntu 24.04 this crate needs only `build-essential` and `pkg-config`.
+Building **Agave** alongside it needs rather more, and one package is easy to
+miss:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libssl-dev libudev-dev \
+  zlib1g-dev llvm clang libclang-dev cmake protobuf-compiler
+```
+
+`clang-sys` needs `libclang.so`, which neither `llvm` nor `clang` ships — only
+`libclang-dev` does. Without it an Agave build fails roughly 600 crates in,
+with a `Result::unwrap()` panic that never names the missing package.
+
 ```bash
 cargo build --release
 ```
@@ -337,13 +350,14 @@ panic:
 * Measurement on mainnet: RSS, CPU per thread pool, disk I/O, and the
   distinct-writable-accounts-per-slot figure the accounts-store decision turns
   on. Needs a Linux node.
-* Compiling the Tier 2 `--follower` patch series in
-  [patches/tier2-follower](patches/tier2-follower). It is written against
-  Agave `27e36ed` and applies cleanly, but an Agave build needs tens of
-  gigabytes of disk and has not been run. Two of the five Tier 2 items are
-  implemented; [docs/tier2-follower-notes.md](docs/tier2-follower-notes.md)
-  explains why the other three were rejected — one of them would shut the
-  validator down.
+* Running the Tier 2 `--follower` build. The patch series in
+  [patches/tier2-follower](patches/tier2-follower) **compiles** against Agave
+  `27e36ed`, and both flags register, but no patched node has replayed
+  mainnet — so nothing about its *behaviour* is proven: that the TPU is really
+  absent, that replay works without it, that footer certificates still deliver
+  finality. Two of the five Tier 2 items are implemented;
+  [docs/tier2-follower-notes.md](docs/tier2-follower-notes.md) explains why the
+  other three were rejected — one of them would shut the validator down.
 * Gap recovery beyond `seq` and markers — no request socket, no in-memory ring
   of recent slots.
 * Protobuf wire format. The encode step is isolated in

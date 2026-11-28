@@ -10,9 +10,24 @@ Four commits, applying cleanly to `27e36ed`:
 ```bash
 git clone https://github.com/anza-xyz/agave.git && cd agave
 git checkout 27e36ed && git am /path/to/patches/tier2-follower/*.patch
+cargo build --bin agave-validator
 ```
 
-**It has not been compiled.** See [Not verified](#not-verified) below.
+**It compiles.** Built on Ubuntu 24.04, 8 cores, Rust 1.99.1 (the version
+Agave's own `rust-toolchain.toml` pins), in 4m 44s with zero errors:
+
+```text
+agave-validator 5.0.0-alpha.1 (src:00350cc5; feat:5ee01731, client:Agave)
+```
+
+`src:00350cc5` is the last commit of the series, so that binary is the patched
+tree. Both flags register with their help text, and
+`--follower-no-serve-repair` refuses to run without `--follower`, which
+confirms the clap `.requires()` relationship that `follower-config` mirrors in
+its own validation.
+
+What is still unproven is behaviour — see [What a clean build does not
+prove](#what-a-clean-build-does-not-prove).
 
 ## Result
 
@@ -150,13 +165,36 @@ matter, which is more useful than a guess baked into a flag.
 > [../config/follower-tier1.sh](../config/follower-tier1.sh) now leaves that
 > pool at its default.
 
-## Not verified
+## What a clean build does not prove
 
-The patch has **not been compiled**, because this machine has 0.8 GB of free
-disk and an Agave build needs tens of gigabytes. What was checked:
+The build settles types, borrows and lifetimes — which is what was open, and it
+is worth being plain that the predictions in the first version of this document
+were wrong. It named the `Some(Tpu::new_with_client(...))` wrapping and the
+`serve_repair_service` closure captures as the likely failure points. Neither
+errored. There were no compile errors at all.
 
-* Every changed file parses and is `rustfmt`-clean — `rustfmt` rejects invalid
-  syntax, so a clean run means the file at least parses.
+What it does **not** settle is whether the follower behaves:
+
+- that the TPU services really are absent from a running node, rather than
+  merely not referenced;
+- that replay still works with no TPU and no `BroadcastStage` registering
+  shreds;
+- that block-footer finalization certificates still reach the consensus pool,
+  so the node learns what is final without receiving a single vote;
+- that the Geyser transfer stream still publishes, since
+  `transaction_status_sender` is cloned for the TVU before the TPU takes the
+  original.
+
+Each of those needs a node actually replaying mainnet, which needs the disk and
+bandwidth for ~1.5 TB of state. The startup line the fourth commit adds is the
+first thing to read when that happens: it names what was and was not
+constructed.
+
+### Checks that were run before the build
+
+Kept because they are what made the patch worth compiling at all, and because
+two of them would have caught a mistake the compiler cannot:
+
 * All four patches apply to a pristine `27e36ed` worktree with `git am`.
 * `Validator::tpu` and `Validator::serve_repair_service` have no uses anywhere
   in the workspace other than the two in `join()` that this series changes.
@@ -166,15 +204,29 @@ disk and an Agave build needs tens of gigabytes. What was checked:
 * The crate is edition 2024, so moving `node.sockets.serve_repair` into the
   `.then(|| ...)` closure is a disjoint field capture and sound.
 
-What is therefore still unproven: types, borrows and lifetimes. The likely
-failure points, in order, are the `Some(Tpu::new_with_client(...))` wrapping
-(a long argument list, moved values) and the `serve_repair_service` closure's
-captures.
+## Building it yourself
 
-To finish:
+Agave needs more system packages than its documentation lists. On Ubuntu
+24.04:
 
 ```bash
-cargo build --bin agave-validator 2>&1 | tail -40
+sudo apt-get install -y build-essential pkg-config libssl-dev libudev-dev \
+  zlib1g-dev llvm clang libclang-dev cmake protobuf-compiler
+```
+
+`libclang-dev` is the one that is easy to miss: `clang-sys` needs
+`libclang.so`, which neither `llvm` nor `clang` provides, and the build fails
+around 600 crates in with a `Result::unwrap()` panic rather than anything that
+names the missing package.
+
+A debug build of just the one binary took 8.4 GB of disk, not the tens of
+gigabytes a full workspace build would. Peak memory stayed well inside 15 GB at
+`-j5`; worth capping parallelism on a box with no swap, since rustc on Agave's
+larger crates can take 1–2 GB per process.
+
+```bash
+cargo build --bin agave-validator        # 4m 44s on 8 cores, after deps
+./target/debug/agave-validator --help | grep -A6 -- --follower
 ```
 
 ```bash
