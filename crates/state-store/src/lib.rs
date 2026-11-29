@@ -251,6 +251,30 @@ pub struct StateStore {
     pub stats: StoreStats,
 }
 
+/// What [`StateStore::scan_for_bootstrap`] found: Agave's `IndexGenerationInfo`,
+/// computed from this store.
+///
+/// The field names match Agave's so the correspondence is checkable by eye.
+#[derive(Clone, Debug)]
+pub struct BootstrapInfo {
+    /// The accounts lattice hash over every live account.
+    pub lt_hash: LtHash,
+    /// Total data length of live accounts.
+    pub accounts_data_len: u64,
+    /// Total lamports of live accounts. Agave compares this against the bank's
+    /// recorded capitalization.
+    pub capitalization: u64,
+    /// For each requested owner, the accounts it owns: sorted, deduplicated.
+    /// Agave asks only for the stake and vote programs, which is what makes
+    /// this affordable without a secondary index.
+    pub pubkeys_by_owner: std::collections::HashMap<Pubkey, Vec<Pubkey>>,
+    /// Live accounts seen. Reported so a bootstrap can be sanity-checked
+    /// against the snapshot it came from.
+    pub live_accounts: u64,
+    /// Records skipped because they hold no lamports.
+    pub zero_lamport_records: u64,
+}
+
 impl StateStore {
     /// Open or create the store.
     pub fn open(path: impl AsRef<Path>, config: StoreConfig) -> Result<Self, StoreError> {
@@ -426,7 +450,28 @@ impl StateStore {
         let found = txn.get::<Vec<u8>>(&table, key)?;
         drop(txn);
         match found {
-            Some(bytes) => Ok(Some(codec::decode(*key, &bytes)?)),
+            Some(bytes) => {
+                let record = codec::decode(*key, &bytes)?;
+                // A zero-lamport row is a closed account, which is to say no
+                // account -- the same rule `get` and `get_uncached` apply to a
+                // resident record. It has to be applied *here* too, because
+                // this is the cold path: without it the first read of such a
+                // key returned the record and the second returned None, once
+                // the resident filter started applying. An account's existence
+                // would then depend on whether it had been read before, which
+                // is not something a replayer can be allowed to disagree with
+                // itself about.
+                //
+                // Reachable whenever a zero-lamport row is in the table, which
+                // `bulk_load` produces: snapshot-reader feeds it append-vec
+                // contents, and append-vecs do store zero-lamport accounts. So
+                // this is the state an authoritative-mode node starts from.
+                if record.lamports == 0 {
+                    self.stats.store_misses.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                Ok(Some(record))
+            }
             None => {
                 self.stats.store_misses.fetch_add(1, Ordering::Relaxed);
                 Ok(None)
@@ -702,6 +747,83 @@ impl StateStore {
         Ok(total)
     }
 
+    /// Everything Agave's index generation computes, derived from this store
+    /// instead of from append-vec files.
+    ///
+    /// This is the other half of authoritative mode, and without it that mode
+    /// does not save any memory. `AccountsDb::generate_index` is a *separate*
+    /// path from the write path: at startup it scans every storage file and
+    /// calls `insert_new_if_missing_into_primary_index` directly, so bypassing
+    /// the flush path stops new index entries while leaving the whole
+    /// snapshot's worth of them to be built anyway. Supplying these four
+    /// values is what lets that scan be skipped entirely.
+    ///
+    /// One pass over the table produces all of them, because the expensive
+    /// part is reading the records, not the arithmetic on them.
+    ///
+    /// Costs a full scan — minutes at mainnet scale. That is the same order as
+    /// the work it replaces, which reads every append-vec.
+    pub fn scan_for_bootstrap(&self, owners: &[Pubkey]) -> Result<BootstrapInfo, StoreError> {
+        let txn = self.db.begin_ro_txn()?;
+        let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
+        let mut cursor = txn.cursor(&accounts)?;
+
+        let mut info = BootstrapInfo {
+            lt_hash: LtHash::identity(),
+            accounts_data_len: 0,
+            capitalization: 0,
+            pubkeys_by_owner: owners.iter().map(|o| (*o, Vec::new())).collect(),
+            live_accounts: 0,
+            zero_lamport_records: 0,
+        };
+
+        for row in cursor.iter_start::<Vec<u8>, Vec<u8>>() {
+            let (key, value) = row?;
+            let key: Pubkey = key
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::BadLtHash(format!("a key is {} bytes", key.len())))?;
+            let record = codec::decode(key, &value)?;
+
+            // A zero-lamport record is not an account: `get` filters it out, so
+            // it must not count toward capitalization, data length or an owner
+            // list either. Its lattice hash is the identity, so mixing it in
+            // would be a no-op regardless -- it is skipped for clarity, not to
+            // change the hash.
+            if record.lamports == 0 {
+                info.zero_lamport_records += 1;
+                continue;
+            }
+
+            info.lt_hash.mix_in(&record_lt_hash(&record));
+            info.live_accounts += 1;
+            info.accounts_data_len += record.data.len() as u64;
+            // Agave sums lamports the same way and compares the result against
+            // the bank's recorded capitalization, so a wrapping add here would
+            // be a silent mismatch rather than a crash.
+            info.capitalization = info
+                .capitalization
+                .checked_add(record.lamports)
+                .ok_or_else(|| {
+                    StoreError::BadLtHash("capitalization overflowed u64".to_string())
+                })?;
+
+            if let Some(list) = info.pubkeys_by_owner.get_mut(&record.owner) {
+                list.push(record.key);
+            }
+        }
+
+        // Agave documents this as "sorted, no repeats". The consumer builds the
+        // stakes cache from it, and a different order would make two nodes
+        // disagree about nothing.
+        for list in info.pubkeys_by_owner.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        Ok(info)
+    }
+
     /// Adopt a hash computed by [`StateStore::recompute_lt_hash`], persisting
     /// it alongside the current checkpoint.
     ///
@@ -721,7 +843,7 @@ impl StateStore {
         Ok(())
     }
 
-    /// The slot the store is consistent with, or `None` for a fresh store.
+        /// The slot the store is consistent with, or `None` for a fresh store.
     ///
     /// Replay resumes at `slot + 1`. The ledger window has to cover more than
     /// one flush interval or there is nothing to replay from.

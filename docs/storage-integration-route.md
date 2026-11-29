@@ -281,6 +281,19 @@ before the work rather than discovered partway through.
    calling `accounts_index.upsert`, and disable the consumers above. This is where the
    memory is reclaimed and where the project stops being able to fall back.
 
+   This step turned out to have **two** halves rather than one. The write path
+   was the expected half. The other is `generate_index_from`, which builds the
+   index at startup by scanning the storage files — a path that has nothing to
+   do with the write path, and that would have rebuilt the whole index from the
+   snapshot before replay even began. Without that second bypass, step 3 saves
+   no memory at all on a node that bootstraps from a snapshot. It is answered
+   from the store now: hash, capitalization, data length, and the stake/vote
+   owner lists, from one MDBX pass.
+
+   The consequence is a prerequisite the first two states do not have: **the
+   store must already hold the state before the node starts**, because the
+   append-vecs are no longer what the index is derived from.
+
 Doing 3 before 1 would mean removing the fallback before establishing that the
 replacement answers reads correctly.
 

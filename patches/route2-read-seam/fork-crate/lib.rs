@@ -34,7 +34,7 @@
 use {
     shadow_store::{LoadedAccount, Pending, ReadVerifier},
     solana_account::{Account, AccountSharedData, ReadableAccount},
-    solana_accounts_db::shadow_account_source::ShadowAccountSource,
+    solana_accounts_db::shadow_account_source::{ShadowAccountSource, ShadowIndexInfo},
     solana_clock::Slot,
     solana_pubkey::Pubkey,
     state_store::{StateStore, StoreConfig},
@@ -244,6 +244,56 @@ impl ShadowAccountSource for StateStoreSource {
 
     fn is_authoritative(&self) -> bool {
         self.authoritative.load(Ordering::Relaxed)
+    }
+
+    fn index_generation_info(&self, owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
+        // One pass over the whole store. At mainnet scale this is minutes, and
+        // it replaces a scan of every append-vec, so it is the same order of
+        // work -- not an addition to startup.
+        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        let wanted: Vec<[u8; 32]> = owners.iter().map(|o| o.to_bytes()).collect();
+
+        let info = match guard.scan_for_bootstrap(&wanted) {
+            Ok(info) => info,
+            Err(err) => {
+                // Falling back to Agave's own scan would be wrong here: in
+                // authoritative mode the storage files are not the truth, so a
+                // scan of them would produce an index describing state nobody
+                // is maintaining. Lose track instead, which drops out of
+                // authoritative mode and makes the node fail loudly.
+                self.lose_track(&format!("bootstrap scan failed: {err}"));
+                return None;
+            }
+        };
+
+        log::warn!(
+            "state-store source: supplying index generation from the store -- \
+             {} live accounts, {} zero-lamport records skipped, data_len={}, \
+             capitalization={}",
+            info.live_accounts,
+            info.zero_lamport_records,
+            info.accounts_data_len,
+            info.capitalization,
+        );
+
+        Some(ShadowIndexInfo {
+            accounts_data_len: info.accounts_data_len,
+            // `.0` rather than passing the LtHash: this crate's
+            // solana-lattice-hash is the crates.io 4.4.2 and Agave's is the
+            // workspace 5.0.0-alpha.1. Identical layout, different types.
+            lt_hash: info.lt_hash.0,
+            capitalization: info.capitalization,
+            pubkeys_by_owner: info
+                .pubkeys_by_owner
+                .into_iter()
+                .map(|(owner, keys)| {
+                    (
+                        Pubkey::new_from_array(owner),
+                        keys.into_iter().map(Pubkey::new_from_array).collect(),
+                    )
+                })
+                .collect(),
+        })
     }
 
     fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {

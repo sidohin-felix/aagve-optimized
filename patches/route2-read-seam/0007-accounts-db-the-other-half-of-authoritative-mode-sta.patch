@@ -1,0 +1,234 @@
+From 806be8ca044ed9c3bb147d558e2b1c9916af5790 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 09:59:22 +0000
+Subject: [PATCH 7/7] accounts-db: the other half of authoritative mode --
+ startup
+
+Stopping the write path from making index entries saves no memory on a
+node that bootstraps from a snapshot, and this was missed when
+authoritative mode was written.
+
+generate_index_from is a separate path. At startup it scans every storage
+file and calls insert_new_if_missing_into_primary_index directly, with no
+involvement from store_accounts_for_flush. So the write bypass meant the
+whole index was still constructed from the snapshot before replay began,
+and then merely never added to. The RAM was spent either way.
+
+A source can now answer that function instead, supplying the four values
+it exists to compute: accounts_data_len, the accounts lattice hash, the
+capitalization, and pubkeys_by_owner. One pass over the store produces
+all four, because the cost is reading the records rather than the
+arithmetic over them -- and it replaces a scan of every append-vec, so it
+is comparable startup work rather than additional.
+
+pubkeys_by_owner is affordable without a secondary index because Agave
+asks for exactly two owners, INDEX_OWNERS_OF_INTEREST = [stake, vote],
+and uses them to build the stakes cache. This is not the general
+getProgramAccounts problem and does not bring that capability back.
+
+Skipped along with the scan: the duplicate-pubkey pass, which reconciles
+the same account appearing in several storage files by subtracting older
+versions from the hash and the capitalization. A store keyed by pubkey
+holds one current version per account by construction, so there is
+nothing to reconcile -- the same assumption serving already relies on.
+
+ShadowIndexInfo carries the hash as a raw [u16; 1024] rather than an
+LtHash. The two are identically shaped but genuinely different types: the
+stores solana-lattice-hash is the crates.io 4.4.2 while Agaves is the
+workspace 5.0.0-alpha.1, and both are in the lock.
+
+A failed scan loses track rather than falling back to scanning the
+storages. In this mode they are not the truth, so an index built from
+them would describe state nobody maintains -- worse than a node that
+stops.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ accounts-db/src/accounts_db.rs           | 44 ++++++++++++++++++++
+ accounts-db/src/shadow_account_source.rs | 39 ++++++++++++++++++
+ state-store-source/src/lib.rs            | 52 +++++++++++++++++++++++-
+ 3 files changed, 134 insertions(+), 1 deletion(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 0551967..5ec965f 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -4850,6 +4850,50 @@ impl AccountsDb {
+     ) -> IndexGenerationInfo {
+         let mut total_time = Measure::start("generate_index");
+ 
++        // Authoritative mode: the index is not being written, so it must not
++        // be built either.
++        //
++        // This is the other half of the write bypass in
++        // `store_accounts_for_flush`, and without it that bypass saves nothing
++        // on a node that starts from a snapshot: everything below scans the
++        // storage files and calls `insert_new_if_missing_into_primary_index`
++        // directly, so the whole index would be constructed once at startup
++        // and then merely never added to.
++        //
++        // What is skipped along with it: the duplicate-pubkey pass (the same
++        // account appearing in several storage files, whose older versions have
++        // to be subtracted from the hash and the capitalization), and the
++        // per-storage obsolete-account accounting. A source answering here is
++        // asserting that it holds one current version per account already, so
++        // there are no duplicates to reconcile -- which is true of a store
++        // keyed by pubkey, and is the same assumption serving relies on.
++        //
++        // The storages stay registered. Nothing reads them, because reads go
++        // to the source, and cleaning will find no index entries pointing at
++        // them.
++        if let Some(shadow) = self.shadow_account_source.as_ref()
++            && shadow.is_authoritative()
++            && let Some(info) = shadow.index_generation_info(owners)
++        {
++            total_time.stop();
++            info!(
++                "generate_index: supplied by the shadow source in {}us; \
++                 {} storages were not scanned, data_len={} capitalization={}",
++                total_time.as_us(),
++                num_storages,
++                info.accounts_data_len,
++                info.capitalization,
++            );
++            // `set_startup` is deliberately not touched: the index is never put
++            // into startup mode because nothing is inserted into it.
++            return IndexGenerationInfo {
++                accounts_data_len: info.accounts_data_len,
++                calculated_accounts_lt_hash: AccountsLtHash(LtHash(info.lt_hash)),
++                calculated_capitalization: info.capitalization,
++                pubkeys_by_owner: info.pubkeys_by_owner.into_iter().collect(),
++            };
++        }
++
+         self.accounts_index.set_startup(Startup::Startup);
+ 
+         let mut total_accum = IndexGenerationAccumulator::new();
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+index 9803445..baaf08b 100644
+--- a/accounts-db/src/shadow_account_source.rs
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -50,6 +50,31 @@
+ use {solana_account::AccountSharedData, solana_clock::Slot, solana_pubkey::Pubkey};
+ 
+ /// A replacement for the durable tier of the accounts store.
++
++/// Everything `AccountsDb::generate_index_from` computes, supplied by a source
++/// instead of derived from storage files.
++///
++/// This exists because stopping the *write* path from making index entries is
++/// only half of replacing the index. Startup is a separate path: it scans every
++/// storage file and inserts every account directly, so a node that bootstraps
++/// from a snapshot would still build the entire index once before replaying
++/// anything -- which is precisely the memory that was supposed to go away.
++#[derive(Clone, Debug)]
++pub struct ShadowIndexInfo {
++    /// Total data length of live accounts.
++    pub accounts_data_len: u64,
++    /// The accounts lattice hash over all live accounts, as raw elements.
++    /// Raw rather than `AccountsLtHash` so this type does not drag Agave's
++    /// hash crate across the `dyn` boundary.
++    pub lt_hash: [u16; 1024],
++    /// Total lamports of live accounts. Checked against the bank's own
++    /// capitalization after the bank is rebuilt, so an error here surfaces
++    /// immediately rather than silently.
++    pub capitalization: u64,
++    /// For each requested owner, the accounts it owns: sorted, no repeats.
++    pub pubkeys_by_owner: Vec<(Pubkey, Vec<Pubkey>)>,
++}
++
+ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+     /// Whether this source is answering reads rather than checking itself.
+     ///
+@@ -124,4 +149,18 @@ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+         _data: &[u8],
+     ) {
+     }
++    /// Supply index-generation results instead of having them scanned out of
++    /// the storage files.
++    ///
++    /// Only consulted in authoritative mode, where the index is not being
++    /// written and so must not be built either. Returning `None` means "scan
++    /// as usual", which is what every source does until it can answer this.
++    ///
++    /// The source is expected to have the state already: in authoritative mode
++    /// the storage files are not the truth, so this is answered from whatever
++    /// the source bootstrapped from.
++    fn index_generation_info(&self, _owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
++        None
++    }
++
+ }
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index aad68a9..662b26e 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -34,7 +34,7 @@
+ use {
+     shadow_store::{LoadedAccount, Pending, ReadVerifier},
+     solana_account::{Account, AccountSharedData, ReadableAccount},
+-    solana_accounts_db::shadow_account_source::ShadowAccountSource,
++    solana_accounts_db::shadow_account_source::{ShadowAccountSource, ShadowIndexInfo},
+     solana_clock::Slot,
+     solana_pubkey::Pubkey,
+     state_store::{StateStore, StoreConfig},
+@@ -246,6 +246,56 @@ impl ShadowAccountSource for StateStoreSource {
+         self.authoritative.load(Ordering::Relaxed)
+     }
+ 
++    fn index_generation_info(&self, owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
++        // One pass over the whole store. At mainnet scale this is minutes, and
++        // it replaces a scan of every append-vec, so it is the same order of
++        // work -- not an addition to startup.
++        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
++        let wanted: Vec<[u8; 32]> = owners.iter().map(|o| o.to_bytes()).collect();
++
++        let info = match guard.scan_for_bootstrap(&wanted) {
++            Ok(info) => info,
++            Err(err) => {
++                // Falling back to Agave's own scan would be wrong here: in
++                // authoritative mode the storage files are not the truth, so a
++                // scan of them would produce an index describing state nobody
++                // is maintaining. Lose track instead, which drops out of
++                // authoritative mode and makes the node fail loudly.
++                self.lose_track(&format!("bootstrap scan failed: {err}"));
++                return None;
++            }
++        };
++
++        log::warn!(
++            "state-store source: supplying index generation from the store -- \
++             {} live accounts, {} zero-lamport records skipped, data_len={}, \
++             capitalization={}",
++            info.live_accounts,
++            info.zero_lamport_records,
++            info.accounts_data_len,
++            info.capitalization,
++        );
++
++        Some(ShadowIndexInfo {
++            accounts_data_len: info.accounts_data_len,
++            // `.0` rather than passing the LtHash: this crate's
++            // solana-lattice-hash is the crates.io 4.4.2 and Agave's is the
++            // workspace 5.0.0-alpha.1. Identical layout, different types.
++            lt_hash: info.lt_hash.0,
++            capitalization: info.capitalization,
++            pubkeys_by_owner: info
++                .pubkeys_by_owner
++                .into_iter()
++                .map(|(owner, keys)| {
++                    (
++                        Pubkey::new_from_array(owner),
++                        keys.into_iter().map(Pubkey::new_from_array).collect(),
++                    )
++                })
++                .collect(),
++        })
++    }
++
+     fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+         let guard = self.store.read().ok()?;
+         let record = match guard.get_uncached(&pubkey.to_bytes()) {
+-- 
+2.43.0
+

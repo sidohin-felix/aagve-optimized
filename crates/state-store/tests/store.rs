@@ -894,3 +894,173 @@ fn a_store_from_the_previous_codec_is_refused() {
         "unexpected error: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Bootstrap info: what replaces Agave's index generation
+// ---------------------------------------------------------------------------
+
+/// A record with a chosen owner, so owner grouping can be tested.
+fn owned(n: u64, lamports: u64, owner: Pubkey) -> AccountRecord {
+    let mut r = record(n, lamports);
+    r.owner = owner;
+    r
+}
+
+#[test]
+fn the_bootstrap_scan_agrees_with_the_maintained_hash() {
+    // The incremental hash and a full rescan are supposed to be the same
+    // number. If they ever diverge, every claim about this store's
+    // correctness is void -- so this is the assertion that matters most.
+    let dir = TempStore::new("bootstrap-hash");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    for n in 0..200u64 {
+        store.put(record(n, 1_000 + n)).unwrap();
+    }
+    store.flush(7).unwrap();
+
+    let info = store.scan_for_bootstrap(&[]).expect("scans");
+    assert_eq!(
+        &info.lt_hash,
+        store.lt_hash(),
+        "the scanned hash must equal the one maintained incrementally"
+    );
+    assert_eq!(info.live_accounts, 200);
+}
+
+#[test]
+fn capitalization_and_data_len_are_the_sums_over_live_accounts() {
+    let dir = TempStore::new("bootstrap-sums");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    let mut lamports = 0u64;
+    let mut data = 0u64;
+    for n in 0..100u64 {
+        let r = record(n, 1_000 + n);
+        lamports += r.lamports;
+        data += r.data.len() as u64;
+        store.put(r).unwrap();
+    }
+    store.flush(1).unwrap();
+
+    let info = store.scan_for_bootstrap(&[]).expect("scans");
+    assert_eq!(info.capitalization, lamports);
+    assert_eq!(info.accounts_data_len, data);
+}
+
+#[test]
+fn a_zero_lamport_record_counts_toward_nothing() {
+    // `get` already treats a zero-lamport record as absent. The aggregates
+    // have to agree with that, or the capitalization handed to Agave would
+    // include accounts the store itself says do not exist -- and Agave
+    // compares it against the bank's own figure.
+    // It has to arrive via bulk_load, which is the authoritative-mode
+    // bootstrap path and the only way such a record reaches the table.
+    // put + flush cannot produce one: flush *deletes* a closed account and
+    // leaves a negative-cache entry instead. bulk_load does not filter,
+    // because snapshot-reader feeds it append-vec contents and append-vecs
+    // genuinely do store zero-lamport accounts. So this skip is not
+    // defensive dead code -- it is load-bearing exactly where authoritative
+    // mode gets its initial state.
+    let dir = TempStore::new("bootstrap-zero");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    let mut recs = vec![record(1, 500), record(2, 0)];
+    recs.sort_by_key(|r| r.key); // bulk_load wants ascending keys
+    store.bulk_load(1, recs).unwrap();
+
+    let info = store.scan_for_bootstrap(&[]).expect("scans");
+    assert_eq!(info.live_accounts, 1, "only the funded account is live");
+    assert_eq!(info.zero_lamport_records, 1, "and the other is reported");
+    assert_eq!(info.capitalization, 500);
+    assert_eq!(
+        info.accounts_data_len, 64,
+        "the zero-lamport record's data must not be counted"
+    );
+    assert!(
+        store.get(&key(2)).unwrap().is_none(),
+        "the store agrees it does not exist"
+    );
+}
+
+#[test]
+fn owners_of_interest_come_back_sorted_and_deduplicated() {
+    // Agave documents pubkeys_by_owner as "sorted, no repeats", and builds the
+    // stakes cache from it. A different order would make two nodes disagree
+    // about nothing at all.
+    let dir = TempStore::new("bootstrap-owners");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    let stake = [7u8; 32];
+    let vote = [9u8; 32];
+    let other = [3u8; 32];
+
+    let mut expect_stake = Vec::new();
+    for n in 0..30u64 {
+        let owner = match n % 3 {
+            0 => stake,
+            1 => vote,
+            _ => other,
+        };
+        if owner == stake {
+            expect_stake.push(key(n));
+        }
+        store.put(owned(n, 100 + n, owner)).unwrap();
+    }
+    store.flush(1).unwrap();
+
+    let info = store.scan_for_bootstrap(&[stake, vote]).expect("scans");
+    assert_eq!(info.pubkeys_by_owner.len(), 2, "only what was asked for");
+
+    let got = &info.pubkeys_by_owner[&stake];
+    expect_stake.sort_unstable();
+    assert_eq!(got, &expect_stake);
+    let mut sorted = got.clone();
+    sorted.sort_unstable();
+    assert_eq!(got, &sorted, "must be sorted");
+    assert_eq!(info.pubkeys_by_owner[&vote].len(), 10);
+    assert!(
+        !info.pubkeys_by_owner.contains_key(&other),
+        "an owner not asked about must not appear"
+    );
+}
+
+#[test]
+fn an_unasked_owner_costs_nothing_and_an_empty_request_is_valid() {
+    let dir = TempStore::new("bootstrap-empty");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    store.put(record(1, 5)).unwrap();
+    store.flush(1).unwrap();
+
+    let info = store.scan_for_bootstrap(&[]).expect("scans");
+    assert!(info.pubkeys_by_owner.is_empty());
+
+    // An owner that owns nothing is present but empty, so the consumer does
+    // not have to distinguish "not asked" from "owns nothing".
+    let nobody = [42u8; 32];
+    let info = store.scan_for_bootstrap(&[nobody]).expect("scans");
+    assert_eq!(info.pubkeys_by_owner[&nobody], Vec::<Pubkey>::new());
+}
+
+#[test]
+fn a_closed_account_reads_the_same_cold_and_warm() {
+    // The regression this guards: the zero-lamport filter was applied to a
+    // resident record but not to a record read from MDBX, so the FIRST read of
+    // a closed account returned it and the SECOND returned None. Whether an
+    // account exists must not depend on whether it has been read before.
+    let dir = TempStore::new("closed-cold-warm");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    let mut recs = vec![record(1, 500), record(2, 0)];
+    recs.sort_by_key(|r| r.key);
+    store.bulk_load(1, recs).unwrap();
+
+    // Cold: nothing is resident yet, so this goes to the store.
+    let cold = store.get(&key(2)).unwrap().cloned();
+    // Warm: whatever the cold read cached, ask again.
+    let warm = store.get(&key(2)).unwrap().cloned();
+    assert_eq!(cold, warm, "cold and warm reads must agree");
+    assert!(cold.is_none(), "a closed account does not exist");
+
+    // get_uncached shares read_store, so it has to agree too.
+    assert!(store.get_uncached(&key(2)).unwrap().is_none());
+
+    // And the funded account is unaffected by any of this.
+    assert_eq!(store.get(&key(1)).unwrap().unwrap().lamports, 500);
+    assert_eq!(store.get_uncached(&key(1)).unwrap().unwrap().lamports, 500);
+}

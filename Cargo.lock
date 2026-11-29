@@ -2109,6 +2109,7 @@ dependencies = [
  "accounts-lt-hash",
  "colored-index",
  "memmap2",
+ "solana-sdk-ids",
  "state-store",
  "tar",
  "tempfile",

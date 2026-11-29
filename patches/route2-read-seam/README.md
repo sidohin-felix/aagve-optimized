@@ -1,6 +1,6 @@
 # The read seam
 
-Two patches against Agave (applying on top of `../tier2-follower`), putting an
+Three patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
 
@@ -8,6 +8,7 @@ it be the only thing there.
 | --- | --- |
 | `0005` | the seam: a `ShadowAccountSource` trait, a hook at tier three of the read path, and a hook on the write funnel |
 | `0006` | something to put in it: the `state-store-source` crate, the validator wiring that builds one, and the switch that makes it authoritative |
+| `0007` | the half of authoritative mode that was missing: the index is not rebuilt at startup either |
 
 ## Why tier three
 
@@ -83,6 +84,52 @@ operations together — `create_store`, `write_accounts_to_storage`,
 because `store_in_read_cache_if_newest` decides what to keep by asking the
 index.
 
+### Two halves, not one: the write path and startup
+
+Stopping the write path from making index entries is **half** of replacing the
+index, and on its own it saves nothing on a node that bootstraps from a
+snapshot.
+
+`AccountsDb::generate_index_from` is a separate path. At startup it scans every
+storage file and calls `insert_new_if_missing_into_primary_index` directly —
+nothing to do with `store_accounts_for_flush`. So with only the write bypass, a
+node would build the entire index from the snapshot before replaying a single
+slot, and then merely never add to it. The RAM is spent either way.
+
+This was not noticed when authoritative mode was written. It was found by
+asking where the index gets built, which is a different question from where it
+gets written to.
+
+So authoritative mode has a second bypass, at the top of
+`generate_index_from`, and the source supplies the four values that function
+exists to compute:
+
+| `IndexGenerationInfo` | where it comes from instead |
+| --- | --- |
+| `accounts_data_len` | sum of data lengths over live records |
+| `calculated_accounts_lt_hash` | the lattice hash the store already maintains |
+| `calculated_capitalization` | sum of lamports over live records |
+| `pubkeys_by_owner` | records whose owner is one of the two asked for |
+
+One pass over MDBX produces all four, because the cost is reading the records,
+not the arithmetic. That is the same order of work as the scan it replaces,
+which reads every append-vec — so it is not an addition to startup time.
+
+`pubkeys_by_owner` is affordable without a secondary index because Agave asks
+for exactly two owners: `INDEX_OWNERS_OF_INTEREST = [stake::ID, vote::ID]`. It
+feeds the stakes cache. This is *not* the general `getProgramAccounts` problem,
+and it does not bring that capability back.
+
+**What the second bypass also skips**, and the assumption that makes that
+sound: the duplicate-pubkey pass. A snapshot can hold the same account in
+several storage files, and Agave reconciles those, subtracting older versions
+from the hash and the capitalization. A store keyed by pubkey holds one current
+version per account by construction, so there is nothing to reconcile — the
+same assumption serving already relies on.
+
+The storages stay registered and are simply never read: reads go to the source,
+and cleaning finds no index entries pointing at them.
+
 ### The two preconditions, and why they are refused rather than warned about
 
 `is_authoritative()` returns false, with an error logged, unless both hold:
@@ -93,6 +140,15 @@ index.
   reporting itself healthy.
 * **`ACCEPT_NO_PROGRAM_SCANS` is set.** See below. The cost is a capability
   disappearing, not a slower path, so it should not be reachable by accident.
+
+A third precondition is not enforced and has to be met by hand: **the store
+must already hold the state.** In authoritative mode the storage files are not
+the truth, so `generate_index_from` is answered from the store — and a store
+that was never bootstrapped answers with an empty state and a hash that will
+fail the bank's verification. Bootstrap it first, offline, with
+`snapshot-reader`. If the scan fails outright the source loses track rather
+than falling back to scanning the storages, because an index describing state
+nobody maintains is worse than a node that stops.
 
 **Losing a write also clears authoritative**, not just serving. In the other two
 states a hole in the store is recoverable: the append-vecs still hold the truth

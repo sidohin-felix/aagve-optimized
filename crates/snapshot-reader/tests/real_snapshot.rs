@@ -182,3 +182,83 @@ fn both_load_paths_agree_on_the_real_snapshot() {
         "the streaming path must reach the validator's hash too"
     );
 }
+
+/// The strongest statement available about authoritative mode's bootstrap:
+/// the numbers handed to Agave in place of its own index generation, derived
+/// from a real validator's snapshot, agree with what that validator recorded.
+///
+/// `scan_for_bootstrap` is what `generate_index_from` returns when the source
+/// is authoritative. If its hash were wrong, the bank would fail verification
+/// at startup; if its capitalization were wrong, it would fail against the
+/// bank's own figure. So this checks the two that are externally verifiable.
+#[test]
+fn the_bootstrap_scan_reproduces_the_validators_recorded_hash() {
+    let (slot, expected) = slot_and_hash_from_name(&archive_path());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    unpack(dir.path());
+
+    let store_dir = tempfile::tempdir().expect("tempdir");
+    let mut store = StateStore::open(
+        store_dir.path(),
+        StoreConfig {
+            active_accounts: 4096,
+            record_capacity: 8192,
+            ..StoreConfig::default()
+        },
+    )
+    .expect("open");
+
+    let report = Loader::new()
+        .load_sorted_in_memory(&mut store, dir.path())
+        .expect("load the snapshot");
+    assert_eq!(report.records, 349);
+    assert_eq!(report.highest_slot, slot);
+
+    // Agave asks for exactly these two owners (INDEX_OWNERS_OF_INTEREST).
+    let stake: [u8; 32] = solana_sdk_ids::stake::ID.to_bytes();
+    let vote: [u8; 32] = solana_sdk_ids::vote::ID.to_bytes();
+    let info = store
+        .scan_for_bootstrap(&[stake, vote])
+        .expect("bootstrap scan");
+
+    // 1. The hash Agave would verify the rebuilt bank against.
+    assert_eq!(
+        info.lt_hash.checksum().to_string(),
+        expected,
+        "the hash handed to generate_index must be the validator's own"
+    );
+    // 2. It also has to equal the incrementally maintained one, or the two
+    //    halves of this store disagree with each other.
+    assert_eq!(&info.lt_hash, store.lt_hash());
+
+    // 3. Capitalization is checked against the bank's figure, so it must at
+    //    least be the sum of what the snapshot contained.
+    assert!(
+        info.capitalization > 0,
+        "a real cluster has a nonzero supply"
+    );
+    assert_eq!(
+        info.live_accounts + info.zero_lamport_records,
+        349,
+        "every record the snapshot held is accounted for, live or closed"
+    );
+
+    // 4. The owner lists are what the stakes cache is built from. This cluster
+    //    is a single-node test validator, so it has exactly one vote account
+    //    and one stake account -- which is the point: the lists are derived,
+    //    not guessed.
+    let votes = &info.pubkeys_by_owner[&vote];
+    let stakes = &info.pubkeys_by_owner[&stake];
+    println!(
+        "vote-owned: {}, stake-owned: {}, live: {}, closed: {}, capitalization: {}",
+        votes.len(),
+        stakes.len(),
+        info.live_accounts,
+        info.zero_lamport_records,
+        info.capitalization
+    );
+    let mut sorted = votes.clone();
+    sorted.sort_unstable();
+    assert_eq!(votes, &sorted, "Agave documents these as sorted");
+}

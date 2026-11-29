@@ -101,12 +101,28 @@ AGAVE_STATE_STORE_AUTHORITATIVE=1 \
 AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS=1 ...
 ```
 
-**That is the one that frees the memory**, because it is the one where no index
-entry is written. It cannot be split into "stop writing append-vecs" and "stop
-writing the index": the index's only way to describe an account is a file and
-an offset into it (`StorageLocation::AccountsFile`, one variant, inside an
-8-byte `AccountInfo` with a static size assert), so an entry cannot point
-outside the append-vecs. Both go, or neither does.
+**That is the one that frees the memory**, and it took two separate bypasses to
+get there.
+
+The obvious one is the write path: stop writing append-vecs and index entries
+as accounts are flushed. That cannot be split in two — the index's only way to
+describe an account is a file and an offset into it
+(`StorageLocation::AccountsFile`, one variant, inside an 8-byte `AccountInfo`
+with a static size assert), so an entry cannot point outside the append-vecs.
+Both go, or neither does.
+
+The one that is easy to miss is **startup**. `generate_index_from` is a
+separate path: it scans every storage file and inserts every account into the
+index directly, before replay begins. With only the write bypass, a node
+bootstrapping from a snapshot builds the *entire* index once and then merely
+never adds to it — the RAM is spent either way. So in authoritative mode that
+function is answered from the store instead: the lattice hash it already
+maintains, the sums of lamports and data lengths, and the stake/vote owner
+lists, all from one pass over MDBX.
+
+That pass replaces a scan of every append-vec, so it is comparable startup
+work, not extra. But it means the store **must already hold the state** — see
+the prerequisite in `state-store.env`.
 
 Three things about it, in order of how much they will hurt:
 
