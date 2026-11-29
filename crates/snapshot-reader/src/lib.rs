@@ -77,16 +77,54 @@ pub struct StorageFile {
 
 /// List the account storage files under `dir`, in ascending slot order.
 ///
-/// Accepts either a snapshot's `accounts/` directory or the extracted snapshot
-/// root, so a caller does not have to know which it has.
+/// Accepts a snapshot's `accounts/` directory, the extracted snapshot root, a
+/// running Agave's `accounts/run/`, or the accounts directory above it — so a
+/// caller does not have to know which layout it has. A live node uses
+/// `accounts/run/`, which is not the same shape as an extracted archive.
+/// Whether a directory holds at least one `<slot>.<id>` file.
+///
+/// Used only to choose between the candidate layouts; the real parse happens
+/// once, afterwards.
+fn has_storage_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some((slot, id)) = name.split_once('.')
+            && slot.parse::<u64>().is_ok()
+            && id.parse::<u64>().is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn storage_files(dir: impl AsRef<Path>) -> Result<Vec<StorageFile>, SnapshotError> {
     let dir = dir.as_ref();
-    let accounts = dir.join("accounts");
-    let search = if accounts.is_dir() {
-        accounts
-    } else {
-        dir.to_path_buf()
-    };
+
+    // Where the storage files actually are depends on who produced them.
+    // An extracted snapshot archive puts them in `accounts/`. A *running*
+    // Agave puts them in `accounts/run/` -- which is the layout anyone
+    // bootstrapping from a live node's accounts directory will hand us, and
+    // pointing at `accounts/` there used to fail with "no account files"
+    // despite 186k of them sitting one level down.
+    //
+    // Checked most specific first, so a directory containing both does not
+    // resolve to the wrong one.
+    let candidates = [
+        dir.join("accounts").join("run"),
+        dir.join("run"),
+        dir.join("accounts"),
+        dir.to_path_buf(),
+    ];
+    let search = candidates
+        .iter()
+        .find(|c| c.is_dir() && has_storage_files(c))
+        .cloned()
+        .unwrap_or_else(|| dir.to_path_buf());
 
     let entries = std::fs::read_dir(&search).map_err(|source| SnapshotError::Io {
         path: search.display().to_string(),

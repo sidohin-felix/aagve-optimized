@@ -182,6 +182,21 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: loading failed: {e}");
+            // Worth naming, because the bare OS error sends you looking for a
+            // permissions or path problem. A running validator creates and
+            // deletes storage files continuously as it flushes, shrinks and
+            // cleans, so the file list goes stale while it is being read.
+            let text = e.to_string();
+            if text.contains("No such file or directory") {
+                eprintln!(
+                    "\nnote: a storage file disappeared while being read. That is what \
+                     a RUNNING validator does to its own accounts directory -- it \
+                     creates and removes append-vecs as it flushes and cleans. Stop \
+                     the validator before bootstrapping from its accounts directory, \
+                     or point --snapshot at an extracted archive, which does not change \
+                     under you."
+                );
+            }
             return ExitCode::FAILURE;
         }
     };

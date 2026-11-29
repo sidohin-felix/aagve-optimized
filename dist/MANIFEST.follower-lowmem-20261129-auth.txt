@@ -1,0 +1,104 @@
+built: Sun Nov 29 10:35:28 AM UTC 2026
+host: Ubuntu 24.04.3 LTS
+
+provenance
+  agave fork:  9ebce40 state-store-source: report what is in effect, not what was requested
+  this repo:   cc297a3
+  build tree:  ~/shadow-run, verified identical to the repo's crates/
+               and vendor/ by per-file sha256 before building
+
+agave-validator
+  size:   77716376 bytes
+  sha256: c22fd3fcf15f545260c23d6c47f41e70568d0a8978f9eaf0a08a93d728f078b7
+  seam env vars present: 7
+    AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS
+    AGAVE_STATE_STORE_ACTIVE_ACCOUNTS
+    AGAVE_STATE_STORE_AUTHORITATIVE
+    AGAVE_STATE_STORE_PATH
+    AGAVE_STATE_STORE_RECORD_CAPACITY
+    AGAVE_STATE_STORE_REPORT_EVERY
+    AGAVE_STATE_STORE_SERVE
+  --follower flags in --help: 4
+
+libshadow_store.so
+  size:   1717296 bytes
+  sha256: 6c15e7de11e8bc9ada370dcd15c2b89aa50128ddf6bd74eabcfa424f5f823925
+  entrypoint: _create_plugin present
+  shared libraries needed:
+    	libc.so.6
+    	libgcc_s.so.1
+    (MDBX is compiled in statically -- the host needs no libmdbx)
+
+follower-args
+  size:   753112 bytes
+  sha256: e0eb54d3a024480e78825d49f28611ea42740befe88a48aa89da64bad18d775a
+  argv it produces from the bundled config.json:
+    /data/solana/bin/agave-validator
+    --identity
+    /data/solana/identity.json
+    --ledger
+    /data/solana/ledger
+    --accounts
+    /data/solana/accounts
+    --snapshots
+    /data/solana/snapshots
+    --log
+    /data/solana/logs/validator.log
+    --expected-genesis-hash
+    5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d
+    --dynamic-port-range
+    8000-8030
+    --wal-recovery-mode
+    skip_any_corrupted_record
+    --limit-blockstore-size
+    100000000
+    --geyser-plugin-config
+    config.json
+    --no-xdp
+    --no-voting
+    --private-rpc
+    --no-incremental-snapshots
+    --follower
+    --follower-no-serve-repair
+    --entrypoint
+    entrypoint.mainnet-beta.solana.com:8001
+    --entrypoint
+    entrypoint2.mainnet-beta.solana.com:8001
+    --entrypoint
+    entrypoint3.mainnet-beta.solana.com:8001
+    --accounts-index-limit
+    25GB
+    --accounts-db-write-cache-limit
+    2GB
+    --rpc-bind-address
+    127.0.0.1
+
+store-bootstrap
+  size:   1347824 bytes
+  sha256: 737be914ae22846628bba6e1ce0a1509945b2c7e7932516ff4a32ebb6ba67b78
+  Loads an extracted snapshot into the store. REQUIRED before
+  authoritative mode: the source refuses to serve or be the durable
+  tier from a store with no checkpoint.
+
+minimum host libraries
+  The highest symbol version each file needs. That maximum is what
+  decides whether a host can run it; the full list is noise, and the
+  previous manifest printed a partial list twice over.
+  agave-validator:
+    GLIBC_2.38
+    GLIBCXX_3.4.30
+    CXXABI_1.3.11
+  libshadow_store.so:
+    GLIBC_2.38
+  => needs glibc >= 2.38, i.e. Ubuntu 23.10 or newer.
+     Built on 24.04; it will NOT run on 22.04 (glibc 2.35).
+     dist/build-2204.sh exists for that case.
+
+state of the switches as shipped
+  AGAVE_STATE_STORE_PATH                  unset  -> seam inactive
+  AGAVE_STATE_STORE_SERVE                 unset  -> index answers reads
+  AGAVE_STATE_STORE_AUTHORITATIVE         unset  -> append-vec + index still written
+  AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS unset
+
+NOT RUN. No state of this seam has executed against a validator.
+diverged is unmeasured. See README.md, 'Running it'.

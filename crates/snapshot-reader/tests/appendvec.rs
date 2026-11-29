@@ -234,3 +234,63 @@ fn a_record_converts_to_a_store_record_without_losing_anything() {
         "the slot comes from the caller, not the record"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Layout discovery: where the storage files actually are
+// ---------------------------------------------------------------------------
+
+/// A live Agave keeps its append-vecs in `accounts/run/`, not `accounts/`.
+/// Pointing the loader at the accounts directory of a running node used to
+/// fail with "no account files" while 186k of them sat one level down. Each
+/// layout a caller can plausibly hand us is covered here.
+#[test]
+fn every_plausible_accounts_layout_is_found() {
+    use snapshot_reader::storage_files;
+
+    // Minimal valid append-vec: an all-zero header stops the reader cleanly,
+    // so an empty file is enough for *discovery*, which is what is under test.
+    fn place(dir: &std::path::Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), vec![0u8; 136]).unwrap();
+    }
+
+    // 1. a running node: <root>/accounts/run/<slot>.<id>
+    let t = tempfile::tempdir().unwrap();
+    place(&t.path().join("accounts").join("run"), "325728012.96854");
+    let f = storage_files(t.path()).expect("accounts/run found");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].slot, 325_728_012);
+
+    // 2. pointed straight at that run directory
+    let f = storage_files(t.path().join("accounts").join("run")).expect("run itself");
+    assert_eq!(f.len(), 1);
+
+    // 3. an extracted archive: <root>/accounts/<slot>.<id>
+    let t2 = tempfile::tempdir().unwrap();
+    place(&t2.path().join("accounts"), "100.1");
+    let f = storage_files(t2.path()).expect("accounts/ found");
+    assert_eq!(f[0].slot, 100);
+
+    // 4. the accounts directory itself
+    let f = storage_files(t2.path().join("accounts")).expect("accounts itself");
+    assert_eq!(f[0].slot, 100);
+
+    // 5. a bare directory of storage files
+    let t3 = tempfile::tempdir().unwrap();
+    place(t3.path(), "7.0");
+    assert_eq!(storage_files(t3.path()).unwrap()[0].slot, 7);
+
+    // 6. run/ wins over accounts/ when both exist, because a live node has
+    //    both and only run/ is current.
+    let t4 = tempfile::tempdir().unwrap();
+    place(&t4.path().join("accounts"), "1.0");
+    place(&t4.path().join("accounts").join("run"), "999.0");
+    let f = storage_files(t4.path()).expect("resolves");
+    assert_eq!(f[0].slot, 999, "the more specific layout must win");
+
+    // 7. a directory with nothing matching is still an error, not a silent
+    //    empty load.
+    let t5 = tempfile::tempdir().unwrap();
+    std::fs::write(t5.path().join("not-a-storage-file"), b"x").unwrap();
+    assert!(storage_files(t5.path()).is_err());
+}
