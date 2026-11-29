@@ -26,6 +26,7 @@ settled.
 | `0015` | give an authoritative node a bank it can restart from |
 | `0016` | generating snapshots with no interval is not a contradiction |
 | `0018` | two messages that said the wrong thing |
+| `0019` | a tombstone with nothing visible to shadow still has something to hide -- the slot 475287741 divergence |
 
 ## What the node taught the seam
 
@@ -55,6 +56,14 @@ confidently rather than failing.
 * `0016`: and then the flag that fixed `0015` was refused by Agave's own
   startup validation, which treated "generating snapshots" as "generating
   archives on an interval".
+
+* `0019`: the *fourth* consumer, found after `0014` had already been called the
+  fix. `do_flush_slot_cache` drops a zero-lamport account when the index has no
+  entry for it, on the reasoning that there is no older version for the
+  tombstone to shadow. With an empty index that is always true, so every
+  tombstone was discarded at flush -- after `is_ancestor_zero_lamport` had
+  correctly decided to keep it. Two consumers, two routes, one misconception;
+  fixing the first could not fix the second.
 
 The pattern to carry forward: when this seam is wrong, it is usually wrong by
 answering. An audit of every `self.accounts_index` use reachable in

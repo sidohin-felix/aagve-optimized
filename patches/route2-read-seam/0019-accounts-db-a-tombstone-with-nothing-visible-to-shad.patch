@@ -1,0 +1,180 @@
+From f5b3c6ad65ec67167b8adc51c2d6511c3946b1b7 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin-felix@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 22:28:33 +0000
+Subject: [PATCH] accounts-db: a tombstone with nothing visible to shadow still
+ has something to hide
+
+The fourth consumer of tier three, and the cause of the bank hash divergence at
+mainnet slot 475287741.
+
+`do_flush_slot_cache` decides whether a zero-lamport account is worth writing:
+
+    if should_store
+        && account.is_zero_lamport()
+        && !self.accounts_index.get_and_then(key, |entry| (true, entry.is_some()))
+    {
+        // A zero-lamport account with no index entry has no older rooted
+        // version in storage to shadow, so it can just be skipped
+        should_store = false;
+    }
+
+Sound for a stock node. In authoritative mode the index is empty, so
+`entry.is_some()` is always false, the condition always holds, and EVERY
+tombstone is dropped at flush. The older version it would have shadowed was
+never missing -- it was in the alternative store, where the index cannot see it.
+
+Measured: an associated token account was closed at slot 475287688. Its
+tombstone was correctly stored in the write cache -- `is_ancestor_zero_lamport`,
+fixed earlier, got that right -- and then dropped here on the way out. Fifty-three
+slots later, at 475287741, an idempotent ATA create found the account still live,
+became a no-op instead of charging the fee payer 1,488,440 lamports, and the
+accounts lattice hash diverged from the cluster's. Of 1,194 accounts written in
+that slot exactly one balance differed, which is what made it findable.
+
+This and slot 475287656 are the same misconception by different routes, so
+fixing one could not fix the other: there the account was closed before the
+snapshot and the tombstone was never stored; here it was closed during replay
+and the tombstone was stored and then discarded.
+
+`serve` filters zero-lamport records, so `Some` means the store holds a live
+version for the tombstone to shadow and `None` means it does not -- the same
+answer the index gives for a key it has never heard of.
+
+Also adds `note_zero_lamport_decision`, a default-no-op trait method letting
+accounts-db report which branch it took for a key the source is tracing. It is
+diagnostic only, and it is what found this: three rounds of reasoning about the
+flush path had each died on the evidence, and one line of log saying "was live,
+so the tombstone is stored" moved the search downstream in a single run.
+---
+ accounts-db/src/accounts_db.rs           | 60 ++++++++++++++++++++----
+ accounts-db/src/shadow_account_source.rs | 10 ++++
+ state-store-source/src/lib.rs            |  6 +++
+ 3 files changed, 67 insertions(+), 9 deletions(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index be174f7..1da886e 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -3445,15 +3445,10 @@ impl AccountsDb {
+                     PubkeysToStore::All => true,
+                     PubkeysToStore::Only(store_keys) => store_keys.contains(key),
+                 };
+-                // `true` keeps a disk-loaded entry in-mem for the index upsert below
+-                if should_store
+-                    && account.is_zero_lamport()
+-                    && !self
+-                        .accounts_index
+-                        .get_and_then(key, |entry| (true, entry.is_some()))
++                if should_store && account.is_zero_lamport() && !self.has_version_to_shadow(key)
+                 {
+-                    // A zero-lamport account with no index entry has no older rooted version
+-                    // in storage to shadow, so it can just be skipped
++                    // A zero-lamport account with no older rooted version to
++                    // shadow can just be skipped
+                     flush_stats.num_zero_lamport_accounts_skipped += 1;
+                     if !self.account_indexes.is_empty() {
+                         skipped_zero_lamport_pubkeys.push(*key);
+@@ -4315,6 +4310,40 @@ impl AccountsDb {
+         }
+     }
+ 
++    /// Whether an older rooted version of `pubkey` exists for a tombstone to
++    /// shadow.
++    ///
++    /// The fourth consumer of tier three, and the last one found the hard way.
++    /// `do_flush_slot_cache` asks this to decide whether a zero-lamport account
++    /// is worth writing: with no older version in storage there is nothing for
++    /// the tombstone to hide, so it can be dropped. It asked the accounts index
++    /// directly, and in authoritative mode that index is empty -- so the answer
++    /// was always "nothing to shadow" and *every* tombstone was dropped at
++    /// flush. The older version was never missing; it was in the alternative
++    /// store, where the index could not see it.
++    ///
++    /// Measured, on mainnet slot 475287741: an associated token account closed
++    /// at slot 475287688 had its tombstone correctly stored in the write cache
++    /// -- `is_ancestor_zero_lamport` got that right -- and then dropped here on
++    /// the way out. Fifty-three slots later an idempotent ATA create found the
++    /// account still live, became a no-op instead of charging 1,488,440
++    /// lamports, and the bank hash diverged from the cluster's.
++    ///
++    /// `serve` filters zero-lamport records, so `Some` means the store holds a
++    /// live version and the tombstone has something to shadow. `None` means it
++    /// does not, which is the same answer the index gives for a key it has
++    /// never heard of.
++    fn has_version_to_shadow(&self, pubkey: &Pubkey) -> bool {
++        if let Some(shadow) = self.shadow_account_source.as_ref()
++            && shadow.is_serving()
++        {
++            return shadow.serve(pubkey).is_some();
++        }
++        // `true` keeps a disk-loaded entry in-mem for the index upsert later
++        self.accounts_index
++            .get_and_then(pubkey, |entry| (true, entry.is_some()))
++    }
++
+     /// Returns whether the latest version of pubkey from ancestors is zero-lamport
+     /// Returns `None` if the account doesn't exist
+     ///
+@@ -4407,7 +4436,20 @@ impl AccountsDb {
+                     return;
+                 }
+                 if account.is_zero_lamport() {
+-                    match self.is_ancestor_zero_lamport(pubkey, ancestors) {
++                    let decision = self.is_ancestor_zero_lamport(pubkey, ancestors);
++                    if let Some(shadow) = self.shadow_account_source.as_ref() {
++                        shadow.note_zero_lamport_decision(
++                            pubkey,
++                            match decision {
++                                None => "ephemeral: no tier knows this account, so its \
++                                         tombstone is dropped",
++                                Some(true) => "ancestor already zero-lamport, so the \
++                                               tombstone is redundant and dropped",
++                                Some(false) => "was live, so the tombstone is stored",
++                            },
++                        );
++                    }
++                    match decision {
+                         None => {
+                             stats.num_ephemeral_accounts_skipped += 1;
+                             return;
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+index 8b94759..c08e87b 100644
+--- a/accounts-db/src/shadow_account_source.rs
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -159,6 +159,16 @@ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+     /// The source is expected to have the state already: in authoritative mode
+     /// the storage files are not the truth, so this is answered from whatever
+     /// the source bootstrapped from.
++    /// Report what `write_accounts_to_cache` decided about a zero-lamport
++    /// account, so a source that is tracing particular keys can say why one of
++    /// them was dropped.
++    ///
++    /// Diagnostic only, and default no-op. It exists because the decision is
++    /// made in accounts-db, which has no idea which accounts anybody cares
++    /// about, while the source holds the watch list -- and reasoning about this
++    /// path from the outside has now cost two wrong conclusions.
++    fn note_zero_lamport_decision(&self, _pubkey: &Pubkey, _decision: &str) {}
++
+     /// Commit everything written for slots up to and including `slot`.
+     ///
+     /// Called when a bank snapshot is about to be taken, which is the one
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index e187848..5a84da5 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -374,6 +374,12 @@ impl ShadowAccountSource for StateStoreSource {
+         self.authoritative.load(Ordering::Relaxed)
+     }
+ 
++    fn note_zero_lamport_decision(&self, pubkey: &Pubkey, decision: &str) {
++        if self.traced(&pubkey.to_bytes()) {
++            log::info!("state-store source: zero-lamport {pubkey}: {decision}");
++        }
++    }
++
+     fn settle_through(&self, slot: Slot) -> bool {
+         if !self.is_trustworthy() {
+             return false;
+-- 
+2.43.0
+
