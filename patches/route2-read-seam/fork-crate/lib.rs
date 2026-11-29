@@ -123,7 +123,29 @@ impl StateStoreSource {
         // This is the precondition the config-level guards cannot see, because
         // it is a property of the store rather than of the configuration. It
         // is checked here, where the store is open.
-        let bootstrapped = match store.checkpoint() {
+        // A bootstrap flushes periodically, and every flush persists the
+        // checkpoint -- so a store is checkpointed, and therefore looks
+        // bootstrapped, from the first flush onwards. Observed for real: a
+        // mainnet load was at slot 327066037 of 475287653 and the store
+        // already reported itself ready. Serving from that, or being
+        // authoritative over it, would be serving 69% of the state as if it
+        // were all of it.
+        //
+        // The bootstrap tools write this marker for the duration of a load and
+        // remove it only on success, so its presence means "incomplete",
+        // whatever the checkpoint says.
+        let in_progress = config.path.join(".bootstrap-in-progress");
+        if in_progress.exists() {
+            log::error!(
+                "state-store source: {:?} exists, so a bootstrap of this store is \
+                 either running or was interrupted. The checkpoint is therefore at a \
+                 partial slot. Refusing to serve reads or act as the durable tier; \
+                 observing only.",
+                in_progress
+            );
+        }
+        let bootstrapped = !in_progress.exists()
+            && match store.checkpoint() {
             Ok(Some(checkpoint)) => {
                 log::info!(
                     "state-store source: store is bootstrapped to slot {}",

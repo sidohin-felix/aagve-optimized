@@ -1,0 +1,229 @@
+From 9e1f06f894b413a8e35681c0008b3c0ee25c11fb Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 13:33:23 +0000
+Subject: [PATCH 11/11] validator: let a fastboot snapshot be requested without
+ exiting
+
+request_fastboot_snapshot had exactly one caller, the exit path. So a
+node that is OOM-killed, panics or loses power never wrote a bank
+snapshot, and came back replaying everything since its last archive --
+worse the longer it had been up. With --no-snapshots, which authoritative
+mode requires, nothing else writes a bank snapshot at all.
+
+A new admin RPC method, requestFastbootSnapshot, and an
+`agave-validator fastboot-snapshot` subcommand that calls it, so a timer
+can bound that loss to its interval.
+
+The request-and-wait logic is now shared rather than duplicated: exit
+keeps its 5s timeout because something is waiting to shut down, while an
+on-request call allows 30s because nothing is. The timeout exists at all
+because the bank snapshot slot only advances when new roots are being
+created, so a stalled node would otherwise wait forever; both callers
+would rather report a stale slot than hang.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ validator/src/admin_rpc_service.rs            | 84 ++++++++++++++-----
+ validator/src/cli.rs                          |  1 +
+ .../src/commands/fastboot_snapshot/mod.rs     | 36 ++++++++
+ validator/src/commands/mod.rs                 |  1 +
+ validator/src/main.rs                         |  3 +
+ 5 files changed, 106 insertions(+), 19 deletions(-)
+ create mode 100644 validator/src/commands/fastboot_snapshot/mod.rs
+
+diff --git a/validator/src/admin_rpc_service.rs b/validator/src/admin_rpc_service.rs
+index ed4316a..d9436be 100644
+--- a/validator/src/admin_rpc_service.rs
++++ b/validator/src/admin_rpc_service.rs
+@@ -193,6 +193,17 @@ pub trait AdminRpc {
+     #[rpc(meta, name = "exit")]
+     fn exit(&self, meta: Self::Metadata) -> Result<()>;
+ 
++    /// Write a fastboot snapshot now, without exiting.
++    ///
++    /// Exists because a fastboot snapshot is the only thing that stops an
++    /// unclean shutdown costing a full replay from the last archive, and until
++    /// now the single caller of `request_fastboot_snapshot` was the exit path.
++    /// A node that is OOM-killed never gets to exit, so a periodic request is
++    /// the difference between losing minutes and losing everything since the
++    /// last archive. Returns the bank snapshot slot that resulted.
++    #[rpc(meta, name = "requestFastbootSnapshot")]
++    fn request_fastboot_snapshot(&self, meta: Self::Metadata) -> Result<Slot>;
++
+     /// Return the process id (pid)
+     #[rpc(meta, name = "pid")]
+     fn pid(&self, meta: Self::Metadata) -> Result<u32>;
+@@ -320,9 +331,58 @@ pub trait AdminRpc {
+ }
+ 
+ pub struct AdminRpcImpl;
++/// Ask for a fastboot snapshot and wait, briefly, for one to appear.
++///
++/// Returns the bank snapshot slot afterwards. The timeout exists because the
++/// slot only advances when new roots are being created: a node that is stalled
++/// would otherwise wait forever, and both callers would rather report a stale
++/// slot than hang.
++fn request_fastboot_and_wait(
++    snapshot_controller: &SnapshotController,
++    timeout: Duration,
++    why: &str,
++) -> Slot {
++    let before = snapshot_controller.latest_bank_snapshot_slot();
++    snapshot_controller.request_fastboot_snapshot();
++    let start = Instant::now();
++    while snapshot_controller.latest_bank_snapshot_slot() == before {
++        if start.elapsed() > timeout {
++            warn!("Timeout waiting for fastboot snapshot to complete ({why})");
++            datapoint_warn!(
++                "admin-rpc-snapshot-timeout",
++                ("timeout_us", start.elapsed().as_micros(), i64)
++            );
++            break;
++        }
++        thread::sleep(Duration::from_millis(100));
++    }
++    snapshot_controller.latest_bank_snapshot_slot()
++}
++
+ impl AdminRpc for AdminRpcImpl {
+     type Metadata = AdminRpcRequestMetadata;
+ 
++    fn request_fastboot_snapshot(&self, meta: Self::Metadata) -> Result<Slot> {
++        debug!("requestFastbootSnapshot admin rpc request received");
++        match meta.snapshot_controller() {
++            Some(snapshot_controller) => {
++                // Longer than exit's 5s: nothing is waiting to shut down, and
++                // a timer that fires every few minutes can afford to wait for
++                // the snapshot it asked for.
++                let slot = request_fastboot_and_wait(
++                    &snapshot_controller,
++                    Duration::from_secs(30),
++                    "on request",
++                );
++                info!("fastboot snapshot requested; bank snapshot slot is now {slot}");
++                Ok(slot)
++            }
++            None => Err(jsonrpc_core::Error::invalid_params(
++                "snapshots are not configured on this node",
++            )),
++        }
++    }
++
+     fn exit(&self, meta: Self::Metadata) -> Result<()> {
+         debug!("exit admin rpc request received");
+ 
+@@ -333,26 +393,12 @@ impl AdminRpc for AdminRpcImpl {
+ 
+                 // Trigger a fastboot snapshot before exiting
+                 if let Some(snapshot_controller) = meta.snapshot_controller() {
+-                    let latest_snapshot_slot = snapshot_controller.latest_bank_snapshot_slot();
+-
+                     info!("Requesting fastboot snapshot before exit");
+-                    snapshot_controller.request_fastboot_snapshot();
+-
+-                    // Wait up to 5s for a snapshot to finish. This should allow time for the
+-                    // fastboot snapshot to complete without stalling exit indefinitely.
+-                    // The timeout will be hit in the event new roots are not being created.
+-                    let timeout = Duration::from_secs(5);
+-                    while snapshot_controller.latest_bank_snapshot_slot() == latest_snapshot_slot {
+-                        if start_time.elapsed() > timeout {
+-                            warn!("Timeout waiting for snapshot to complete");
+-                            datapoint_warn!(
+-                                "admin-rpc-snapshot-timeout",
+-                                ("timeout_us", start_time.elapsed().as_micros(), i64)
+-                            );
+-                            break;
+-                        }
+-                        thread::sleep(Duration::from_millis(100));
+-                    }
++                    request_fastboot_and_wait(
++                        &snapshot_controller,
++                        Duration::from_secs(5),
++                        "before exit",
++                    );
+                     info!(
+                         "Requesting fastboot snapshot before exit... Done in {:?}",
+                         start_time.elapsed()
+diff --git a/validator/src/cli.rs b/validator/src/cli.rs
+index 90c5c52..a99e92b 100644
+--- a/validator/src/cli.rs
++++ b/validator/src/cli.rs
+@@ -59,6 +59,7 @@ pub fn app<'a>(version: &'a str, default_args: &'a DefaultArgs) -> App<'a, 'a> {
+         .global_setting(AppSettings::UnifiedHelpMessage)
+         .global_setting(AppSettings::VersionlessSubcommands)
+         .subcommand(commands::exit::command())
++        .subcommand(commands::fastboot_snapshot::command())
+         .subcommand(commands::authorized_voter::command())
+         .subcommand(commands::contact_info::command())
+         .subcommand(commands::repair_shred_from_peer::command())
+diff --git a/validator/src/commands/fastboot_snapshot/mod.rs b/validator/src/commands/fastboot_snapshot/mod.rs
+new file mode 100644
+index 0000000..970b790
+--- /dev/null
++++ b/validator/src/commands/fastboot_snapshot/mod.rs
+@@ -0,0 +1,36 @@
++//! `agave-validator fastboot-snapshot`
++//!
++//! Writes a fastboot bank snapshot without exiting.
++//!
++//! A fastboot snapshot is what lets a restart resume from where the node was
++//! rather than from the last archive. Until now the only thing that asked for
++//! one was the exit path -- so a node that is OOM-killed, panics or loses
++//! power never wrote one, and came back to replay everything since its last
++//! archive. That is worse the longer the node has been up.
++//!
++//! Run from a timer, this bounds that loss to the timer interval. It matters
++//! most with `--no-snapshots`, where nothing else writes a bank snapshot at
++//! all.
++
++use {
++    crate::{admin_rpc_service, commands::Result},
++    clap::{App, ArgMatches, SubCommand},
++    std::path::Path,
++};
++
++const COMMAND: &str = "fastboot-snapshot";
++
++pub fn command<'a>() -> App<'a, 'a> {
++    SubCommand::with_name(COMMAND).about(
++        "Write a fastboot bank snapshot now, without exiting, so an unclean \
++         shutdown does not cost a replay from the last archive",
++    )
++}
++
++pub fn execute(_matches: &ArgMatches, ledger_path: &Path) -> Result<()> {
++    let admin_client = admin_rpc_service::connect(ledger_path);
++    let slot = admin_rpc_service::runtime()
++        .block_on(async move { admin_client.await?.request_fastboot_snapshot().await })?;
++    println!("{slot}");
++    Ok(())
++}
+diff --git a/validator/src/commands/mod.rs b/validator/src/commands/mod.rs
+index 57f4d45..54bfad5 100644
+--- a/validator/src/commands/mod.rs
++++ b/validator/src/commands/mod.rs
+@@ -2,6 +2,7 @@ pub mod authorized_voter;
+ pub mod blockstore;
+ pub mod contact_info;
+ pub mod exit;
++pub mod fastboot_snapshot;
+ pub mod manage_block_production;
+ pub mod monitor;
+ pub mod plugin;
+diff --git a/validator/src/main.rs b/validator/src/main.rs
+index aaf6d25..230a01d 100644
+--- a/validator/src/main.rs
++++ b/validator/src/main.rs
+@@ -99,6 +99,9 @@ pub fn main() {
+         ("exit", Some(subcommand_matches)) => {
+             commands::exit::execute(subcommand_matches, &ledger_path)
+         }
++        ("fastboot-snapshot", Some(subcommand_matches)) => {
++            commands::fastboot_snapshot::execute(subcommand_matches, &ledger_path)
++        }
+         ("monitor", _) => commands::monitor::execute(&matches, &ledger_path),
+         ("staked-nodes-overrides", Some(subcommand_matches)) => {
+             commands::staked_nodes_overrides::execute(subcommand_matches, &ledger_path)
+-- 
+2.43.0
+

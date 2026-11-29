@@ -1,8 +1,8 @@
 From 1815c311f665bb3225dd089c1fb61aaeedb7a5d4 Mon Sep 17 00:00:00 2001
 From: aagve-optimized <noreply@anthropic.com>
 Date: Sun, 29 Nov 2026 06:36:58 +0000
-Subject: [PATCH 5/9] accounts-db: an alternative accounts store at tier three,
- both halves
+Subject: [PATCH 05/11] accounts-db: an alternative accounts store at tier
+ three, both halves
 
 Route 2 replaces accounts-db's durable tier with a different store. This is the
 seam that store is wired through, and it now covers reads and writes.

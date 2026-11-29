@@ -1,6 +1,6 @@
 # The read seam
 
-Three patches against Agave (applying on top of `../tier2-follower`), putting an
+Seven patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
 
@@ -9,6 +9,10 @@ it be the only thing there.
 | `0005` | the seam: a `ShadowAccountSource` trait, a hook at tier three of the read path, and a hook on the write funnel |
 | `0006` | something to put in it: the `state-store-source` crate, the validator wiring that builds one, and the switch that makes it authoritative |
 | `0007` | the half of authoritative mode that was missing: the index is not rebuilt at startup either |
+| `0008` | refuse to serve or be authoritative from a store that was never bootstrapped |
+| `0009` | report the seam state that is in effect, not the one that was requested |
+| `0010` | a bootstrap in flight is not a bootstrapped store |
+| `0011` | let a fastboot snapshot be requested without exiting, so an unclean shutdown is survivable |
 
 ## Why tier three
 

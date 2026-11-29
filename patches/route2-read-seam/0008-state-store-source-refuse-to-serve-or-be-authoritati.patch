@@ -1,7 +1,7 @@
 From 88472d627730c17256d75abd021a2d64e7c9042e Mon Sep 17 00:00:00 2001
 From: Felix Sidokhine <sidohin.felix@gmail.com>
 Date: Sun, 29 Nov 2026 10:09:52 +0000
-Subject: [PATCH 8/9] state-store-source: refuse to serve or be authoritative
+Subject: [PATCH 08/11] state-store-source: refuse to serve or be authoritative
  from an empty store
 
 The config-level guards cannot see this one, because it is a property of
