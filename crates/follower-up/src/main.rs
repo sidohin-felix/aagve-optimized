@@ -29,7 +29,6 @@ const IN_PROGRESS: &str = ".bootstrap-in-progress";
 
 use {
     follower_config::Document,
-    snapshot_reader::Loader,
     state_store::{StateStore, StoreConfig},
     std::{
         path::{Path, PathBuf},
@@ -37,6 +36,121 @@ use {
         time::Instant,
     },
 };
+
+
+/// The node's bootstrap state, as a file rather than as log lines.
+///
+/// This exists because the first version of this flow was a shell script
+/// watching another shell script's stdout for `RC=0` and `hash matches`,
+/// polling `pgrep`, and reading a hardcoded log path. That path went stale
+/// within the hour and the status command then reported a superseded run's
+/// exit code as current. Grepping a sibling process's output is not a control
+/// flow and a log is not an API.
+///
+/// Everything that wants to know what is happening reads this instead, and the
+/// only writer is the process actually doing the work.
+mod state {
+    use std::{fmt::Write as _, path::Path};
+
+    /// Where the flow has got to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase {
+        Starting,
+        Extracting,
+        Bootstrapping,
+        Verified,
+        Running,
+        Failed,
+    }
+
+    impl Phase {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Phase::Starting => "starting",
+                Phase::Extracting => "extracting",
+                Phase::Bootstrapping => "bootstrapping",
+                Phase::Verified => "verified",
+                Phase::Running => "running",
+                Phase::Failed => "failed",
+            }
+        }
+    }
+
+    /// A deliberately flat, line-oriented format: `key=value`. No serde
+    /// dependency for six fields, and it stays readable with `cat` when
+    /// something has gone wrong at an awkward hour.
+    #[derive(Clone, Debug, Default)]
+    pub struct State {
+        pub phase: &'static str,
+        pub archive_slot: Option<u64>,
+        pub archive_checksum: Option<String>,
+        pub store_hash: Option<String>,
+        pub records: Option<u64>,
+        pub checkpoint_slot: Option<u64>,
+        pub error: Option<String>,
+    }
+
+    impl State {
+        pub fn render(&self) -> String {
+            let mut out = String::new();
+            let _ = writeln!(out, "phase={}", self.phase);
+            let _ = writeln!(
+                out,
+                "updated={}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
+            if let Some(v) = self.archive_slot {
+                let _ = writeln!(out, "archive_slot={v}");
+            }
+            if let Some(v) = &self.archive_checksum {
+                let _ = writeln!(out, "archive_checksum={v}");
+            }
+            if let Some(v) = &self.store_hash {
+                let _ = writeln!(out, "store_hash={v}");
+            }
+            if let Some(v) = self.records {
+                let _ = writeln!(out, "records={v}");
+            }
+            if let Some(v) = self.checkpoint_slot {
+                let _ = writeln!(out, "checkpoint_slot={v}");
+            }
+            if let Some(v) = &self.error {
+                // One line, so the format survives a multi-line error.
+                let _ = writeln!(out, "error={}", v.replace('\n', " "));
+            }
+            out
+        }
+
+        /// Write atomically: a reader must never see half a state. A truncated
+        /// file would be read as a missing phase, which is exactly the kind of
+        /// ambiguity this is meant to remove.
+        pub fn write(&self, path: &Path) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, self.render()).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+}
+
+use state::{Phase, State};
+
+/// Where the state file lives, beside the store.
+fn state_path(store_path: &Path) -> PathBuf {
+    store_path.join("follower-up.state")
+}
+
+fn set_phase(store_path: &Path, phase: Phase, f: impl FnOnce(&mut State)) {
+    let mut st = State {
+        phase: phase.as_str(),
+        ..State::default()
+    };
+    f(&mut st);
+    st.write(&state_path(store_path));
+}
 
 fn say(phase: &str, msg: &str) {
     println!("follower-up [{phase}] {msg}");
@@ -116,14 +230,18 @@ fn main() -> ExitCode {
     let mut config_path: Option<String> = None;
     let mut no_exec = false;
     let mut check = false;
+    let mut status = false;
     for a in &args {
         match a.as_str() {
             "--check" => check = true,
+            "--status" => status = true,
             "--no-exec" => no_exec = true,
             "-h" | "--help" => {
                 println!(
-                    "follower-up [config.json] [--check] [--no-exec]\n\n\
+                    "follower-up [config.json] [--status] [--check] [--no-exec]\n\n\
                      Brings the store up and then execs the validator.\n\n\
+                     --status    print the state file and exit. This is what a human or\n\
+                     \x20           a monitor should read; nothing needs to grep a log.\n\
                      --check     REPORT ONLY. Says what it would do and changes nothing.\n\
                      \x20           Use this to inspect a node. It is the only safe flag\n\
                      \x20           to run against a box that is already busy.\n\
@@ -184,6 +302,22 @@ fn main() -> ExitCode {
     // ---- phase 1: is the store already usable? -------------------------
     // A store with a checkpoint is bootstrapped, and store-bootstrap refuses
     // to load into one, so this is the fork in the road.
+    // Recorded before any work, so a monitor can tell "running and early" from
+    // "never started" -- which the previous log-grepping version could not.
+    if !status && !check {
+        set_phase(&store_path, Phase::Starting, |_| {});
+    }
+
+    if status {
+        // Deliberately does not open the store: asking what state the flow is
+        // in must never perturb it, and MDBX creates its file on open.
+        match std::fs::read_to_string(state_path(&store_path)) {
+            Ok(text) => print!("{text}"),
+            Err(_) => println!("phase=unknown\nnote=no state file at {:?}", state_path(&store_path)),
+        }
+        return ExitCode::SUCCESS;
+    }
+
     // Opening an MDBX store CREATES its file, so a store that does not exist
     // yet must not be opened just to ask whether it exists -- otherwise
     // --check leaves an empty mdbx.dat behind and the "nothing was changed"
@@ -204,6 +338,9 @@ fn main() -> ExitCode {
         Ok(store) => match store.checkpoint() {
             Ok(Some(c)) if !store_path.join(IN_PROGRESS).exists() => {
                 say("store", &format!("already bootstrapped to slot {}", c.slot));
+                set_phase(&store_path, Phase::Verified, |st| {
+                    st.checkpoint_slot = Some(c.slot);
+                });
                 true
             }
             Ok(Some(c)) => {
@@ -298,6 +435,10 @@ fn main() -> ExitCode {
             "archive",
             &format!("slot {} checksum {}", archive.slot, archive.checksum),
         );
+        set_phase(&store_path, Phase::Extracting, |st| {
+            st.archive_slot = Some(archive.slot);
+            st.archive_checksum = Some(archive.checksum.clone());
+        });
 
         // ---- phase 3: extract, unless already extracted ----------------
         let work = store_path
@@ -366,6 +507,10 @@ fn main() -> ExitCode {
 
         // ---- phase 4: bootstrap the store ------------------------------
         say("bootstrap", "loading the snapshot into the store");
+        set_phase(&store_path, Phase::Bootstrapping, |st| {
+            st.archive_slot = Some(archive.slot);
+            st.archive_checksum = Some(archive.checksum.clone());
+        });
         let t = Instant::now();
         let mut store = match StateStore::open(
             &store_path,
@@ -390,8 +535,29 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let flush_every = env_usize("AGAVE_STATE_STORE_FLUSH_EVERY", 1_000_000).min(capacity / 2);
-        let report = Loader::new().flush_every(flush_every).load(&mut store, &work);
+        // Bucketed, not streaming: the streaming path's insert rate decayed
+        // from 1.08 to 0.33 GB/min over an hour on this exact snapshot,
+        // because slot order is not key order and MDBX was splitting pages
+        // rather than filling them. See crates/snapshot-reader/src/bucketed.rs.
+        let buckets = env_usize("AGAVE_STATE_STORE_BUCKETS", 256);
+        let bucket_work = work.with_extension("buckets");
+        let report = snapshot_reader::bucketed::load_bucketed(
+            &mut store,
+            &work,
+            &bucket_work,
+            buckets,
+        )
+        .map(|r| {
+            say(
+                "bootstrap",
+                &format!(
+                    "{} buckets used, largest {} records, {} older duplicates dropped",
+                    r.buckets_used, r.largest_bucket, r.duplicates
+                ),
+            );
+            let _ = std::fs::remove_dir_all(&bucket_work);
+            r.load
+        });
         let report = match report {
             Ok(r) => r,
             Err(e) => {
@@ -404,6 +570,9 @@ fn main() -> ExitCode {
                 let _ = std::fs::remove_file(store_path.join("mdbx.lck"));
                 let _ = std::fs::remove_file(store_path.join(IN_PROGRESS));
                 eprintln!("note: removed the partially loaded store at {store_path:?}");
+                set_phase(&store_path, Phase::Failed, |st| {
+                    st.error = Some(format!("bootstrap failed: {e}"));
+                });
                 return ExitCode::FAILURE;
             }
         };
@@ -429,9 +598,23 @@ fn main() -> ExitCode {
             let _ = std::fs::remove_file(store_path.join("mdbx.lck"));
             let _ = std::fs::remove_file(store_path.join(IN_PROGRESS));
             eprintln!("note: removed the store, since its contents are wrong.");
+            set_phase(&store_path, Phase::Failed, |st| {
+                st.error = Some(format!(
+                    "hash mismatch: archive says {}, store produced {got}",
+                    archive.checksum
+                ));
+                st.store_hash = Some(got.clone());
+                st.archive_checksum = Some(archive.checksum.clone());
+            });
             return ExitCode::FAILURE;
         }
         say("bootstrap", "hash matches the archive filename");
+        set_phase(&store_path, Phase::Verified, |st| {
+            st.archive_slot = Some(archive.slot);
+            st.archive_checksum = Some(archive.checksum.clone());
+            st.store_hash = Some(got.clone());
+            st.records = Some(report.records as u64);
+        });
         if let Err(e) = std::fs::remove_file(store_path.join(IN_PROGRESS)) {
             eprintln!(
                 "error: the load succeeded but the in-progress marker could not be \
@@ -500,6 +683,20 @@ fn main() -> ExitCode {
     // Printed after the env decisions, so `--no-exec` is a usable preview of
     // the mode the node would come up in -- which is the main reason to have
     // it. It used to return before any of this was worked out.
+    // Written BEFORE the exec, because after it this process is the
+    // validator and will never run another line of this code.
+    if !no_exec {
+        let checkpoint = std::fs::read_to_string(state_path(&store_path))
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("checkpoint_slot=")?.parse::<u64>().ok())
+            });
+        set_phase(&store_path, Phase::Running, |st| {
+            st.checkpoint_slot = checkpoint;
+        });
+    }
+
     say("run", &format!("exec {}", argv[0]));
     if no_exec {
         say("run", "--no-exec given, stopping here");

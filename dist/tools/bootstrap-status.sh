@@ -1,37 +1,36 @@
 #!/usr/bin/env bash
-# Read-only. Picks the NEWEST bootstrap log rather than a hardcoded one: the
-# previous version pointed at a run that had been superseded and cheerfully
-# reported its RC=143 as if it were current.
-LOG=$(ls -t /tmp/boot*.log 2>/dev/null | head -1)
-echo "=== bootstrap ==="
-echo "  log: ${LOG:-none found}"
-if pgrep -x store-bootstrap >/dev/null; then
-  echo "  RUNNING, elapsed $(ps -o etime= -p $(pgrep -x store-bootstrap | head -1) | tr -d " ")"
+# What the node is doing. Read-only, and it parses no logs.
+#
+# The first version of this grepped a hardcoded /tmp/boot3.log for "RC=0" and
+# polled pgrep. That log went stale within the hour and this command then
+# reported a superseded run's exit code as current. It now composes three real
+# interfaces -- follower-up's state file, systemd, and the store itself --
+# none of which can go stale independently of the thing they describe.
+set -u
+CONFIG=${1:-/data/solana/config.json}
+BIN=/data/solana/bin/follower-up
+
+echo "=== flow ==="
+if [ -x "$BIN" ]; then
+  "$BIN" "$CONFIG" --status | sed "s/^/  /"
 else
-  echo "  not running"
+  echo "  follower-up not installed at $BIN"
 fi
-echo "  store:   $(du -sh /data/solana/state-store 2>/dev/null | cut -f1)"
-echo "  buckets: $(du -sh /data/solana/bootstrap-buckets 2>/dev/null | cut -f1 || echo none)"
-if [ -f /data/solana/state-store/.bootstrap-in-progress ]; then
-  echo "  marker: PRESENT -> store incomplete, the validator will refuse it"
-else
-  echo "  marker: cleared -> the load finished successfully"
-fi
+
 echo
-echo "=== log tail ==="
-[ -n "$LOG" ] && tail -n 12 "$LOG"
-echo
-echo "=== autostart ==="
-if ps -eo args --no-headers | grep -q "[a]s4.sh"; then echo "  watcher RUNNING"; else echo "  watcher finished"; fi
-tail -n 6 /tmp/autostart.log 2>/dev/null | sed "s/^/  /"
-echo
-echo "=== validator ==="
-echo "  service: $(systemctl is-active solana || true) / $(systemctl is-enabled solana || true)"
-echo "  fastboot timer: $(systemctl is-active solana-fastboot.timer || true)"
+echo "=== services ==="
+echo "  solana:          $(systemctl is-active solana || true) / $(systemctl is-enabled solana || true)"
+echo "  fastboot timer:  $(systemctl is-active solana-fastboot.timer || true)"
 if systemctl is-active --quiet solana; then
-  grep -E "state-store source|generate_index:" /data/solana/log/validator.log 2>/dev/null | tail -6 | sed "s/^/  /"
+  echo "  --- the seam, from the validator's own log ---"
+  grep -E "state-store source|generate_index:" /data/solana/log/validator.log 2>/dev/null \
+    | tail -6 | sed "s/^/  /"
 fi
+
 echo
-echo "=== box ==="
-uptime; free -g | sed -n 1,3p
-echo "  erigon: $(pgrep -c erigon)  tron-java: $(pgrep -c java)"
+echo "=== disk and memory ==="
+du -sh /data/solana/state-store 2>/dev/null | sed "s/^/  store  /"
+du -sh /data/solana/extracted   2>/dev/null | sed "s/^/  extract /"
+df -h /data/solana | tail -1 | sed "s/^/  /"
+free -g | sed -n 2p | sed "s/^/  /"
+echo "  neighbours: erigon $(pgrep -c erigon || true), tron-java $(pgrep -c java || true)"

@@ -56,6 +56,18 @@ TimeoutStopSec=300
 Restart=on-failure
 RestartSec=30
 
+# follower-up is the whole flow in one process: it bootstraps, verifies the
+# hash and then execs the validator in place. So systemd is the only
+# supervisor -- there is no watcher script, and nothing greps another
+# process's stdout for "RC=0". An exit code is the interface.
+#
+# A bootstrap that fails for a permanent reason (a corrupt archive, a hash
+# that will never match) would otherwise be retried forever at RestartSec
+# intervals. These bounds stop that after five attempts in an hour, leaving
+# the unit failed and the reason in <store>/follower-up.state.
+StartLimitBurst=5
+StartLimitIntervalSec=3600
+
 # Agave writes its own log to validator.log via --log, so the journal only
 # carries the startup banner and anything escaping to stderr.
 StandardOutput=journal
