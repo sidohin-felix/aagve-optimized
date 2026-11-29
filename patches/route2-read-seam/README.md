@@ -1,8 +1,15 @@
 # The read seam
 
-Nine patches against Agave (applying on top of `../tier2-follower`), putting an
+Patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
+
+`0005`–`0013` build the seam. `0014`–`0018` are what a mainnet node then taught
+it: two of them fix divergences from the cluster, two make the node restartable
+at all, and one corrects messages that said the wrong thing. `0017` is absent
+on purpose -- it is the read-cache patch, held on the
+`read-cache-warm-store-tier` branch until the slot 475287741 diagnosis is
+settled.
 
 | patch | what it adds |
 | --- | --- |
@@ -15,6 +22,44 @@ it be the only thing there.
 | `0011` | let a fastboot snapshot be requested without exiting, so an unclean shutdown is survivable |
 | `0012` | answer index generation from metadata instead of a 37-minute scan of the store |
 | `0013` | a node with no TPU can still serve read RPC and forward transactions |
+| `0014` | a closed account is not an ephemeral one -- the slot 475287656 divergence |
+| `0015` | give an authoritative node a bank it can restart from |
+| `0016` | generating snapshots with no interval is not a contradiction |
+| `0018` | two messages that said the wrong thing |
+
+## What the node taught the seam
+
+Three of these came from one night on mainnet, and the shape of each is worth
+keeping, because they are the same mistake in different places: **tier three has
+more consumers than the read path**, and each one that the seam missed answered
+confidently rather than failing.
+
+* `0014`: `is_ancestor_zero_lamport` asked the accounts index directly, and in
+  authoritative mode that index is empty, so it answered "no such account" for
+  everything the store holds. Its caller reads that as *ephemeral* -- created
+  and closed inside this slot, therefore unable to affect any hash -- and drops
+  the zero-lamport tombstone. Every account closed during replay kept its last
+  live value. The tell was in the metrics the whole time:
+  `num_ephemeral_accounts_skipped` equalled `num_removed_accounts` in every
+  slot, i.e. all of them.
+
+* `0015`: the store advances on every flush; the bank's capitalization, lattice
+  hash and blockhash queue come only from a snapshot. Nothing was writing one,
+  because `--no-snapshots` leaves Agave in `SnapshotUsage::LoadOnly` and that
+  gate refuses even an explicitly requested snapshot. From the first flush the
+  two described different moments and the node could not start at all. A stock
+  node survives its append-vecs running ahead of the last bank snapshot because
+  the snapshot records which storages belong to it; this store is one collapsed
+  view keyed by pubkey and cannot be rolled back, so it must not run ahead.
+
+* `0016`: and then the flag that fixed `0015` was refused by Agave's own
+  startup validation, which treated "generating snapshots" as "generating
+  archives on an interval".
+
+The pattern to carry forward: when this seam is wrong, it is usually wrong by
+answering. An audit of every `self.accounts_index` use reachable in
+authoritative mode is in `docs/bank-hash-divergence-475287656.md`, and
+`store_in_read_cache_if_newest` is the one known remaining gap.
 
 ## Why tier three
 
