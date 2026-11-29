@@ -116,15 +116,22 @@ fn main() -> ExitCode {
     let mut config_path: Option<String> = None;
     let mut no_exec = false;
     let mut no_place = false;
+    let mut check = false;
     for a in &args {
         match a.as_str() {
+            "--check" => check = true,
             "--no-exec" => no_exec = true,
             "--no-place" => no_place = true,
             "-h" | "--help" => {
                 println!(
-                    "follower-up [config.json] [--no-exec] [--no-place]\n\n\
-                     Brings the store up and then execs the validator.\n\
-                     --no-exec   do the preparation and stop\n\
+                    "follower-up [config.json] [--check] [--no-exec] [--no-place]\n\n\
+                     Brings the store up and then execs the validator.\n\n\
+                     --check     REPORT ONLY. Says what it would do and changes nothing.\n\
+                     \x20           Use this to inspect a node. It is the only safe flag\n\
+                     \x20           to run against a box that is already busy.\n\
+                     --no-exec   DOES THE WORK -- extract and bootstrap -- then stops\n\
+                     \x20           instead of starting the validator. Not a preview;\n\
+                     \x20           mistaking it for one costs a second extraction.\n\
                      --no-place  do not move the extracted snapshot into the accounts\n\
                      \x20           directory (Agave will then decompress it itself)"
                 );
@@ -177,7 +184,16 @@ fn main() -> ExitCode {
     // ---- phase 1: is the store already usable? -------------------------
     // A store with a checkpoint is bootstrapped, and store-bootstrap refuses
     // to load into one, so this is the fork in the road.
-    let bootstrapped = match StateStore::open(
+    // Opening an MDBX store CREATES its file, so a store that does not exist
+    // yet must not be opened just to ask whether it exists -- otherwise
+    // --check leaves an empty mdbx.dat behind and the "nothing was changed"
+    // it prints is false. Absence of mdbx.dat is a complete answer.
+    let store_exists = store_path.join("mdbx.dat").exists();
+    if !store_exists {
+        say("store", "no store yet");
+    }
+    let bootstrapped = store_exists
+        && match StateStore::open(
         &store_path,
         StoreConfig {
             active_accounts: active,
@@ -212,6 +228,47 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if check {
+        // Report only. Nothing below this point writes anything, which is the
+        // whole point of the flag: --no-exec still extracts and bootstraps,
+        // and using it to "have a look" on a busy box starts a second
+        // 181 GB extraction. That mistake is why this exists.
+        let archives_dir = doc
+            .shadow
+            .snapshot_archives_dir
+            .clone()
+            .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
+            .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
+        match archives_dir.as_deref().and_then(newest_archive) {
+            Some(a) => say(
+                "check",
+                &format!("archive: slot {} checksum {}", a.slot, a.checksum),
+            ),
+            None => say("check", "archive: none found"),
+        }
+        say(
+            "check",
+            if bootstrapped {
+                "would skip extraction and bootstrap, and exec the validator"
+            } else {
+                "would extract the archive and bootstrap the store, then exec"
+            },
+        );
+        for k in [
+            "AGAVE_STATE_STORE_PATH",
+            "AGAVE_STATE_STORE_SERVE",
+            "AGAVE_STATE_STORE_AUTHORITATIVE",
+            "AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS",
+        ] {
+            match std::env::var(k) {
+                Ok(v) => say("check", &format!("{k}={v} (from the environment)")),
+                Err(_) => say("check", &format!("{k} would be defaulted")),
+            }
+        }
+        say("check", "nothing was changed");
+        return ExitCode::SUCCESS;
+    }
 
     if !bootstrapped {
         // ---- phase 2: find an archive ----------------------------------
