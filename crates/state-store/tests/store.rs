@@ -1463,3 +1463,67 @@ fn a_store_bulk_loaded_with_owners_claims_coverage() {
     );
     assert_eq!(info.live_accounts, keys.len() as u64);
 }
+
+/// The two read paths must agree, because the serving seam switched from one to
+/// the other.
+///
+/// `serve` used `get_uncached`, which reads without making the record resident,
+/// so every served read went past this store's RAM tier to MDBX
+/// (read_only_accounts_cache_hits=0 against 1,380,481 misses, measured). It now
+/// uses `get`, which makes the record resident -- and that is only safe if the
+/// two answer identically, in particular for a closed account. A `get` that
+/// resurrected a zero-lamport record would reproduce the slot-475287656
+/// failure exactly: an account the cluster had closed, served as live.
+#[test]
+fn the_resident_and_uncached_reads_agree() {
+    let dir = TempStore::new("read-paths-agree");
+    let live = key(1);
+    let closed = key(2);
+    let never = key(3);
+
+    {
+        let mut store = StateStore::open(dir.path(), small()).unwrap();
+        store.put(record(1, 5_000)).unwrap();
+        // Written, then closed: the record exists with zero lamports, which is
+        // how a tombstone reaches the store.
+        store.put(record(2, 7_000)).unwrap();
+        store.flush(10).unwrap();
+        store.put(AccountRecord::empty_at(closed, 0, 11)).unwrap();
+        store.flush(11).unwrap();
+    }
+
+    // A fresh open, so nothing is resident and both paths must go to disk.
+    let mut store = StateStore::open(dir.path(), small()).unwrap();
+
+    for (what, k) in [("live", live), ("closed", closed), ("never written", never)] {
+        let uncached = store.get_uncached(&k).unwrap();
+        let resident = store.get(&k).unwrap().cloned();
+        assert_eq!(
+            uncached.as_ref().map(|r| (r.lamports, r.data.len())),
+            resident.as_ref().map(|r| (r.lamports, r.data.len())),
+            "{what}: the two read paths disagree on the first read"
+        );
+        // And again, now that the first call may have made it resident or
+        // negative-cached it. This is where the earlier cold-path bug showed
+        // up: the first read answered, the second did not.
+        let uncached2 = store.get_uncached(&k).unwrap();
+        let resident2 = store.get(&k).unwrap().cloned();
+        assert_eq!(
+            uncached2.as_ref().map(|r| r.lamports),
+            resident2.as_ref().map(|r| r.lamports),
+            "{what}: the two read paths disagree on the second read"
+        );
+        assert_eq!(
+            uncached.as_ref().map(|r| r.lamports),
+            uncached2.as_ref().map(|r| r.lamports),
+            "{what}: the uncached read is not stable across calls"
+        );
+    }
+
+    assert!(store.get(&live).unwrap().is_some(), "the live account is served");
+    assert!(
+        store.get(&closed).unwrap().is_none(),
+        "a closed account is not an account, on either path"
+    );
+    assert!(store.get(&never).unwrap().is_none(), "never written stays absent");
+}
