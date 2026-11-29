@@ -63,6 +63,49 @@ It compares in two places:
 and taking a node down because the experimental storage layer disagreed would
 be the wrong trade. Turn it on when the shadow store is the thing under test.
 
+## Checked inside a running validator
+
+Not only in tests. A real `solana-test-validator` was started against a ledger
+holding its own `snapshot-2000-Ac1snCR3…` archive, with the plugin loaded and a
+fresh shadow store:
+
+```text
+slot=2000 verdict=match ours=Ac1snCR3C94Qd9REZuysGL4PutUTpS7v33gVCJ6zZoFM
+                      theirs=Ac1snCR3C94Qd9REZuysGL4PutUTpS7v33gVCJ6zZoFM
+                      snapshot_accounts=349 replay_accounts=0
+```
+
+Agave loaded its snapshot, streamed all 349 accounts to the plugin through
+`update_account_from_snapshot`, and the shadow store arrived at the hash the
+validator had recorded for that slot. Through the real plugin path, in a live
+process.
+
+Note `replay_accounts=0`: that result confirms the **bootstrap**, not live
+tracking. The verdict lands at the end of startup, before replay has written
+anything.
+
+## It cannot bootstrap from genesis
+
+The first live run disagreed with the validator at every slot, and the reason
+is worth recording because it is a real constraint rather than a bug.
+
+That run started a **fresh** cluster, from genesis, not from a snapshot. A
+genesis bank's accounts — the builtins, the sysvars, the mint, the vote and
+stake accounts — do not arrive through `update_account_from_snapshot`, because
+there is no snapshot, and the shadow store therefore began life missing the
+base state. Every hash afterwards was computed over an incomplete world and
+disagreed, correctly, forever. The store was tracking writes faithfully; it had
+simply never been given the state those writes applied to.
+
+So the shadow store is only meaningful when the validator **boots from a
+snapshot**, which is what a follower always does. Starting it on a
+genesis-bootstrapped node produces a confident, permanent, and entirely
+expected mismatch.
+
+(The same first run also reported `verdict=unchecked` throughout, which was a
+plain deployment mistake: the `.so` had been built from a copy of the tree made
+before the archive-comparison code was written.)
+
 ## What it does not do
 
 **Compare at every slot.** The plugin interface carries no per-slot accounts
