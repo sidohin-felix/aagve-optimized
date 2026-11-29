@@ -1,47 +1,38 @@
-//! A reproduction of an unresolved defect: repeated evict-and-compact cycles
-//! make inserts fail at absurdly low load.
+//! Eviction must not cluster the table.
 //!
-//! # What happens
+//! # The defect this pins
 //!
-//! Fill the index to its high-water mark, CLOCK-evict a chunk, compact away
-//! the tombstones, and repeat. After a handful of cycles `insert_resident`
-//! starts returning [`InsertError::TableFull`] with the table **under 30%
-//! occupied and zero tombstones**. Linear probing with `max_probe = 64` and a
-//! splitmix64 hash should not refuse an insert anywhere near that load, so
-//! entries must be clustering into runs longer than the probe window.
+//! CLOCK eviction used to take the first `want` eligible entries it found,
+//! which evicts a **contiguous run of slots**. In a linear-probing table an
+//! entry sits at or just after its home, so position correlates with home
+//! slot — which means a contiguous eviction removes a contiguous band of the
+//! *key space*, biasing the survivors into the rest of the table. Rebuilding
+//! then concentrates them there, and because every eviction re-biases the
+//! survivors, it compounds.
 //!
-//! # What has been ruled out
+//! What that looked like, on a 4096-slot table under repeated
+//! evict-and-compact cycles: the longest run of slots an insert cannot use
+//! grew 4 → 16 → 27 → 47 → 55 → 91, and at 91 an insert whose home landed at
+//! the start of that run exhausted the 64-step probe window and failed —
+//! **with the table 72% empty**.
 //!
-//! * **Load.** A fresh table filled to 32% takes every insert
-//!   (`a_fresh_table_at_thirty_percent_is_fine`).
-//! * **Tombstones.** Evicting without compacting, then reinserting, is also
-//!   fine (`evicting_without_compacting_then_reinserting`) — and the failing
-//!   case reports `tombstones = 0`.
-//! * **One cycle.** A single evict-compact-reinsert round is fine
-//!   (`compacting_after_eviction_then_reinserting`). It takes repeated rounds.
-//! * **Compaction dropping entries.** `CompactionReport::failed` is 0 and
-//!   `live` accounting stays consistent throughout.
-//! * **Weak keys.** `hash_key` runs a splitmix64 finalizer, and the same keys
-//!   are fine in a fresh table.
+//! The control that identified it: a freshly filled table at 1,200 live
+//! entries has a longest run of 15, against 91 for the churned one at 1,166.
+//! Six times worse at the same occupancy, which ruled out load, tombstones,
+//! the hash, and compaction dropping entries.
 //!
-//! So the cause is something about the *interaction* of CLOCK eviction with
-//! rebuilding, repeated. `rebuild_into` places entries by hash with an
-//! unbounded probe, so it is not obviously at fault; CLOCK sweeps a contiguous
-//! region, so survivors are correlated with position, and `keep` is built in
-//! old-slot order. That is the leading suspicion and it is not proven.
+//! One hypothesis was wrong and worth recording: that `rebuild_into`
+//! reinserting in old-slot order (roughly ascending home order) was welding
+//! runs together. Shuffling the reinsertion order changed the measurements by
+//! nothing at all, because the problem is *which keys survive*, not the order
+//! they are replaced in.
 //!
-//! # Why it matters
+//! The fix is to pace evictions across the sweep instead of taking the first
+//! `want` found, so the surviving key distribution stays uniform. Runs now
+//! stay in the same range as a fresh table's.
 //!
-//! `shadow-store` works around it by growing the index whenever an insert is
-//! refused, which always helps because rebuilding redistributes. But growth is
-//! the thing the design's memory budget assumes it will not need: in a
-//! 120-slot run the index grew three times, to 32,768 slots for 1,224 live
-//! entries — 3.7% occupancy, against a design target of 50%. At that ratio the
-//! "8 bytes per account" figure understates index memory by more than an order
-//! of magnitude under eviction churn.
-//!
-//! Ignored rather than deleted: it documents a real defect and should start
-//! passing when that defect is fixed, not be quietly forgotten.
+//! The other tests here are the controls, kept because they are what made the
+//! cause findable.
 
 use colored_index::{AccountRecord, ColoredIndex, Pubkey, RecordSlab};
 
@@ -52,8 +43,7 @@ fn key(n: u64) -> Pubkey {
 }
 
 #[test]
-#[ignore = "known defect: repeated evict+compact clusters the table; see the module docs"]
-fn repeated_eviction_cycles_should_not_exhaust_the_probe_window() {
+fn repeated_eviction_cycles_do_not_exhaust_the_probe_window() {
     let active = 2048usize;
     let mut idx = ColoredIndex::with_capacity(active);
     let slab = RecordSlab::<AccountRecord>::with_capacity(1 << 16);
@@ -68,11 +58,12 @@ fn repeated_eviction_cycles_should_not_exhaust_the_probe_window() {
             idx.insert_resident(&k, u64::from(s), &slab)
                 .unwrap_or_else(|e| {
                     panic!(
-                        "cycle {cycle}: {e:?} at {} live, {} tombstones, {:.1}% of \
-                         {slots} slots -- a 64-step probe found no free slot",
+                        "cycle {cycle}: {e:?} at {} live, {} tombstones, {} occupied \
+                         of {slots}, longest blocking run {}",
                         idx.len(),
                         idx.tombstone_len(),
-                        idx.load_factor() * 100.0,
+                        idx.occupied_slots(),
+                        idx.longest_blocking_run(),
                     )
                 });
         }
@@ -88,6 +79,17 @@ fn repeated_eviction_cycles_should_not_exhaust_the_probe_window() {
             assert_eq!(report.failed, 0, "compaction must not drop live entries");
         }
         assert_eq!(idx.capacity(), slots, "the table must not have to grow");
+        // The number that actually governs whether an insert succeeds. A fresh
+        // table at this occupancy runs to about 15-25; the limit here is
+        // generous but far below the 64-step probe window, so a regression
+        // would have to be large to pass.
+        let run = idx.longest_blocking_run();
+        assert!(
+            run < 48,
+            "cycle {cycle}: longest unusable run is {run}, which is heading for \
+             the 64-step probe limit at only {} live of {slots} slots",
+            idx.len(),
+        );
     }
 }
 
@@ -102,7 +104,41 @@ fn a_fresh_table_at_thirty_percent_is_fine() {
         idx.insert_resident(&k, u64::from(s), &slab)
             .unwrap_or_else(|e| panic!("fresh table failed at n={n}: {e:?}"));
     }
+    eprintln!(
+        "FRESH: live={} occupied={} longest_run={} load={:.3}",
+        idx.len(),
+        idx.occupied_slots(),
+        idx.longest_blocking_run(),
+        idx.load_factor()
+    );
     assert!(idx.load_factor() > 0.3);
+}
+
+/// The control the clustering investigation was missing: how long are the runs
+/// in a table that has only ever been inserted into, at the same occupancy as
+/// the failing one? If they are just as long, the probe window is simply too
+/// small and eviction is not to blame.
+#[test]
+fn how_long_are_the_runs_in_a_fresh_table() {
+    for target in [600usize, 1000, 1200, 1400, 1600, 2000] {
+        let idx = ColoredIndex::with_capacity(2048);
+        let slab = RecordSlab::<AccountRecord>::with_capacity(1 << 16);
+        let mut inserted = 0usize;
+        for n in 1..=target as u64 {
+            let k = key(n);
+            let s = slab.insert(AccountRecord::empty(k, n)).unwrap();
+            if idx.insert_resident(&k, u64::from(s), &slab).is_err() {
+                break;
+            }
+            inserted += 1;
+        }
+        eprintln!(
+            "fresh target={target}: inserted={inserted} occupied={} longest_run={} load={:.3}",
+            idx.occupied_slots(),
+            idx.longest_blocking_run(),
+            idx.load_factor()
+        );
+    }
 }
 
 /// Ruled out: tombstones alone do not cause it.

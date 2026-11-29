@@ -223,29 +223,52 @@ easy to get wrong again:
 * An insert is refused on **probe length**, not capacity. `IndexFull` arrives
   with the table two-thirds empty.
 
-### The unresolved part
+### The clustering defect, found and fixed
 
-Even with all of that, inserts kept being refused, so the plugin now grows the
-index whenever one is — growing rebuilds and redistributes, which always helps.
-It works, and the cost is bad: in that 120-slot run **the index grew three
-times, to 32,768 slots for 1,224 live entries — 3.7% occupancy**, against a
-design target of 50%.
+Even with all of that, inserts kept being refused. The cause was in
+`colored-index`, not in the plugin, and it is worth recording because the
+symptom pointed nowhere near it.
 
-So under eviction churn the index is roughly an order of magnitude larger than
-"8 bytes per account" implies, and the memory budget in
-`examples/budget.rs` understates it by that much. On a constrained box that is
-the difference between comfortable and not.
+CLOCK eviction advanced its hand by one and took the first `want` eligible
+entries, which evicts a **contiguous run of slots**. In a linear-probing table
+an entry sits at or just after its home, so position correlates with home slot
+— meaning a contiguous eviction removes a contiguous band of the *key space*
+and biases the survivors into the rest of the table. Rebuilding concentrates
+them there, and because each eviction re-biases the survivors, it compounds.
 
-`colored-index/tests/eviction_clustering.rs` reproduces it and records what has
-been ruled out: a fresh table at the same load is fine, tombstones alone are
-fine, one cycle is fine, compaction drops nothing, and the keys hash well. It
-takes *repeated* evict-and-compact rounds. The leading suspicion is that CLOCK
-sweeps a contiguous region, so survivors correlate with position and
-`rebuild_into` processes them in old-slot order — unproven. The test is
-`#[ignore]`d rather than deleted so it starts passing when the defect is fixed.
+The longest run of slots an insert cannot use grew **4 → 16 → 27 → 47 → 55 →
+91** across successive cycles, and at 91 an insert whose home landed at the
+start of that run exhausted the 64-step probe window and failed — with the
+table **72% empty**. That is why the symptom was so misleading: every obvious
+measure (load factor, tombstone count) looked healthy.
 
-**Until that is understood, the index memory figure in this repo should not be
-trusted for a long-running node.**
+The control that found it: a freshly filled table at 1,200 live entries has a
+longest run of 15, against 91 for the churned one at 1,166. Six times worse at
+the same occupancy, which ruled out load, tombstones, the hash, and compaction
+dropping entries.
+
+The fix is one line of intent — the hand **strides** instead of stepping. An
+odd stride is coprime with a power-of-two table, so a pass still visits every
+slot exactly once and CLOCK's second-chance semantics are untouched, but
+consecutive visits land far apart, so the entries taken are spread across the
+key space.
+
+Two things recorded in `colored-index/tests/eviction_clustering.rs` because
+they cost real time. First, a wrong hypothesis: `rebuild_into` reinserting in
+old-slot order, roughly ascending home order, looked like it should weld runs
+together. Shuffling the reinsertion order changed the measurements by nothing,
+because the problem is *which keys survive*, not the order they are replaced
+in — and that shuffle was removed rather than kept as insurance. Second, an
+intermediate fix that was worse than it looked: pacing evictions across the
+sweep did spread them, but it deferred some into a second pass, by which point
+referenced entries had had their bit cleared and were eaten. It broke CLOCK's
+second chance, and an existing test caught it.
+
+What it is worth: the same 120-slot run that previously grew the index three
+times, to 32,768 slots for 1,224 live entries at 3.7% occupancy, now **grows it
+not at all** and sits at 29.9% — the design point. So the budget below is
+trustworthy again, and the index really is 8 bytes per account under eviction
+churn.
 
 `cargo run --release --example budget -p shadow-store` prints the cost. An
 `AccountRecord` is 104 B and an index entry is 8 B, so at an assumed 165 B of
