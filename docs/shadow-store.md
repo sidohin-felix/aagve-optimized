@@ -84,6 +84,67 @@ Note `replay_accounts=0`: that result confirms the **bootstrap**, not live
 tracking. The verdict lands at the end of startup, before replay has written
 anything.
 
+## Writes wait for their slot to root
+
+The first version applied each account update as it arrived and flushed when a
+slot rooted. That was wrong, and a live run proved it: the bootstrap matched
+the validator exactly, and then **every** post-replay comparison disagreed.
+
+The report made the cause legible:
+
+```text
+slot=2184 unchecked  ours=HCT7XhEd…
+slot=2234 unchecked  ours=H2p55y8H…
+slot=2204 MISMATCH   ours=29bKjBF4…  theirs=4xJqdHuE…
+```
+
+The verdict for slot 2204 was written *after* the periodic report for slot
+2234. Account updates arrive as slots are **processed**, but a slot is final
+only when **rooted**, and rooting lags processing by roughly 32 slots. So by
+the time slot N rooted, the store already held writes from N+1, N+2 and
+beyond — and it was labelling that state "slot N". Its hash was the hash of
+the processing tip.
+
+So writes are now buffered per `(slot, bank_id)` and applied only when that
+bank roots, after which anything still buffered at or below that slot is
+discarded as an abandoned fork. The store therefore always holds exactly the
+rooted frontier, which is what a follower wants anyway: the rooted chain, not
+whichever fork is currently ahead.
+
+`bank_id` is part of the key because several banks can exist at one slot while
+forks compete, and applying the wrong fork's writes would corrupt the state as
+surely as applying them too early. Getting it required overriding
+**`update_bank_status`** rather than `update_slot_status` — only the former
+carries the `bank_id`. The first version overrode the latter and saw `Rooted`
+through the trait's default forwarding, without ever learning which bank it
+belonged to, which is how the mistake was possible at all.
+
+## It admits when it has lost a write
+
+Agave **logs a plugin's error and carries on** — verified in
+`geyser-plugin-manager/src/accounts_update_notifier.rs`, which matches on the
+result and calls `error!`. So returning an error stops nothing, and a plugin
+that dropped a write would go on publishing confident, wrong hashes.
+
+Three things can lose a write: a full RAM tier, a failed flush, and a full
+pending buffer (a bank that never roots and is never marked dead). Any of them
+clears a `trustworthy` flag, after which the plugin reports
+`verdict=UNTRUSTED` instead of a verdict and stops buffering. That distinction
+matters: a mismatch says consensus state diverged, while UNTRUSTED says *this
+plugin* dropped something. Reporting the first when the second happened would
+send someone hunting a consensus bug that does not exist.
+
+For the same reason `abort_on_mismatch` does not fire on an untrusted store —
+an incomplete state is our problem, not the cluster's.
+
+## The bootstrap flushes as it goes
+
+A snapshot restore has no slot boundary to flush on, so the original code put
+every account into the RAM tier and flushed once at `notify_end_of_startup`.
+Fine for a 349-account fixture; at mainnet scale the RAM tier would be
+exhausted long before startup finished. It now flushes every
+`flush_every_snapshot_accounts` accounts.
+
 ## It cannot bootstrap from genesis
 
 The first live run disagreed with the validator at every slot, and the reason

@@ -15,6 +15,11 @@ pub enum Verdict {
     Mismatch,
     /// Nothing to compare against at this point.
     Unchecked,
+    /// A write was lost, so this store's state is incomplete and no verdict
+    /// about it would mean anything. Reported instead of a mismatch, because
+    /// the two have completely different causes: one says consensus state
+    /// diverged, the other says this plugin dropped something.
+    Untrusted,
 }
 
 impl Verdict {
@@ -23,6 +28,7 @@ impl Verdict {
             Verdict::Match => "match",
             Verdict::Mismatch => "MISMATCH",
             Verdict::Unchecked => "unchecked",
+            Verdict::Untrusted => "UNTRUSTED",
         }
     }
 }

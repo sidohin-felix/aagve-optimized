@@ -188,28 +188,158 @@ fn a_mismatch_is_only_logged_by_default() {
         .expect("a mismatch must not be an error by default");
 }
 
-/// Rooted slots flush and advance the checkpoint; anything else must not.
+/// Writes must not reach the store until their slot is rooted.
+///
+/// This is the bug a live run found: account updates arrive as slots are
+/// *processed*, which runs ~32 slots ahead of rooting, so applying them
+/// immediately made the store's "hash at slot N" really the hash of the
+/// processing tip. Every post-bootstrap comparison disagreed.
 #[test]
-fn only_rooted_slots_are_flushed() {
+fn writes_are_withheld_until_their_slot_roots() {
     let store_dir = tempfile::tempdir().expect("tempdir");
     let cfg = config(store_dir.path().to_path_buf(), None);
     let store = shadow_store::open_store(store_dir.path(), &cfg).expect("open");
     let plugin = ShadowStorePlugin::with_store(cfg, store);
 
+    let empty = plugin.current_checksum().expect("a hash");
+
+    // Writes for a slot that is only processed.
+    for n in 0..8u8 {
+        let pubkey = [n; 32];
+        let owner = [9u8; 32];
+        let info = ReplicaAccountInfoV4 {
+            pubkey: &pubkey,
+            lamports: 1_000 + u64::from(n),
+            owner: &owner,
+            executable: false,
+            rent_epoch: u64::MAX,
+            data: &[n, n, n],
+            write_version: u64::from(n),
+            txn: None,
+            txn_index: None,
+        };
+        plugin
+            .update_account_for_bank(ReplicaAccountInfoVersions::V0_0_4(&info), 500, 7)
+            .expect("buffered");
+    }
+
+    // Statuses short of Rooted must change nothing at all.
     for status in [
         SlotStatus::Processed,
         SlotStatus::Confirmed,
-        SlotStatus::Completed,
-        SlotStatus::FirstShredReceived,
         SlotStatus::CreatedBank,
     ] {
         plugin
-            .update_slot_status(42, Some(41), &status)
-            .expect("non-rooted statuses are accepted and ignored");
+            .update_bank_status(500, Some(499), &status, 7)
+            .expect("accepted");
     }
+    assert_eq!(
+        plugin.current_checksum().as_deref(),
+        Some(empty.as_str()),
+        "nothing may reach the store before its slot roots"
+    );
+
+    // Rooting applies them.
     plugin
-        .update_slot_status(42, Some(41), &SlotStatus::Rooted)
-        .expect("rooted flushes");
+        .update_bank_status(500, Some(499), &SlotStatus::Rooted, 7)
+        .expect("rooted");
+    let after = plugin.current_checksum().expect("a hash");
+    assert_ne!(after, empty, "rooting must apply the slot's writes");
+    assert!(plugin.is_trustworthy());
+}
+
+/// A fork that dies must never reach the store, even though its writes
+/// arrived exactly like the winning fork's.
+#[test]
+fn a_dead_forks_writes_are_discarded() {
+    let store_dir = tempfile::tempdir().expect("tempdir");
+    let cfg = config(store_dir.path().to_path_buf(), None);
+    let store = shadow_store::open_store(store_dir.path(), &cfg).expect("open");
+    let plugin = ShadowStorePlugin::with_store(cfg, store);
+    let empty = plugin.current_checksum().expect("a hash");
+
+    let pubkey = [1u8; 32];
+    let owner = [9u8; 32];
+    let info = ReplicaAccountInfoV4 {
+        pubkey: &pubkey,
+        lamports: 12_345,
+        owner: &owner,
+        executable: false,
+        rent_epoch: u64::MAX,
+        data: &[1, 2, 3],
+        write_version: 1,
+        txn: None,
+        txn_index: None,
+    };
+    // Two banks at the same slot, as competing forks are.
+    plugin
+        .update_account_for_bank(ReplicaAccountInfoVersions::V0_0_4(&info), 600, 1)
+        .expect("buffered");
+    plugin
+        .update_account_for_bank(ReplicaAccountInfoVersions::V0_0_4(&info), 600, 2)
+        .expect("buffered");
+
+    plugin
+        .update_bank_status(600, Some(599), &SlotStatus::Dead("test".into()), 2)
+        .expect("dead accepted");
+    plugin
+        .update_bank_status(600, Some(599), &SlotStatus::Rooted, 1)
+        .expect("rooted");
+
+    let after = plugin.current_checksum().expect("a hash");
+    assert_ne!(after, empty, "the rooted fork's write landed");
+
+    // Rooting the dead bank now must be a no-op: its writes are gone.
+    let before_retry = after.clone();
+    plugin
+        .update_bank_status(600, Some(599), &SlotStatus::Rooted, 2)
+        .expect("accepted");
+    assert_eq!(
+        plugin.current_checksum().as_deref(),
+        Some(before_retry.as_str()),
+        "a dead fork must contribute nothing"
+    );
+}
+
+/// Once a write is lost the plugin must stop issuing verdicts, because a hash
+/// over an incomplete state says nothing about consensus.
+#[test]
+fn a_lost_write_stops_the_verdicts() {
+    let store_dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = config(store_dir.path().to_path_buf(), Some(archive_dir()));
+    // A buffer so small the second write cannot be held.
+    cfg.max_buffered_records = 1;
+    cfg.abort_on_mismatch = true;
+    let store = shadow_store::open_store(store_dir.path(), &cfg).expect("open");
+    let plugin = ShadowStorePlugin::with_store(cfg, store);
+    assert!(plugin.is_trustworthy());
+
+    let owner = [9u8; 32];
+    for n in 0..3u8 {
+        let pubkey = [n; 32];
+        let info = ReplicaAccountInfoV4 {
+            pubkey: &pubkey,
+            lamports: 1,
+            owner: &owner,
+            executable: false,
+            rent_epoch: u64::MAX,
+            data: &[],
+            write_version: u64::from(n),
+            txn: None,
+            txn_index: None,
+        };
+        let _ = plugin.update_account_for_bank(ReplicaAccountInfoVersions::V0_0_4(&info), 700, 1);
+    }
+    assert!(
+        !plugin.is_trustworthy(),
+        "overflowing the buffer must be admitted, not absorbed"
+    );
+
+    // And with abort_on_mismatch set, startup must still not fail: an
+    // incomplete state is our problem, not a consensus divergence.
+    plugin
+        .notify_end_of_startup()
+        .expect("an untrusted store reports, it does not abort");
 }
 
 #[test]

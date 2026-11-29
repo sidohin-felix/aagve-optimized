@@ -27,6 +27,20 @@ fn default_true() -> bool {
 fn default_report_every_slots() -> u64 {
     100
 }
+fn default_max_buffered_records() -> usize {
+    // Writes wait for their slot to root, which lags processing by ~32 slots.
+    // Mainnet writes about 1,086 accounts per slot, so the steady state is
+    // tens of thousands; this leaves room for competing forks and a stall
+    // without letting a never-rooted bank exhaust the validator's memory.
+    2_000_000
+}
+fn default_flush_every_snapshot_accounts() -> usize {
+    // The bootstrap streams every account in the snapshot with no slot
+    // boundary to flush on, so it has to flush on count instead. At mainnet
+    // scale the RAM tier would otherwise be exhausted long before startup
+    // finishes.
+    200_000
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +84,15 @@ pub struct ShadowConfig {
     #[serde(default = "default_report_every_slots")]
     pub report_every_slots: u64,
 
+    /// Most records that may wait for their slot to root before the plugin
+    /// gives up and declares itself untrustworthy.
+    #[serde(default = "default_max_buffered_records")]
+    pub max_buffered_records: usize,
+
+    /// Flush this many accounts into the store during snapshot restore.
+    #[serde(default = "default_flush_every_snapshot_accounts")]
+    pub flush_every_snapshot_accounts: usize,
+
     /// Stop the validator if the hash disagrees with the validator's own.
     ///
     /// Off by default: a shadow store exists to *observe*, and taking a node
@@ -90,6 +113,8 @@ impl Default for ShadowConfig {
             snapshot_archives_dir: None,
             report_path: None,
             report_every_slots: default_report_every_slots(),
+            max_buffered_records: default_max_buffered_records(),
+            flush_every_snapshot_accounts: default_flush_every_snapshot_accounts(),
             abort_on_mismatch: false,
         }
     }
@@ -106,6 +131,12 @@ impl ShadowConfig {
                  shadow.active_accounts ({})",
                 self.record_capacity, self.active_accounts
             ));
+        }
+        if self.max_buffered_records == 0 {
+            return Err("shadow.max_buffered_records must not be zero".to_string());
+        }
+        if self.flush_every_snapshot_accounts == 0 {
+            return Err("shadow.flush_every_snapshot_accounts must not be zero".to_string());
         }
         Ok(())
     }

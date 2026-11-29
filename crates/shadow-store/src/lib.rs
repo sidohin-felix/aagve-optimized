@@ -62,12 +62,14 @@ use {
         path::Path,
         sync::{
             Mutex, RwLock,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     },
 };
 
+mod pending;
 mod report;
+pub use pending::{BufferFull, Pending};
 pub use report::{Report, Verdict};
 
 /// How a borrowed Geyser account becomes a stored record.
@@ -187,6 +189,14 @@ pub struct ShadowStorePlugin {
     recent: Mutex<VecDeque<(u64, String)>>,
     /// The archive slot most recently compared, so each is reported once.
     last_checked_archive: AtomicU64,
+    /// Writes waiting for their bank to root. See [`pending`].
+    pending: Mutex<Pending>,
+    /// Cleared the moment a write is lost. Once false no verdict is issued,
+    /// because a hash over an incomplete state says nothing about whether
+    /// consensus state diverged.
+    trustworthy: AtomicBool,
+    /// Accounts taken from the snapshot since the last restore flush.
+    since_restore_flush: AtomicU64,
 }
 
 /// How many rooted slots' hashes to keep for a later archive comparison. A
@@ -217,6 +227,9 @@ impl ShadowStorePlugin {
             last_flushed: AtomicU64::new(0),
             recent: Mutex::new(VecDeque::new()),
             last_checked_archive: AtomicU64::new(u64::MAX),
+            pending: Mutex::new(Pending::new()),
+            trustworthy: AtomicBool::new(true),
+            since_restore_flush: AtomicU64::new(0),
         }
     }
 
@@ -232,6 +245,9 @@ impl ShadowStorePlugin {
             last_flushed: AtomicU64::new(0),
             recent: Mutex::new(VecDeque::new()),
             last_checked_archive: AtomicU64::new(u64::MAX),
+            pending: Mutex::new(Pending::new()),
+            trustworthy: AtomicBool::new(true),
+            since_restore_flush: AtomicU64::new(0),
         }
     }
 
@@ -241,6 +257,60 @@ impl ShadowStorePlugin {
         let store = self.store.as_ref()?;
         let guard = store.read().ok()?;
         Some(guard.lt_hash_checksum().to_string())
+    }
+
+    /// Whether this store's state is still complete.
+    pub fn is_trustworthy(&self) -> bool {
+        self.trustworthy.load(Ordering::Relaxed)
+    }
+
+    /// Record that a write was lost, once.
+    ///
+    /// Agave logs a plugin's error and carries on, so returning one stops
+    /// nothing — which means a lost write would otherwise leave a hole in the
+    /// state while the plugin went on reporting confident, wrong hashes. From
+    /// here it reports [`Verdict::Untrusted`] instead, and releases the buffer
+    /// because holding it serves no purpose.
+    fn lose_track(&self, why: &str) {
+        if self.trustworthy.swap(false, Ordering::Relaxed) {
+            log::error!(
+                "shadow-store: lost a write ({why}); this store's state is now \
+                 incomplete and it will report no further verdicts"
+            );
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.clear();
+            }
+        }
+    }
+
+    /// Apply a rooted bank's buffered writes, in the order they arrived.
+    fn apply_rooted(&self, slot: u64, bank_id: u64) -> PluginResult<usize> {
+        let batch = {
+            let mut pending =
+                self.pending
+                    .lock()
+                    .map_err(|_| GeyserPluginError::AccountsUpdateError {
+                        msg: "the shadow store's pending buffer is poisoned".to_string(),
+                    })?;
+            let batch = pending.take(slot, bank_id);
+            // Nothing at or below a rooted slot can root any more, so whatever
+            // is still buffered down there is an abandoned fork.
+            let pruned = pending.prune_through(slot);
+            if pruned > 0 {
+                log::debug!(
+                    "shadow-store: dropped {pruned} writes from forks at or below slot {slot}"
+                );
+            }
+            batch
+        };
+        let Some(batch) = batch else {
+            return Ok(0);
+        };
+        let n = batch.len();
+        for record in batch {
+            self.put(record)?;
+        }
+        Ok(n)
     }
 
     fn store(&self) -> Result<&RwLock<StateStore>, GeyserPluginError> {
@@ -259,10 +329,12 @@ impl ShadowStorePlugin {
                 msg: "the shadow store lock is poisoned".to_string(),
             })?;
         if let Err(e) = guard.put(record) {
-            // A full RAM tier is the expected failure, and it means this
-            // store's numbers can no longer be trusted. Count it and say so
-            // rather than carrying on silently with a hole in the state.
+            // A full RAM tier is the expected failure. Agave will log the
+            // error we return and carry on, so the only thing keeping this
+            // honest is marking ourselves incomplete.
             self.counters.put_failures.fetch_add(1, Ordering::Relaxed);
+            drop(guard);
+            self.lose_track(&format!("put failed: {e}"));
             return Err(GeyserPluginError::AccountsUpdateError {
                 msg: format!("shadow store put failed: {e}"),
             });
@@ -301,6 +373,23 @@ impl ShadowStorePlugin {
             return Ok(());
         };
         if self.last_checked_archive.load(Ordering::Relaxed) == archive_slot {
+            return Ok(());
+        }
+        if !self.is_trustworthy() {
+            // Say so once, rather than reporting a mismatch that would be
+            // blamed on consensus when the cause is here.
+            self.last_checked_archive
+                .store(archive_slot, Ordering::Relaxed);
+            let report = Report {
+                slot: archive_slot,
+                checksum: String::from("-"),
+                accounts_from_snapshot: self.snapshot_count(),
+                accounts_from_replay: self.replay_count(),
+                expected: Some(theirs),
+                verdict: Verdict::Untrusted,
+            };
+            log::warn!("shadow-store: {report}");
+            report.write(self.config.report_path.as_deref());
             return Ok(());
         }
         // Our hash *at that slot*, not our current one: the validator's hash
@@ -429,26 +518,63 @@ impl GeyserPlugin for ShadowStorePlugin {
     fn update_account_from_snapshot(
         &self,
         account: ReplicaAccountInfoVersions,
-        _slot: u64,
+        slot: u64,
     ) -> PluginResult<()> {
         if !self.config.enabled || !self.config.bootstrap_from_snapshot {
             return Ok(());
         }
         self.put(record_from(account)?)?;
-        self.counters.from_snapshot.fetch_add(1, Ordering::Relaxed);
+        let n = self.counters.from_snapshot.fetch_add(1, Ordering::Relaxed) + 1;
+        // A snapshot restore has no slot boundary to flush on, so it flushes
+        // on count instead. Without this the whole snapshot would sit in the
+        // RAM tier at once, which a mainnet-sized one would exhaust long
+        // before startup finished.
+        let every = self.config.flush_every_snapshot_accounts.max(1) as u64;
+        if self.since_restore_flush.fetch_add(1, Ordering::Relaxed) + 1 >= every {
+            self.since_restore_flush.store(0, Ordering::Relaxed);
+            if let Err(e) = self.flush(slot) {
+                self.lose_track(&format!("restore flush at slot {slot}: {e}"));
+                return Err(e);
+            }
+            log::debug!("shadow-store: restore flush after {n} accounts, slot {slot}");
+        }
         Ok(())
     }
 
+    /// Held, not applied.
+    ///
+    /// This update belongs to a slot that is merely *processed*. Applying it
+    /// now would put the store ahead of the rooted frontier, which is the bug
+    /// a live run caught — see [`pending`].
     fn update_account_for_bank(
         &self,
         account: ReplicaAccountInfoVersions,
-        _slot: u64,
-        _bank_id: u64,
+        slot: u64,
+        bank_id: u64,
     ) -> PluginResult<()> {
-        if !self.config.enabled {
+        if !self.config.enabled || !self.is_trustworthy() {
             return Ok(());
         }
-        self.put(record_from(account)?)?;
+        let record = record_from(account)?;
+        let limit = self.config.max_buffered_records;
+        let full = {
+            let mut pending =
+                self.pending
+                    .lock()
+                    .map_err(|_| GeyserPluginError::AccountsUpdateError {
+                        msg: "the shadow store's pending buffer is poisoned".to_string(),
+                    })?;
+            pending.buffer(slot, bank_id, record, limit).err()
+        };
+        if let Some(full) = full {
+            self.lose_track(&format!(
+                "{} writes buffered, at the {} limit; a bank is not rooting",
+                full.records, full.limit
+            ));
+            return Err(GeyserPluginError::AccountsUpdateError {
+                msg: format!("shadow store buffer full at {} records", full.records),
+            });
+        }
         self.counters.from_replay.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -481,6 +607,20 @@ impl GeyserPlugin for ShadowStorePlugin {
 
         let startup_slot = expected.as_ref().map(|(s, _)| *s).or(slot).unwrap_or(0);
         let hash = self.flush(startup_slot)?;
+
+        if !self.is_trustworthy() {
+            let report = Report {
+                slot: 0,
+                checksum: String::from("-"),
+                accounts_from_snapshot: self.snapshot_count(),
+                accounts_from_replay: self.replay_count(),
+                expected: expected.map(|(_, h)| h),
+                verdict: Verdict::Untrusted,
+            };
+            log::error!("shadow-store: {report}");
+            report.write(self.config.report_path.as_deref());
+            return Ok(());
+        }
 
         let verdict = match &expected {
             Some((archive_slot, archive_hash)) => {
@@ -530,25 +670,54 @@ impl GeyserPlugin for ShadowStorePlugin {
         Ok(())
     }
 
-    fn update_slot_status(
+    /// Bank-scoped statuses, which is where `Rooted` and `Dead` arrive.
+    ///
+    /// Overriding this rather than `update_slot_status` is the point: only
+    /// this callback carries the `bank_id`, and without it a root cannot be
+    /// matched to the fork whose writes should be applied. The default
+    /// implementation forwards here to `update_slot_status`, which is how the
+    /// first version of this plugin saw `Rooted` without ever learning which
+    /// bank it belonged to.
+    fn update_bank_status(
         &self,
         slot: u64,
         _parent: Option<u64>,
         status: &SlotStatus,
+        bank_id: u64,
     ) -> PluginResult<()> {
         if !self.config.enabled {
             return Ok(());
         }
+        if let SlotStatus::Dead(reason) = status {
+            if let Ok(mut pending) = self.pending.lock() {
+                let dropped = pending.drop_bank(slot, bank_id);
+                if dropped > 0 {
+                    log::debug!(
+                        "shadow-store: dropped {dropped} writes from dead bank \
+                         {bank_id} at slot {slot} ({reason})"
+                    );
+                }
+            }
+            return Ok(());
+        }
         // Rooted is the one that matters: the slot will not be rolled back, so
-        // its writes can be settled and the checkpoint advanced. Flushing on
-        // Processed would persist state that a fork switch could invalidate.
+        // its writes can be applied and the checkpoint advanced. Applying on
+        // Processed would put the store ahead of consensus.
         if !matches!(status, SlotStatus::Rooted) {
             return Ok(());
         }
+        if !self.is_trustworthy() {
+            return Ok(());
+        }
+        let applied = self.apply_rooted(slot, bank_id)?;
+        log::trace!("shadow-store: slot {slot} rooted, applied {applied} writes");
         let hash = match self.flush(slot) {
             Ok(hash) => hash,
             Err(e) => {
                 self.counters.flush_failures.fetch_add(1, Ordering::Relaxed);
+                // The writes were applied to RAM but did not reach disk, so
+                // the store and its hash no longer describe the same state.
+                self.lose_track(&format!("flush at slot {slot}: {e}"));
                 return Err(e);
             }
         };
