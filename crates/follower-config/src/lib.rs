@@ -19,7 +19,8 @@
 //!   "subscriber": { "...": "..." },
 //!   "validator":  { "...": "..." },
 //!   "mdbx_bench": { "...": "..." },
-//!   "churn":      { "...": "..." }
+//!   "churn":      { "...": "..." },
+//!   "shadow":     { "...": "..." }
 //! }
 //! ```
 //!
@@ -37,12 +38,14 @@
 pub mod churn;
 pub mod mdbx_bench;
 pub mod plugin;
+pub mod shadow;
 pub mod subscriber;
 pub mod validator;
 
 pub use churn::ChurnConfig;
 pub use mdbx_bench::MdbxBenchConfig;
 pub use plugin::{PluginConfig, WireFormat};
+pub use shadow::ShadowConfig;
 pub use subscriber::SubscriberConfig;
 pub use validator::ValidatorConfig;
 
@@ -77,6 +80,9 @@ pub struct Document {
 
     #[serde(default)]
     pub churn: ChurnConfig,
+
+    #[serde(default)]
+    pub shadow: ShadowConfig,
 
     /// Where this document was loaded from. Not part of the file; filled in by
     /// [`Document::load`] so a tool can refer back to it — the validator

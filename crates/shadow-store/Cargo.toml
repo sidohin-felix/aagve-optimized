@@ -1,0 +1,25 @@
+[package]
+name = "shadow-store"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+agave-geyser-plugin-interface = { workspace = true }
+accounts-lt-hash = { workspace = true }
+colored-index = { workspace = true }
+follower-config = { workspace = true }
+state-store = { workspace = true }
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+# To drive the plugin with a real validator's snapshot in tests. The plugin
+# itself needs no snapshot parser: Agave streams the accounts to it.
+snapshot-reader = { workspace = true }
+tar = "0.4"
+zstd = "0.13"

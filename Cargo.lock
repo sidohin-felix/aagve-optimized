@@ -2054,6 +2054,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "shadow-store"
+version = "0.1.0"
+dependencies = [
+ "accounts-lt-hash",
+ "agave-geyser-plugin-interface",
+ "colored-index",
+ "follower-config",
+ "log",
+ "snapshot-reader",
+ "state-store",
+ "tar",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

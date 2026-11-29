@@ -30,6 +30,8 @@ accounts-index rework is worth it.
 | [crates/svm-runtime](crates/svm-runtime) | Serves accounts from the store to the Solana VM, and executes transactions against it |
 | [crates/accounts-lt-hash](crates/accounts-lt-hash) | The accounts lattice hash: the state's correctness oracle, verified equal to a real validator's recorded hash |
 | [crates/snapshot-reader](crates/snapshot-reader) | Reads account state out of an Agave snapshot and loads it into the store |
+| [crates/shadow-store](crates/shadow-store) | A Geyser plugin running `state-store` beside Agave's accounts-db and checking its hash against the validator's |
+| [docs/shadow-store.md](docs/shadow-store.md) | How the shadow store verifies itself against a running validator, with no changes to Agave |
 | [docs/snapshot-bootstrap.md](docs/snapshot-bootstrap.md) | The snapshot format, how the reader is verified, what a load costs, and what is missing |
 | [docs/storage-integration-route.md](docs/storage-integration-route.md) | Measured comparison of the two ways the store reaches a node, and the recommendation |
 | [docs/accounts-lattice-hash.md](docs/accounts-lattice-hash.md) | How the hash is computed and verified, what it costs, and what it does not yet prove |

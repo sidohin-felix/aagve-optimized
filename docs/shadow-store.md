@@ -1,0 +1,121 @@
+# The shadow store
+
+[Route 2](storage-integration-route.md) ends with `state-store` *replacing*
+`accounts-db` inside a forked Agave. This is the step before that, and it is
+deliberately not a replacement: the validator behaves exactly as it did, while
+the new storage layer is fed the same account updates and made to prove it
+arrives at the same state.
+
+That ordering is the point. Replacing the storage layer of a consensus node and
+*then* finding out whether it tracks state correctly is the wrong way round.
+
+## It needs no changes to Agave
+
+This was the surprise, and it is why this step cost far less than the route
+analysis assumed. Agave's Geyser plugin interface already carries everything:
+
+| what the shadow store needs | where it comes from |
+| --- | --- |
+| every account at startup | `update_account_from_snapshot` |
+| startup finished | `notify_end_of_startup` |
+| every account write during replay | `update_account_for_bank` |
+| slot finality | `update_slot_status` with `SlotStatus::Rooted` |
+
+So `crates/shadow-store` is an ordinary Geyser plugin — a `cdylib` the
+validator `dlopen`s, exactly like `zmq-transfers` — and the fork needs no
+patch at all.
+
+The bootstrap comes free with it: Agave reads the snapshot with its own code
+and hands over every account, so the shadow store needs no snapshot parser at
+runtime. `snapshot-reader` stays what it was built for — verifying the format
+offline, and loading snapshots without a validator.
+
+## How it knows whether it is right
+
+Agave names a snapshot archive `snapshot-<slot>-<hash>.tar.zst`, and that hash
+is the bank's own recorded accounts-lattice-hash checksum:
+
+```rust
+// snapshots/src/snapshot_hash.rs
+impl SnapshotHash {
+    pub fn new(accounts_lt_hash_checksum: AccountsLtHashChecksum) -> Self {
+        Self(Hash::new_from_array(accounts_lt_hash_checksum.0))
+    }
+}
+// snapshots/src/snapshot_package.rs:50
+let hash = SnapshotHash::new(bank_fields_to_serialize.accounts_lt_hash.0.checksum());
+```
+
+So pointing `shadow.snapshot_archives_dir` at the archives gives the plugin the
+validator's own answer, with no bank file parsed and no accessor patched in.
+
+It compares in two places:
+
+- **At the end of startup**, when every account from the snapshot has arrived
+  and the store should hold exactly the state that snapshot described.
+- **Whenever the validator writes a new archive.** An archive for slot N
+  appears some time *after* N is rooted, so the plugin keeps its hash for the
+  last 256 rooted slots and compares when the archive turns up. Without that
+  it would be comparing the validator's hash for slot N against its own current
+  hash, which by then has moved on.
+
+`abort_on_mismatch` is **off** by default. A shadow store exists to observe,
+and taking a node down because the experimental storage layer disagreed would
+be the wrong trade. Turn it on when the shadow store is the thing under test.
+
+## What it does not do
+
+**Compare at every slot.** The plugin interface carries no per-slot accounts
+lattice hash, so comparison happens where Agave publishes one: at a snapshot.
+Between snapshots the plugin reports its own hash per rooted slot, which shows
+*that* a divergence happened and roughly where, but not the exact slot. Pinning
+the slot means exposing the bank's hash to plugins — a change to Agave, so a
+thing for the fork once this is carrying its weight.
+
+**Serve reads.** Nothing loads accounts *from* the shadow store yet; it is
+write-and-verify only. Serving `Accounts::load` is the next step and the first
+one that cannot be done from outside Agave.
+
+## Tested
+
+`crates/shadow-store/tests/against_a_validator.rs` drives the plugin the way
+Agave does: it takes the snapshot a real `solana-test-validator` produced,
+hands each account to `update_account_from_snapshot` through the real
+`ReplicaAccountInfoVersions` enum, then calls `notify_end_of_startup` and
+checks the plugin's verdict. Five tests:
+
+- fed a real snapshot, the plugin reports a **match** and holds the validator's
+  hash;
+- a single missing account is caught as an **error** when `abort_on_mismatch`
+  is set;
+- and is only **logged** when it is not, because that is the default;
+- only `Rooted` slots flush — flushing on `Processed` would persist state a
+  fork switch could invalidate;
+- archive names parse, including the cases that must *not* be mistaken for a
+  full snapshot (`incremental-snapshot-…`, a missing hash, a non-numeric slot).
+
+## Configuration
+
+The `shadow` section of `config.json`, like everything else in this repo:
+
+```json
+{
+  "libpath": "/data/solana/lib/libshadow_store.so",
+  "shadow": {
+    "store_path": "/data/solana/shadow-store",
+    "active_accounts": 1048576,
+    "record_capacity": 2097152,
+    "snapshot_archives_dir": "/data/solana/ledger",
+    "report_path": "/data/solana/shadow-report.txt",
+    "report_every_slots": 100,
+    "abort_on_mismatch": false
+  }
+}
+```
+
+Each report is one line, appended, so a run leaves something to diff rather
+than only to scroll past:
+
+```text
+slot=100 verdict=match ours=8TY3tBra… theirs=8TY3tBra… snapshot_accounts=349 replay_accounts=0
+```

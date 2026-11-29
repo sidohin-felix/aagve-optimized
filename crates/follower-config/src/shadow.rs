@@ -1,0 +1,112 @@
+//! The `shadow` section: settings for the `shadow-store` Geyser plugin.
+//!
+//! The shadow store runs alongside Agave's own `accounts-db`, is fed by the
+//! same account notifications, and checks its accounts lattice hash against
+//! the one the validator records. It changes nothing about how the validator
+//! behaves, which is the point: it is how the new storage layer earns trust
+//! before anything depends on it.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+fn default_store_path() -> PathBuf {
+    PathBuf::from("/data/solana/shadow-store")
+}
+fn default_active_accounts() -> usize {
+    // A development cluster is tiny; mainnet would want tens of millions. The
+    // RAM tier only has to hold what is written between flushes plus what is
+    // read back, not the whole state.
+    1 << 20
+}
+fn default_record_capacity() -> usize {
+    1 << 21
+}
+fn default_true() -> bool {
+    true
+}
+fn default_report_every_slots() -> u64 {
+    100
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShadowConfig {
+    /// Where the MDBX store lives. Created if absent.
+    #[serde(default = "default_store_path")]
+    pub store_path: PathBuf,
+
+    /// RAM tier sizing, passed straight to `StoreConfig`.
+    #[serde(default = "default_active_accounts")]
+    pub active_accounts: usize,
+    #[serde(default = "default_record_capacity")]
+    pub record_capacity: usize,
+
+    /// Take account updates at all. Turning this off leaves the plugin loaded
+    /// but inert, which is useful for isolating its cost.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Accept the accounts Agave streams while loading a snapshot. This is how
+    /// the shadow store is bootstrapped: Agave reads the snapshot with its own
+    /// code and hands over every account, so the shadow store needs no
+    /// snapshot parser of its own at runtime.
+    #[serde(default = "default_true")]
+    pub bootstrap_from_snapshot: bool,
+
+    /// Directory holding `snapshot-<slot>-<hash>.tar.*` archives. When set,
+    /// the plugin reads the hash out of the archive's **filename** — which
+    /// Agave builds from the bank's recorded accounts-lattice-hash checksum —
+    /// and compares its own hash against it at the end of startup. That makes
+    /// the plugin self-checking instead of merely reporting numbers.
+    #[serde(default)]
+    pub snapshot_archives_dir: Option<PathBuf>,
+
+    /// Where to write the hash report. Each flush appends one line. Absent
+    /// means log only.
+    #[serde(default)]
+    pub report_path: Option<PathBuf>,
+
+    /// Log a progress line every this many rooted slots.
+    #[serde(default = "default_report_every_slots")]
+    pub report_every_slots: u64,
+
+    /// Stop the validator if the hash disagrees with the validator's own.
+    ///
+    /// Off by default: a shadow store exists to *observe*, and taking a node
+    /// down because the experimental storage layer disagreed would be the
+    /// wrong trade. Turn it on when the shadow store is the thing under test.
+    #[serde(default)]
+    pub abort_on_mismatch: bool,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            store_path: default_store_path(),
+            active_accounts: default_active_accounts(),
+            record_capacity: default_record_capacity(),
+            enabled: default_true(),
+            bootstrap_from_snapshot: default_true(),
+            snapshot_archives_dir: None,
+            report_path: None,
+            report_every_slots: default_report_every_slots(),
+            abort_on_mismatch: false,
+        }
+    }
+}
+
+impl ShadowConfig {
+    /// `record_capacity` must leave room for the index's active set, the same
+    /// rule `StoreConfig` enforces — checked here so a bad config fails at
+    /// load rather than at the first write.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.record_capacity < self.active_accounts {
+            return Err(format!(
+                "shadow.record_capacity ({}) must be at least \
+                 shadow.active_accounts ({})",
+                self.record_capacity, self.active_accounts
+            ));
+        }
+        Ok(())
+    }
+}
