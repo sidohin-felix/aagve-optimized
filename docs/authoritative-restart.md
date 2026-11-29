@@ -80,3 +80,32 @@ restart; in authoritative mode that list is empty, so the loop is a no-op and
 the accounts come from the store through the `generate_index_from` bypass
 instead. That should work. It has not been observed working, and "should" is
 how the last several hours' worth of bugs introduced themselves.
+
+## The `place` step that did not work
+
+`follower-up` briefly had a phase that moved the extracted snapshot into
+`accounts/run/` and the bank manifest into the `--snapshots` directory,
+claiming to spare Agave decompressing the same 127 GB on a cold start. It was
+removed, because it could not have worked, for two independent reasons:
+
+* fastboot reads bank snapshots from `bank_snapshots_dir`, which is the
+  **ledger** directory — not the snapshots directory the manifest was moved to.
+* a bank snapshot is loadable only if it carries a fastboot **version file**
+  (`is_bank_snapshot_loadable`), and only Agave's own packager writes one. An
+  archive does not contain it.
+
+So the placed manifest would have been ignored, Agave would have rebuilt its
+storages from the archive regardless, and the files left in `accounts/run/`
+would have been useless at best.
+
+The honest shape of the cost:
+
+| | |
+| --- | --- |
+| cold start from an archive | rebuild storages: ~181 GB written, ~25 min multi-core. Unavoidable. |
+| restart after a **clean** stop | fastboot: no rebuild, no index build |
+| restart after an **unclean** exit | back to the archive, and replay everything since |
+
+Which puts the emphasis in the right place: the thing worth engineering is not
+pre-placing files, it is making sure a fastboot snapshot exists — hence the
+periodic-request fix above.

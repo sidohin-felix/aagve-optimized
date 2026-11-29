@@ -115,16 +115,14 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path: Option<String> = None;
     let mut no_exec = false;
-    let mut no_place = false;
     let mut check = false;
     for a in &args {
         match a.as_str() {
             "--check" => check = true,
             "--no-exec" => no_exec = true,
-            "--no-place" => no_place = true,
             "-h" | "--help" => {
                 println!(
-                    "follower-up [config.json] [--check] [--no-exec] [--no-place]\n\n\
+                    "follower-up [config.json] [--check] [--no-exec]\n\n\
                      Brings the store up and then execs the validator.\n\n\
                      --check     REPORT ONLY. Says what it would do and changes nothing.\n\
                      \x20           Use this to inspect a node. It is the only safe flag\n\
@@ -132,8 +130,10 @@ fn main() -> ExitCode {
                      --no-exec   DOES THE WORK -- extract and bootstrap -- then stops\n\
                      \x20           instead of starting the validator. Not a preview;\n\
                      \x20           mistaking it for one costs a second extraction.\n\
-                     --no-place  do not move the extracted snapshot into the accounts\n\
-                     \x20           directory (Agave will then decompress it itself)"
+                     \n\
+                     Agave rebuilds its own account storages from the archive on a cold\n\
+                     start and nothing here prevents that; only a fastboot snapshot,\n\
+                     which Agave writes on a clean exit, avoids it on later starts."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -440,23 +440,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        // ---- phase 5: hand the unpacked snapshot to Agave --------------
-        // Agave would otherwise decompress the same 127 GB again. What it
-        // produces is exactly what we already have, so move it into place --
-        // a rename within one filesystem, not a copy.
-        if !no_place {
-            if let (Some(accounts), Some(snapshots)) =
-                (doc.validator.accounts.as_ref(), doc.validator.snapshots.as_ref())
-            {
-                match place(&work, Path::new(accounts), Path::new(snapshots), archive.slot) {
-                    Ok(n) => say("place", &format!("moved {n} storage files into {accounts}")),
-                    Err(e) => say(
-                        "place",
-                        &format!("skipped ({e}); Agave will unpack the archive itself"),
-                    ),
-                }
-            }
-        }
+        // There was a phase here that moved the extracted snapshot into
+        // `accounts/run/` and the bank manifest into the snapshots directory,
+        // claiming to save Agave decompressing the same 127 GB again. It did
+        // not work, for two independent reasons, and a feature that claims a
+        // saving it does not deliver is worse than its absence:
+        //
+        //   * fastboot reads bank snapshots from `bank_snapshots_dir`, which
+        //     is the LEDGER directory, not the snapshots directory.
+        //   * a bank snapshot is only loadable if it carries a fastboot
+        //     version file (`is_bank_snapshot_loadable`), and only Agave's own
+        //     packager writes one. An archive does not contain it.
+        //
+        // So the placed snapshot would have been ignored, Agave would have
+        // rebuilt its storages from the archive anyway, and the files left in
+        // `accounts/run/` would have been at best useless. Agave's cold-start
+        // rebuild is a cost to pay once; what avoids it on later starts is
+        // fastboot, which needs a clean shutdown.
+        //
+        // See docs/authoritative-restart.md.
     }
 
     // ---- phase 6: exec the validator, authoritative ---------------------
@@ -507,49 +509,4 @@ fn main() -> ExitCode {
     let err = cmd.exec();
     eprintln!("error: could not exec {}: {err}", argv[0]);
     ExitCode::FAILURE
-}
-
-/// Move an extracted snapshot into the layout a running Agave uses.
-///
-/// Returns how many storage files were moved. Refuses rather than merging if
-/// the accounts directory already holds storage files, because mixing two
-/// snapshots' append-vecs produces a state that never existed.
-fn place(work: &Path, accounts: &Path, snapshots: &Path, slot: u64) -> Result<usize, String> {
-    let run = accounts.join("run");
-    std::fs::create_dir_all(&run).map_err(|e| format!("cannot create {run:?}: {e}"))?;
-    let existing = std::fs::read_dir(&run)
-        .map_err(|e| format!("cannot read {run:?}: {e}"))?
-        .flatten()
-        .count();
-    if existing > 0 {
-        return Err(format!("{run:?} already holds {existing} files"));
-    }
-
-    let src = work.join("accounts");
-    let mut moved = 0usize;
-    for entry in std::fs::read_dir(&src)
-        .map_err(|e| format!("cannot read {src:?}: {e}"))?
-        .flatten()
-    {
-        let to = run.join(entry.file_name());
-        if std::fs::rename(entry.path(), &to).is_ok() {
-            moved += 1;
-        }
-    }
-
-    // The bank manifest, without which Agave cannot rebuild a bank from this.
-    let bank_src = work.join("snapshots").join(slot.to_string());
-    if bank_src.is_dir() {
-        let bank_dst = snapshots.join(slot.to_string());
-        let _ = std::fs::create_dir_all(snapshots);
-        let _ = std::fs::rename(&bank_src, &bank_dst);
-    }
-    for extra in ["status_cache", "version"] {
-        let from = work.join("snapshots").join(extra);
-        let from = if from.exists() { from } else { work.join(extra) };
-        if from.exists() {
-            let _ = std::fs::rename(&from, snapshots.join(extra));
-        }
-    }
-    Ok(moved)
 }
