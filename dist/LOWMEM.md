@@ -87,15 +87,43 @@ Watch for `state-store source:` lines. The field that matters is `diverged`:
   that is a bug here, not a consensus divergence, and they must not be confused.
 
 Only once `diverged` holds at zero is `AGAVE_STATE_STORE_SERVE=1` reasonable.
-That stops the index being *consulted* on reads. It still does not stop it
-being *built*, and it cannot: the index's only way to describe an account is a
-file and an offset into it (`StorageLocation::AccountsFile`, one variant,
-inside an 8-byte `AccountInfo` with a static size assert). So the append-vec
-write and the index entry go together, and both only go when the store takes
-over the index's other jobs as well. See
-`docs/storage-integration-route.md` — including the `getProgramAccounts`
-capability that would be lost, which makes the `--full-rpc-api` in this config
-a promise the store could not keep.
+That stops the index being *consulted* on reads. It does not stop it being
+*built* — that is the third state:
+
+```bash
+AGAVE_STATE_STORE_SERVE=1 \
+AGAVE_STATE_STORE_AUTHORITATIVE=1 \
+AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS=1 ...
+```
+
+**That is the one that frees the memory**, because it is the one where no index
+entry is written. It cannot be split into "stop writing append-vecs" and "stop
+writing the index": the index's only way to describe an account is a file and
+an offset into it (`StorageLocation::AccountsFile`, one variant, inside an
+8-byte `AccountInfo` with a static size assert), so an entry cannot point
+outside the append-vecs. Both go, or neither does.
+
+Three things about it, in order of how much they will hurt:
+
+1. **It is not reversible by restarting.** From the first flush onwards the
+   append-vecs no longer hold current state. Going back means re-bootstrapping
+   from a snapshot. Treat enabling it as a destructive change to the accounts
+   directory.
+2. **`getProgramAccounts` stops working.** It is answered from the index's
+   secondary owner map; this store is keyed by pubkey alone. Hence the third
+   variable, which exists so this cannot be switched on without saying so, and
+   hence why this config no longer passes `--full-rpc-api` — a node that
+   advertises an API it cannot back is worse than one that does not offer it.
+   `patches/route2-read-seam/README.md` describes the secondary MDBX table that
+   would bring it back, and why deferring it costs nothing.
+3. **There is no fallback left.** In the first two states a hole in the store is
+   survivable: the append-vecs still hold the truth. Here they do not, so the
+   source drops out of authoritative mode the moment it loses a write, and the
+   node fails loudly instead of answering from a store with a gap in it.
+
+Enabling it without `AGAVE_STATE_STORE_SERVE=1` is refused rather than
+honoured, because reads would still go to an index nothing is writing — which
+reports *every account as absent*.
 
 ## What to expect to go wrong
 

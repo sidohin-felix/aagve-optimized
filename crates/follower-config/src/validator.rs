@@ -158,9 +158,32 @@ pub struct ValidatorConfig {
 
     /// Anything not modelled above, passed through verbatim. An escape hatch,
     /// so the config never blocks a flag this struct has not caught up with.
+    ///
+    /// Because it is verbatim, it is also the one place where a flag a field
+    /// above already emits can be written a second time. Agave's clap setup
+    /// rejects some repeats and silently takes the last value for others, so
+    /// [`ValidatorConfig::duplicate_flags`] checks for it rather than leaving
+    /// it to be noticed by eye.
     #[serde(default)]
     pub extra_args: Vec<String>,
 }
+
+/// Flags Agave accepts more than once, where a repeat is the intended way to
+/// pass a list rather than a mistake.
+const REPEATABLE_FLAGS: &[&str] = &[
+    "--entrypoint",
+    "--known-validator",
+    "--gossip-validator",
+    "--account-index",
+    "--account-index-include-key",
+    "--account-index-exclude-key",
+    "--accounts",
+    "--accountsdb-repl-bind-address",
+    "--authorized-voter",
+    "--expected-shred-version",
+    "--geyser-plugin-config",
+    "--hard-fork",
+];
 
 impl Default for ValidatorConfig {
     fn default() -> Self {
@@ -169,7 +192,42 @@ impl Default for ValidatorConfig {
 }
 
 impl ValidatorConfig {
+    /// Flags that [`ValidatorConfig::to_args`] would emit more than once,
+    /// excluding the ones Agave means to be repeated.
+    ///
+    /// This exists because of a real mistake: `--private-rpc` was added to
+    /// `extra_args` in a config whose `private_rpc` field already emitted it.
+    /// Nothing complained, because nothing was looking.
+    pub fn duplicate_flags(&self) -> Vec<String> {
+        let args = self.to_args(Path::new("."));
+        let mut seen: Vec<(&str, usize)> = Vec::new();
+        for arg in args.iter().filter(|a| a.starts_with("--")) {
+            // `--flag=value` and `--flag value` are the same flag.
+            let name = arg.split('=').next().unwrap_or(arg);
+            if REPEATABLE_FLAGS.contains(&name) {
+                continue;
+            }
+            match seen.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, count)) => *count += 1,
+                None => seen.push((name, 1)),
+            }
+        }
+        seen.into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(name, count)| format!("{name} (x{count})"))
+            .collect()
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        let dupes = self.duplicate_flags();
+        if !dupes.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "these flags would be passed to agave-validator more than once: {}. \
+                 A field above already emits them, so remove them from extra_args.",
+                dupes.join(", ")
+            )));
+        }
+
         if let Some(limit) = &self.accounts_index_limit {
             if !ACCOUNTS_INDEX_LIMITS.contains(&limit.as_str()) {
                 return Err(ConfigError::Invalid(format!(
@@ -346,5 +404,68 @@ impl ValidatorConfig {
 
         args.extend(self.extra_args.iter().cloned());
         args
+    }
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+
+    #[test]
+    fn a_clean_config_has_no_duplicates() {
+        let c = ValidatorConfig::default();
+        assert_eq!(c.duplicate_flags(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_flag_repeated_in_extra_args_is_caught() {
+        // The actual mistake: private_rpc already emits --private-rpc.
+        let mut c = ValidatorConfig {
+            private_rpc: true,
+            ..ValidatorConfig::default()
+        };
+        c.extra_args = vec!["--private-rpc".to_string()];
+        assert_eq!(c.duplicate_flags(), vec!["--private-rpc (x2)".to_string()]);
+        assert!(c.validate().is_err(), "validate should reject it");
+    }
+
+    #[test]
+    fn the_equals_form_is_the_same_flag() {
+        let mut c = ValidatorConfig {
+            private_rpc: true,
+            ..ValidatorConfig::default()
+        };
+        c.extra_args = vec!["--private-rpc=true".to_string()];
+        assert_eq!(c.duplicate_flags(), vec!["--private-rpc (x2)".to_string()]);
+    }
+
+    #[test]
+    fn repeatable_flags_are_not_duplicates() {
+        // Three entrypoints is how a mainnet config is meant to look.
+        let c = ValidatorConfig {
+            entrypoints: vec![
+                "a:8001".to_string(),
+                "b:8001".to_string(),
+                "c:8001".to_string(),
+            ],
+            ..ValidatorConfig::default()
+        };
+        assert_eq!(c.duplicate_flags(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_shipped_lowmem_config_is_clean() {
+        // Reads the file that actually gets deployed, so a flag added there by
+        // hand cannot pass review unnoticed.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/config.lowmem.json");
+        let raw = std::fs::read_to_string(path).expect("shipped config should exist");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        let c: ValidatorConfig =
+            serde_json::from_value(parsed["validator"].clone()).expect("valid validator section");
+        assert_eq!(c.duplicate_flags(), Vec::<String>::new());
+        assert!(
+            !c.to_args(Path::new(".")).contains(&"--full-rpc-api".to_string()),
+            "the store cannot back a full RPC API: no indexed getProgramAccounts"
+        );
     }
 }

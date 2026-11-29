@@ -26,8 +26,7 @@
       "--accounts-db-write-cache-limit",
       "2GB",
       "--rpc-bind-address",
-      "127.0.0.1",
-      "--full-rpc-api"
+      "127.0.0.1"
     ]
   },
   "shadow": {

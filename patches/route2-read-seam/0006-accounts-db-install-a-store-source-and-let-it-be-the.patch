@@ -1,0 +1,981 @@
+From e2f5c06d9674bbef3a8218f53c31fda6bd88aa69 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 08:40:11 +0000
+Subject: [PATCH 6/6] accounts-db: install a store source, and let it be the
+ durable tier
+
+0005 put a seam at tier three but nothing to put in it. This adds the
+source, the wiring that builds one, and the switch that makes it
+authoritative rather than merely consulted.
+
+state-store-source/ implements ShadowAccountSource over this project's
+StateStore. The validator builds one from AGAVE_STATE_STORE_PATH, an
+environment variable rather than a flag because this is an experimental
+seam and a flag would imply it is supported.
+
+The write half hooks the single funnel accounts reach storage through,
+erasing StorableAccounts to scalars because a generic cannot cross a dyn
+boundary, and passing post-defaulting values so the store holds what the
+append-vec would hold rather than what the caller offered.
+
+is_authoritative() is the switch that stops writing append-vecs and index
+entries at all. It cannot be a separate step from "stop writing the
+index": AccountInfo is 8 bytes with a static size assert and
+StorageLocation has exactly one variant, AccountsFile(id, offset), so an
+index entry cannot describe an account that is not in an append-vec. One
+branch at the top of store_accounts_for_flush therefore skips all four
+operations together, the read cache included -- store_in_read_cache_if_newest
+decides what to keep by asking the index.
+
+It is refused rather than downgraded without SERVE (reads would still go
+to an index with no entries, reporting every account as absent -- a node
+that has lost its state while believing it is fine) and without an
+explicit acknowledgement that getProgramAccounts stops working, since
+this store is keyed by pubkey alone.
+
+Losing a write now clears authoritative as well as serving. With no
+append-vec and no index entry there is no fallback, so the node has to
+fail loudly rather than serve an account it no longer has.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ Cargo.lock                                    | 137 +++++-
+ accounts-db/src/accounts_db.rs                |  64 ++-
+ accounts-db/src/shadow_account_source.rs      |  25 +
+ state-store-source/Cargo.toml                 |  24 +
+ state-store-source/src/lib.rs                 | 449 ++++++++++++++++++
+ validator/Cargo.toml                          |   1 +
+ .../commands/run/args/accounts_db_config.rs   |  14 +
+ 7 files changed, 692 insertions(+), 22 deletions(-)
+ create mode 100644 state-store-source/Cargo.toml
+ create mode 100644 state-store-source/src/lib.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index f820190..3abed07 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -12,6 +12,16 @@ dependencies = [
+  "regex",
+ ]
+ 
++[[package]]
++name = "accounts-lt-hash"
++version = "0.1.0"
++dependencies = [
++ "blake3",
++ "colored-index",
++ "solana-lattice-hash 4.4.2",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "adler2"
+ version = "2.0.1"
+@@ -199,7 +209,7 @@ dependencies = [
+  "agave-geyser-plugin-host-test-plugin",
+  "agave-geyser-plugin-interface",
+  "json5",
+- "libloading",
++ "libloading 0.9.1",
+  "log",
+  "serde_json",
+  "tempfile",
+@@ -425,7 +435,7 @@ dependencies = [
+  "solana-clock",
+  "solana-genesis-config",
+  "solana-hash",
+- "solana-lattice-hash",
++ "solana-lattice-hash 5.0.0-alpha.1",
+  "solana-measure",
+  "solana-metrics",
+  "strum",
+@@ -436,6 +446,20 @@ dependencies = [
+  "zstd",
+ ]
+ 
++[[package]]
++name = "agave-state-store-source"
++version = "5.0.0-alpha.1"
++dependencies = [
++ "colored-index",
++ "log",
++ "shadow-store",
++ "solana-account",
++ "solana-accounts-db",
++ "solana-clock",
++ "solana-pubkey 4.4.0",
++ "state-store",
++]
++
+ [[package]]
+ name = "agave-store-histogram"
+ version = "5.0.0-alpha.1"
+@@ -470,6 +494,7 @@ dependencies = [
+  "agave-fs",
+  "agave-logger",
+  "agave-snapshots",
++ "agave-state-store-source",
+  "agave-votor",
+  "agave-votor-transport",
+  "agave-xdp",
+@@ -1865,12 +1890,13 @@ dependencies = [
+ 
+ [[package]]
+ name = "clang-sys"
+-version = "1.2.2"
++version = "1.9.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "10612c0ec0e0a1ff0e97980647cb058a6e7aedb913d01d009c406b8b7d0b26ee"
++checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
+ dependencies = [
+  "glob",
+  "libc",
++ "libloading 0.8.9",
+ ]
+ 
+ [[package]]
+@@ -1960,6 +1986,10 @@ version = "1.0.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
+ 
++[[package]]
++name = "colored-index"
++version = "0.1.0"
++
+ [[package]]
+ name = "combine"
+ version = "3.8.1"
+@@ -3004,6 +3034,16 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+ 
++[[package]]
++name = "follower-config"
++version = "0.1.0"
++dependencies = [
++ "bs58",
++ "serde",
++ "serde_json",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "foreign-types"
+ version = "0.3.2"
+@@ -4329,6 +4369,16 @@ dependencies = [
+  "rle-decode-fast",
+ ]
+ 
++[[package]]
++name = "libloading"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
++dependencies = [
++ "cfg-if 1.0.5",
++ "windows-link",
++]
++
+ [[package]]
+ name = "libloading"
+ version = "0.9.1"
+@@ -4345,6 +4395,23 @@ version = "0.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c7d73b3f436185384286bd8098d17ec07c9a7d2388a6599f824d8502b529702a"
+ 
++[[package]]
++name = "libmdbx"
++version = "0.9.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3022c15786202637cef2c24fcd296f8455d4b201db65f2bc94823b00d9d1f400"
++dependencies = [
++ "bitflags 2.13.2",
++ "derive_more 2.1.1",
++ "indexmap 2.14.2",
++ "libc",
++ "log",
++ "mdbx-sys",
++ "parking_lot 0.12.5",
++ "sealed",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "librocksdb-sys"
+ version = "0.17.3+10.4.2"
+@@ -4560,6 +4627,15 @@ version = "0.1.10"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2532096657941c2fea9c289d370a250971c689d4f143798ff67113ec042024a5"
+ 
++[[package]]
++name = "mdbx-sys"
++version = "14.4.0"
++dependencies = [
++ "bindgen",
++ "cc",
++ "libc",
++]
++
+ [[package]]
+ name = "memchr"
+ version = "2.6.3"
+@@ -6424,6 +6500,17 @@ version = "1.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+ 
++[[package]]
++name = "sealed"
++version = "0.7.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b68e2ea526d9fb32f23ca8894fb5da9e743f34c2f41701f0501dc8a25c4b343"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.6",
++]
++
+ [[package]]
+ name = "sec1"
+ version = "0.8.1"
+@@ -6717,6 +6804,18 @@ dependencies = [
+  "keccak 0.1.6",
+ ]
+ 
++[[package]]
++name = "shadow-store"
++version = "0.1.0"
++dependencies = [
++ "accounts-lt-hash",
++ "agave-geyser-plugin-interface",
++ "colored-index",
++ "follower-config",
++ "log",
++ "state-store",
++]
++
+ [[package]]
+ name = "shake"
+ version = "0.1.0"
+@@ -7127,7 +7226,7 @@ dependencies = [
+  "solana-hash",
+  "solana-instruction 4.0.0",
+  "solana-keypair",
+- "solana-lattice-hash",
++ "solana-lattice-hash 5.0.0-alpha.1",
+  "solana-loader-v3-interface",
+  "solana-measure",
+  "solana-message",
+@@ -8645,7 +8744,7 @@ dependencies = [
+  "bs58",
+  "crossbeam-channel",
+  "jsonrpc-core",
+- "libloading",
++ "libloading 0.9.1",
+  "log",
+  "smallvec",
+  "solana-account",
+@@ -8966,6 +9065,18 @@ dependencies = [
+  "wincode",
+ ]
+ 
++[[package]]
++name = "solana-lattice-hash"
++version = "4.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4a5e488429ff25225d6dad4335d7b07c8a93df12679cff26b89b169af385bc5f"
++dependencies = [
++ "base64 0.23.1",
++ "blake3",
++ "bs58",
++ "bytemuck",
++]
++
+ [[package]]
+ name = "solana-lattice-hash"
+ version = "5.0.0-alpha.1"
+@@ -8978,7 +9089,7 @@ dependencies = [
+  "criterion",
+  "rand 0.9.4",
+  "rand_chacha 0.9.0",
+- "solana-lattice-hash",
++ "solana-lattice-hash 5.0.0-alpha.1",
+ ]
+ 
+ [[package]]
+@@ -10230,7 +10341,7 @@ dependencies = [
+  "solana-instruction 4.0.0",
+  "solana-instruction-error 3.1.0",
+  "solana-keypair",
+- "solana-lattice-hash",
++ "solana-lattice-hash 5.0.0-alpha.1",
+  "solana-leader-schedule",
+  "solana-loader-v3-interface",
+  "solana-measure",
+@@ -12022,6 +12133,16 @@ version = "1.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a8f112729512f8e442d81f95a8a7ddf2b7c6b8a1a6f509a95864142b30cab2d3"
+ 
++[[package]]
++name = "state-store"
++version = "0.1.0"
++dependencies = [
++ "accounts-lt-hash",
++ "colored-index",
++ "libmdbx",
++ "thiserror 2.0.21",
++]
++
+ [[package]]
+ name = "static_assertions"
+ version = "1.1.0"
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 521e599..0551967 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -4189,6 +4189,32 @@ impl AccountsDb {
+     ) -> StoreAccountsForFlushStats {
+         let slot = accounts.target_slot();
+ 
++        // Authoritative mode: the alternative store *is* the durable tier.
++        //
++        // This is the one place where the storage write and the index entry
++        // are made together, which is why the bypass lives here and is a
++        // single branch. It is also why the two cannot be separated: the
++        // index's only vocabulary for an account is a file and an offset into
++        // it (`StorageLocation::AccountsFile`, the sole variant, inside an
++        // 8-byte `AccountInfo` with a static size assert). Skip the append-vec
++        // and there is no offset to record, so the index entry has nothing to
++        // say.
++        //
++        // So this skips all four together: creating the storage, writing it,
++        // registering it, and updating the index. The read cache is skipped
++        // too, because `store_in_read_cache_if_newest` decides what to keep by
++        // asking the index, and there will be no entry to ask about.
++        if let Some(shadow) = self.shadow_account_source.as_ref()
++            && shadow.is_authoritative()
++        {
++            let write_accounts_time = Measure::start("write_accounts");
++            self.offer_accounts_to_shadow(&accounts);
++            return StoreAccountsForFlushStats {
++                write_accounts_us: write_accounts_time.end_as_us(),
++                ..StoreAccountsForFlushStats::default()
++            };
++        }
++
+         let storage = self.create_store(slot, size_for_new_storage);
+ 
+         // Write the accounts to storage
+@@ -4342,6 +4368,29 @@ impl AccountsDb {
+         (store_account, stats)
+     }
+ 
++    /// Give an alternative store the accounts that are being made durable.
++    ///
++    /// Shared by the normal path, where it runs alongside the append-vec
++    /// write, and by the authoritative path, where it runs *instead* of it.
++    /// One copy, so the two cannot drift.
++    fn offer_accounts_to_shadow<'a>(&self, accounts: &impl StorableAccounts<'a>) {
++        let Some(shadow) = self.shadow_account_source.as_ref() else {
++            return;
++        };
++        for i in 0..accounts.len() {
++            accounts.account_default_if_zero_lamport(i, |account| {
++                shadow.store(
++                    accounts.slot(i),
++                    account.pubkey(),
++                    account.lamports(),
++                    account.owner(),
++                    account.executable(),
++                    account.data(),
++                );
++            });
++        }
++    }
++
+     fn write_accounts_to_storage<'a>(
+         &self,
+         slot: Slot,
+@@ -4359,20 +4408,7 @@ impl AccountsDb {
+         // reaches a storage file passes through here, so a source that takes
+         // every call holds what the append-vecs hold and can therefore serve
+         // reads. See `crate::shadow_account_source`.
+-        if let Some(shadow) = self.shadow_account_source.as_ref() {
+-            for i in 0..num_accounts {
+-                accounts_and_meta_to_store.account_default_if_zero_lamport(i, |account| {
+-                    shadow.store(
+-                        accounts_and_meta_to_store.slot(i),
+-                        account.pubkey(),
+-                        account.lamports(),
+-                        account.owner(),
+-                        account.executable(),
+-                        account.data(),
+-                    );
+-                });
+-            }
+-        }
++        self.offer_accounts_to_shadow(accounts_and_meta_to_store);
+ 
+         let store_id = storage.id();
+         let stored_account_offsets = storage
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+index b0637e2..9803445 100644
+--- a/accounts-db/src/shadow_account_source.rs
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -77,6 +77,31 @@ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+     /// load path.
+     fn observe(&self, _pubkey: &Pubkey, _authoritative: Option<(&AccountSharedData, Slot)>) {}
+ 
++    /// This source **is** the durable tier: no append-vec is written and no
++    /// index entry is made for the accounts it takes.
++    ///
++    /// Separate from `is_serving`, and strictly stronger. Serving only stops
++    /// the index being *consulted*; this stops it being *built*, which is
++    /// where the memory is reclaimed — and it is where the fallback goes away,
++    /// because with no index entry and no append-vec there is nothing to read
++    /// back if the source is wrong.
++    ///
++    /// # What it costs
++    ///
++    /// The index's other consumers stop working, and for a follower most of
++    /// them do not matter: cleaning and shrinking have nothing to do when
++    /// MDBX reuses its own pages, and snapshot generation is irrelevant to a
++    /// node that serves none. The one that does matter is
++    /// `scan_accounts` — `getProgramAccounts` and friends resolve through the
++    /// index's secondary owner map, and a source keyed only by pubkey cannot
++    /// answer them without a full scan of itself.
++    ///
++    /// So this must not be turned on by a node that serves those calls. The
++    /// caller is expected to have checked; `AccountsDb` cannot tell.
++    fn is_authoritative(&self) -> bool {
++        false
++    }
++
+     /// An account is being written to storage at `slot`.
+     ///
+     /// Called from `write_accounts_to_storage`, the single funnel through which
+diff --git a/state-store-source/Cargo.toml b/state-store-source/Cargo.toml
+new file mode 100644
+index 0000000..8b68e72
+--- /dev/null
++++ b/state-store-source/Cargo.toml
+@@ -0,0 +1,24 @@
++[package]
++name = "agave-state-store-source"
++description = "state-store behind accounts-db's tier-three read path"
++version = { workspace = true }
++edition = { workspace = true }
++rust-version = { workspace = true }
++license = { workspace = true }
++publish = false
++
++[dependencies]
++solana-accounts-db = { workspace = true }
++solana-account = { workspace = true }
++solana-clock = { workspace = true }
++solana-pubkey = { workspace = true }
++log = { workspace = true }
++
++# This project's own crates. The path assumes the repository sits beside the
++# Agave checkout; adjust it for your layout.
++state-store = { path = "../../shadow-run/crates/state-store" }
++colored-index = { path = "../../shadow-run/crates/colored-index" }
++shadow-store = { path = "../../shadow-run/crates/shadow-store" }
++
++[lints]
++workspace = true
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+new file mode 100644
+index 0000000..aad68a9
+--- /dev/null
++++ b/state-store-source/src/lib.rs
+@@ -0,0 +1,449 @@
++//! `state-store` as an alternative accounts store for a forked Agave.
++//!
++//! This is the glue route 2 needs and that neither side can own alone: the
++//! trait lives in `accounts-db`, the store lives in this project's crates, and
++//! something has to implement one in terms of the other.
++//!
++//! It covers **both halves of tier three**:
++//!
++//! * `store` takes every account reaching a storage file, from
++//!   `write_accounts_to_storage` — the single funnel. So this store holds what
++//!   the append-vecs hold.
++//! * `observe` compares its own answer against the index and storage on every
++//!   load, and `serve` can answer instead.
++//!
++//! Having the write half is what makes serving possible at all. Before it, a
++//! source could only read a store somebody else had populated — the Geyser
++//! plugin in another `dlopen`'d instance, or `snapshot-reader` offline — with
++//! no way to stay current.
++//!
++//! # Verify first
++//!
++//! `AGAVE_STATE_STORE_SERVE` is unset by default, so `is_serving` is false:
++//! the index and storage answer, and this store only checks itself. Set it to
++//! `1` and the index is no longer consulted on the read path, which is where
++//! the memory saving lives — and is only reasonable once `diverged` has stayed
++//! at zero for a long run.
++//!
++//! # Flushing
++//!
++//! There is no second hook for slot boundaries. Writes arrive grouped by slot
++//! as the write cache flushes, so this flushes when it sees a slot higher than
++//! the last — which costs one comparison per write and no extra Agave surface.
++
++use {
++    shadow_store::{LoadedAccount, Pending, ReadVerifier},
++    solana_account::{Account, AccountSharedData, ReadableAccount},
++    solana_accounts_db::shadow_account_source::ShadowAccountSource,
++    solana_clock::Slot,
++    solana_pubkey::Pubkey,
++    state_store::{StateStore, StoreConfig},
++    std::{
++        fmt,
++        path::Path,
++        sync::{
++            RwLock,
++            atomic::{AtomicBool, AtomicU64, Ordering},
++        },
++    },
++};
++
++/// Where the store is, how large its RAM tier may be, and whether it serves.
++pub struct Config {
++    pub path: std::path::PathBuf,
++    pub active_accounts: usize,
++    pub record_capacity: usize,
++    /// Answer reads instead of the index. Off unless explicitly asked for.
++    pub serve: bool,
++    /// Be the durable tier: no append-vec, no index entry. Strictly stronger
++    /// than `serve`, and only honoured with `serve` and
++    /// `accept_no_program_scans` both set.
++    pub authoritative: bool,
++    /// An explicit acknowledgement that `getProgramAccounts` and friends will
++    /// stop working. Required for `authoritative`, because the cost is a
++    /// capability loss rather than a performance trade and should not be
++    /// possible to enable by accident.
++    pub accept_no_program_scans: bool,
++    /// Log a line every this many observed loads. 0 disables.
++    pub report_every: u64,
++}
++
++/// `state-store` behind both halves of `accounts-db`'s tier three.
++pub struct StateStoreSource {
++    store: RwLock<StateStore>,
++    verifier: ReadVerifier,
++    /// Empty. Nothing is buffered on this side: a write arrives here only when
++    /// Agave is already committing it to storage, so there is no window in
++    /// which this store is deliberately behind. Every disagreement is
++    /// therefore a real one.
++    pending: Pending,
++    serving: AtomicBool,
++    authoritative: AtomicBool,
++    /// The highest slot written so far, so a flush can be triggered when it
++    /// advances.
++    last_slot: AtomicU64,
++    stored: AtomicU64,
++    observed: AtomicU64,
++    served: AtomicU64,
++    flushes: AtomicU64,
++    lost: AtomicBool,
++    report_every: u64,
++}
++
++impl fmt::Debug for StateStoreSource {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("StateStoreSource")
++            .field("serving", &self.serving.load(Ordering::Relaxed))
++            .field("stored", &self.stored.load(Ordering::Relaxed))
++            .field("observed", &self.observed.load(Ordering::Relaxed))
++            .finish()
++    }
++}
++
++impl StateStoreSource {
++    pub fn open(config: &Config) -> Result<Self, state_store::StoreError> {
++        let store = StateStore::open(
++            &config.path,
++            StoreConfig {
++                active_accounts: config.active_accounts,
++                record_capacity: config.record_capacity,
++                ..StoreConfig::default()
++            },
++        )?;
++
++        let authoritative = decide_authoritative(&config);
++        log::info!(
++            "state-store source: opened {:?}, checkpoint {:?}, hash {}, serving={}",
++            config.path,
++            store.checkpoint().ok().flatten().map(|c| c.slot),
++            store.lt_hash_checksum(),
++            config.serve,
++        );
++        Ok(Self {
++            store: RwLock::new(store),
++            verifier: ReadVerifier::new(),
++            pending: Pending::new(),
++            serving: AtomicBool::new(config.serve),
++            authoritative: AtomicBool::new(authoritative),
++            last_slot: AtomicU64::new(0),
++            stored: AtomicU64::new(0),
++            observed: AtomicU64::new(0),
++            served: AtomicU64::new(0),
++            flushes: AtomicU64::new(0),
++            lost: AtomicBool::new(false),
++            report_every: config.report_every,
++        })
++    }
++
++    /// Build from the environment, if `AGAVE_STATE_STORE_PATH` is set.
++    ///
++    /// Environment variables rather than command-line flags on purpose: this
++    /// is an experimental seam and a flag would imply it is supported.
++    pub fn from_env() -> Option<Self> {
++        let path = std::env::var("AGAVE_STATE_STORE_PATH").ok()?;
++        let num = |name: &str, default: usize| {
++            std::env::var(name)
++                .ok()
++                .and_then(|v| v.parse().ok())
++                .unwrap_or(default)
++        };
++        let config = Config {
++            path: Path::new(&path).to_path_buf(),
++            active_accounts: num("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", 1 << 20),
++            record_capacity: num("AGAVE_STATE_STORE_RECORD_CAPACITY", 1 << 21),
++            serve: std::env::var("AGAVE_STATE_STORE_SERVE").is_ok_and(|v| v == "1"),
++            authoritative: std::env::var("AGAVE_STATE_STORE_AUTHORITATIVE")
++                .is_ok_and(|v| v == "1"),
++            accept_no_program_scans: std::env::var(
++                "AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS",
++            )
++            .is_ok_and(|v| v == "1"),
++            report_every: num("AGAVE_STATE_STORE_REPORT_EVERY", 100_000) as u64,
++        };
++        match Self::open(&config) {
++            Ok(source) => Some(source),
++            Err(e) => {
++                log::error!("state-store source: cannot open {path:?}: {e}");
++                None
++            }
++        }
++    }
++
++    /// Once a write is lost this store is incomplete, so it stops serving and
++    /// stops claiming its comparisons mean anything.
++    ///
++    /// Agave logs and carries on, so nothing else would notice.
++    fn lose_track(&self, why: &str) {
++        if !self.lost.swap(true, Ordering::Relaxed) {
++            self.serving.store(false, Ordering::Relaxed);
++            // Also stop being the durable tier. If this store has a hole and
++            // is the only copy, the node has to fail loudly rather than serve
++            // an account it no longer has — and falling back to the index is
++            // not available, because nothing has been writing one.
++            self.authoritative.store(false, Ordering::Relaxed);
++            log::error!(
++                "state-store source: lost a write ({why}); no longer serving and \
++                 no longer reporting verdicts"
++            );
++        }
++    }
++
++    pub fn is_trustworthy(&self) -> bool {
++        !self.lost.load(Ordering::Relaxed)
++    }
++
++    /// Settle everything written for slots below `slot`.
++    fn flush_through(&self, slot: Slot) {
++        let Ok(mut guard) = self.store.write() else {
++            self.lose_track("the store lock is poisoned");
++            return;
++        };
++        if let Err(e) = guard.flush(slot) {
++            self.lose_track(&format!("flush at slot {slot}: {e}"));
++            return;
++        }
++        // Bound the RAM tier. The thresholds are against `active_accounts`,
++        // which is what the index was sized for; the slab is larger on purpose.
++        let active = guard.config().active_accounts;
++        if active > 0 && guard.resident() > active * 75 / 100 {
++            let want = guard.resident().saturating_sub(active / 2);
++            guard.age();
++            let freed = guard.evict(want);
++            if freed > 0 {
++                // Compact straight away: eviction leaves tombstones, and an
++                // insert is refused on probe length rather than free space.
++                guard.compact_index();
++            }
++        }
++        guard.maintain();
++        self.flushes.fetch_add(1, Ordering::Relaxed);
++    }
++
++    pub fn report(&self) -> String {
++        let serving = self.serving.load(Ordering::Relaxed);
++        let authoritative = self.authoritative.load(Ordering::Relaxed);
++        format!(
++            "serving={serving} authoritative={authoritative} stored={} served={} flushes={} trustworthy={} {}",
++            self.stored.load(Ordering::Relaxed),
++            self.served.load(Ordering::Relaxed),
++            self.flushes.load(Ordering::Relaxed),
++            self.is_trustworthy(),
++            self.verifier.line(),
++        )
++    }
++
++    pub fn examples(&self) -> Vec<String> {
++        self.verifier.examples()
++    }
++}
++
++impl ShadowAccountSource for StateStoreSource {
++    fn is_serving(&self) -> bool {
++        self.serving.load(Ordering::Relaxed)
++    }
++
++    fn is_authoritative(&self) -> bool {
++        self.authoritative.load(Ordering::Relaxed)
++    }
++
++    fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
++        let guard = self.store.read().ok()?;
++        let record = match guard.get_uncached(&pubkey.to_bytes()) {
++            Ok(found) => found?,
++            Err(e) => {
++                // A read failure must not be reported as "no such account":
++                // that is a valid answer the runtime acts on, and answering it
++                // wrongly would diverge silently.
++                drop(guard);
++                self.lose_track(&format!("read failed while serving: {e}"));
++                return None;
++            }
++        };
++        self.served.fetch_add(1, Ordering::Relaxed);
++        let account = AccountSharedData::from(Account {
++            lamports: record.lamports,
++            data: record.data.to_vec(),
++            owner: Pubkey::new_from_array(record.owner),
++            executable: record.executable,
++            rent_epoch: record.rent_epoch,
++        });
++        // The slot the account was last written at, which is why the record
++        // carries one. Agave's callers use it.
++        Some((account, record.slot))
++    }
++
++    fn observe(&self, pubkey: &Pubkey, authoritative: Option<(&AccountSharedData, Slot)>) {
++        if !self.is_trustworthy() {
++            return;
++        }
++        let Ok(guard) = self.store.read() else {
++            self.lose_track("the store lock is poisoned");
++            return;
++        };
++        let theirs = authoritative.map(|(account, _slot)| LoadedAccount {
++            lamports: account.lamports(),
++            owner: account.owner().as_ref(),
++            executable: account.executable(),
++            data: account.data(),
++        });
++        self.verifier
++            .observe(&guard, &self.pending, &pubkey.to_bytes(), theirs);
++        drop(guard);
++
++        if self.report_every == 0 {
++            return;
++        }
++        let n = self.observed.fetch_add(1, Ordering::Relaxed) + 1;
++        if n % self.report_every == 0 {
++            log::info!("state-store source: {}", self.report());
++            for example in self.examples().iter().take(4) {
++                log::info!("state-store source: diverged {example}");
++            }
++        }
++    }
++
++    fn store(
++        &self,
++        slot: Slot,
++        pubkey: &Pubkey,
++        lamports: u64,
++        owner: &Pubkey,
++        executable: bool,
++        data: &[u8],
++    ) {
++        if !self.is_trustworthy() {
++            return;
++        }
++        // Writes arrive grouped by slot as the write cache flushes, so a slot
++        // higher than the last means everything below it is complete. That is
++        // the flush point, and it needs no extra hook in Agave.
++        let previous = self.last_slot.load(Ordering::Relaxed);
++        if slot > previous {
++            self.last_slot.store(slot, Ordering::Relaxed);
++            if previous > 0 {
++                self.flush_through(previous);
++            }
++        }
++
++        let record = colored_index::AccountRecord {
++            key: pubkey.to_bytes(),
++            lamports,
++            owner: owner.to_bytes(),
++            executable,
++            rent_epoch: u64::MAX,
++            data: data.to_vec().into_boxed_slice(),
++            slot,
++        };
++        let Ok(guard) = self.store.read() else {
++            self.lose_track("the store lock is poisoned");
++            return;
++        };
++        if let Err(e) = guard.put(record) {
++            drop(guard);
++            self.lose_track(&format!("put failed at slot {slot}: {e}"));
++            return;
++        }
++        self.stored.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++impl Drop for StateStoreSource {
++    fn drop(&mut self) {
++        // Settle whatever is dirty, so the store is left consistent with a
++        // slot rather than with nothing.
++        let slot = self.last_slot.load(Ordering::Relaxed);
++        if slot > 0 {
++            self.flush_through(slot);
++        }
++        log::info!("state-store source: closing, {}", self.report());
++    }
++}
++
++/// Whether authoritative mode may be turned on, given the config.
++///
++/// A pure function so the three rules can be tested without opening a store.
++/// It refuses rather than silently downgrading, and the two preconditions are
++/// not arbitrary:
++///
++/// * Without `serve`, reads would still go to the index -- which, with no
++///   entries being written, answers "no such account" for *everything*. That
++///   is not a degraded node, it is a node that has lost its state while
++///   believing it is fine.
++/// * Without the acknowledgement, a capability disappears silently:
++///   `getProgramAccounts` resolves through the index's secondary owner map, and
++///   this store is keyed by pubkey alone.
++pub fn decide_authoritative(config: &Config) -> bool {
++    if !config.authoritative {
++        false
++    } else if !config.serve {
++        log::error!(
++            "state-store source: refusing AUTHORITATIVE without SERVE. With no \
++             index entries being written, reads through the index would report \
++             every account as absent."
++        );
++        false
++    } else if !config.accept_no_program_scans {
++        log::error!(
++            "state-store source: refusing AUTHORITATIVE without \
++             ACCEPT_NO_PROGRAM_SCANS. This store is keyed by pubkey only, so \
++             getProgramAccounts cannot be served from it; set that variable to \
++             say so deliberately."
++        );
++        false
++    } else {
++        log::warn!(
++            "state-store source: AUTHORITATIVE. No append-vec is written and no \
++             index entry is made, so there is no fallback if this store is \
++             wrong, and program-account scans will not work."
++        );
++        true
++    }
++}
++
++#[cfg(test)]
++mod authoritative_tests {
++    use super::*;
++
++    fn config(authoritative: bool, serve: bool, accept: bool) -> Config {
++        Config {
++            path: std::path::PathBuf::from("/nonexistent"),
++            active_accounts: 1,
++            record_capacity: 1,
++            serve,
++            authoritative,
++            accept_no_program_scans: accept,
++            report_every: 0,
++        }
++    }
++
++    #[test]
++    fn off_when_not_asked_for() {
++        // The observe-only config, which is what AGAVE_STATE_STORE_PATH alone
++        // produces.
++        assert!(!decide_authoritative(&config(false, false, false)));
++    }
++
++    #[test]
++    fn refused_without_serve() {
++        // The dangerous case: writes stop going to the index while reads keep
++        // consulting it, so every account reads as absent.
++        assert!(!decide_authoritative(&config(true, false, true)));
++    }
++
++    #[test]
++    fn refused_without_accepting_the_capability_loss() {
++        assert!(!decide_authoritative(&config(true, true, false)));
++    }
++
++    #[test]
++    fn granted_with_both_preconditions() {
++        assert!(decide_authoritative(&config(true, true, true)));
++    }
++
++    #[test]
++    fn neither_precondition_alone_enables_it() {
++        assert!(!decide_authoritative(&config(true, false, false)));
++        // And the preconditions do nothing on their own.
++        assert!(!decide_authoritative(&config(false, true, true)));
++    }
++}
+diff --git a/validator/Cargo.toml b/validator/Cargo.toml
+index 6ae5e68..f6a2198 100644
+--- a/validator/Cargo.toml
++++ b/validator/Cargo.toml
+@@ -53,6 +53,7 @@ serde = { workspace = true }
+ serde_json = { workspace = true }
+ serde_yaml = { workspace = true }
+ solana-account = { workspace = true }
++agave-state-store-source = { workspace = true }
+ solana-accounts-db = { workspace = true }
+ solana-clap-utils = { workspace = true }
+ solana-cli-config = { workspace = true }
+diff --git a/validator/src/commands/run/args/accounts_db_config.rs b/validator/src/commands/run/args/accounts_db_config.rs
+index 5840d89..cf87bac 100644
+--- a/validator/src/commands/run/args/accounts_db_config.rs
++++ b/validator/src/commands/run/args/accounts_db_config.rs
+@@ -166,7 +166,21 @@ pub(crate) fn new_config(
+         })
+         .expect("--accounts-db-account-storage-file-format has a default value");
+ 
++    // An alternative accounts store, if one was asked for. Read from the
++    // environment rather than a flag on purpose: this is an experimental seam
++    // and a flag would imply it is supported. Absent, the field is None and
++    // the load path is unchanged.
++    let shadow_account_source = agave_state_store_source::StateStoreSource::from_env().map(
++        |source| {
++            std::sync::Arc::new(source)
++                as std::sync::Arc<
++                    dyn solana_accounts_db::shadow_account_source::ShadowAccountSource,
++                >
++        },
++    );
++
+     Ok(AccountsDbConfig {
++        shadow_account_source,
+         index: Some(accounts_index_config),
+         account_indexes: Some(account_indexes),
+         bank_hash_details_dir: ledger_path.to_path_buf(),
+-- 
+2.43.0
+

@@ -55,6 +55,15 @@ pub struct Config {
     pub record_capacity: usize,
     /// Answer reads instead of the index. Off unless explicitly asked for.
     pub serve: bool,
+    /// Be the durable tier: no append-vec, no index entry. Strictly stronger
+    /// than `serve`, and only honoured with `serve` and
+    /// `accept_no_program_scans` both set.
+    pub authoritative: bool,
+    /// An explicit acknowledgement that `getProgramAccounts` and friends will
+    /// stop working. Required for `authoritative`, because the cost is a
+    /// capability loss rather than a performance trade and should not be
+    /// possible to enable by accident.
+    pub accept_no_program_scans: bool,
     /// Log a line every this many observed loads. 0 disables.
     pub report_every: u64,
 }
@@ -69,6 +78,7 @@ pub struct StateStoreSource {
     /// therefore a real one.
     pending: Pending,
     serving: AtomicBool,
+    authoritative: AtomicBool,
     /// The highest slot written so far, so a flush can be triggered when it
     /// advances.
     last_slot: AtomicU64,
@@ -100,6 +110,8 @@ impl StateStoreSource {
                 ..StoreConfig::default()
             },
         )?;
+
+        let authoritative = decide_authoritative(&config);
         log::info!(
             "state-store source: opened {:?}, checkpoint {:?}, hash {}, serving={}",
             config.path,
@@ -112,6 +124,7 @@ impl StateStoreSource {
             verifier: ReadVerifier::new(),
             pending: Pending::new(),
             serving: AtomicBool::new(config.serve),
+            authoritative: AtomicBool::new(authoritative),
             last_slot: AtomicU64::new(0),
             stored: AtomicU64::new(0),
             observed: AtomicU64::new(0),
@@ -139,6 +152,12 @@ impl StateStoreSource {
             active_accounts: num("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", 1 << 20),
             record_capacity: num("AGAVE_STATE_STORE_RECORD_CAPACITY", 1 << 21),
             serve: std::env::var("AGAVE_STATE_STORE_SERVE").is_ok_and(|v| v == "1"),
+            authoritative: std::env::var("AGAVE_STATE_STORE_AUTHORITATIVE")
+                .is_ok_and(|v| v == "1"),
+            accept_no_program_scans: std::env::var(
+                "AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS",
+            )
+            .is_ok_and(|v| v == "1"),
             report_every: num("AGAVE_STATE_STORE_REPORT_EVERY", 100_000) as u64,
         };
         match Self::open(&config) {
@@ -157,6 +176,11 @@ impl StateStoreSource {
     fn lose_track(&self, why: &str) {
         if !self.lost.swap(true, Ordering::Relaxed) {
             self.serving.store(false, Ordering::Relaxed);
+            // Also stop being the durable tier. If this store has a hole and
+            // is the only copy, the node has to fail loudly rather than serve
+            // an account it no longer has — and falling back to the index is
+            // not available, because nothing has been writing one.
+            self.authoritative.store(false, Ordering::Relaxed);
             log::error!(
                 "state-store source: lost a write ({why}); no longer serving and \
                  no longer reporting verdicts"
@@ -197,8 +221,9 @@ impl StateStoreSource {
 
     pub fn report(&self) -> String {
         let serving = self.serving.load(Ordering::Relaxed);
+        let authoritative = self.authoritative.load(Ordering::Relaxed);
         format!(
-            "serving={serving} stored={} served={} flushes={} trustworthy={} {}",
+            "serving={serving} authoritative={authoritative} stored={} served={} flushes={} trustworthy={} {}",
             self.stored.load(Ordering::Relaxed),
             self.served.load(Ordering::Relaxed),
             self.flushes.load(Ordering::Relaxed),
@@ -215,6 +240,10 @@ impl StateStoreSource {
 impl ShadowAccountSource for StateStoreSource {
     fn is_serving(&self) -> bool {
         self.serving.load(Ordering::Relaxed)
+    }
+
+    fn is_authoritative(&self) -> bool {
+        self.authoritative.load(Ordering::Relaxed)
     }
 
     fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
@@ -327,5 +356,94 @@ impl Drop for StateStoreSource {
             self.flush_through(slot);
         }
         log::info!("state-store source: closing, {}", self.report());
+    }
+}
+
+/// Whether authoritative mode may be turned on, given the config.
+///
+/// A pure function so the three rules can be tested without opening a store.
+/// It refuses rather than silently downgrading, and the two preconditions are
+/// not arbitrary:
+///
+/// * Without `serve`, reads would still go to the index -- which, with no
+///   entries being written, answers "no such account" for *everything*. That
+///   is not a degraded node, it is a node that has lost its state while
+///   believing it is fine.
+/// * Without the acknowledgement, a capability disappears silently:
+///   `getProgramAccounts` resolves through the index's secondary owner map, and
+///   this store is keyed by pubkey alone.
+pub fn decide_authoritative(config: &Config) -> bool {
+    if !config.authoritative {
+        false
+    } else if !config.serve {
+        log::error!(
+            "state-store source: refusing AUTHORITATIVE without SERVE. With no \
+             index entries being written, reads through the index would report \
+             every account as absent."
+        );
+        false
+    } else if !config.accept_no_program_scans {
+        log::error!(
+            "state-store source: refusing AUTHORITATIVE without \
+             ACCEPT_NO_PROGRAM_SCANS. This store is keyed by pubkey only, so \
+             getProgramAccounts cannot be served from it; set that variable to \
+             say so deliberately."
+        );
+        false
+    } else {
+        log::warn!(
+            "state-store source: AUTHORITATIVE. No append-vec is written and no \
+             index entry is made, so there is no fallback if this store is \
+             wrong, and program-account scans will not work."
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+mod authoritative_tests {
+    use super::*;
+
+    fn config(authoritative: bool, serve: bool, accept: bool) -> Config {
+        Config {
+            path: std::path::PathBuf::from("/nonexistent"),
+            active_accounts: 1,
+            record_capacity: 1,
+            serve,
+            authoritative,
+            accept_no_program_scans: accept,
+            report_every: 0,
+        }
+    }
+
+    #[test]
+    fn off_when_not_asked_for() {
+        // The observe-only config, which is what AGAVE_STATE_STORE_PATH alone
+        // produces.
+        assert!(!decide_authoritative(&config(false, false, false)));
+    }
+
+    #[test]
+    fn refused_without_serve() {
+        // The dangerous case: writes stop going to the index while reads keep
+        // consulting it, so every account reads as absent.
+        assert!(!decide_authoritative(&config(true, false, true)));
+    }
+
+    #[test]
+    fn refused_without_accepting_the_capability_loss() {
+        assert!(!decide_authoritative(&config(true, true, false)));
+    }
+
+    #[test]
+    fn granted_with_both_preconditions() {
+        assert!(decide_authoritative(&config(true, true, true)));
+    }
+
+    #[test]
+    fn neither_precondition_alone_enables_it() {
+        assert!(!decide_authoritative(&config(true, false, false)));
+        // And the preconditions do nothing on their own.
+        assert!(!decide_authoritative(&config(false, true, true)));
     }
 }

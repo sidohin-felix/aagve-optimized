@@ -1,7 +1,13 @@
 # The read seam
 
-One patch against Agave (applies on top of `../tier2-follower`), putting an
-alternative accounts store at **tier three** of the load path.
+Two patches against Agave (applying on top of `../tier2-follower`), putting an
+alternative accounts store at **tier three** of the load path and then letting
+it be the only thing there.
+
+| patch | what it adds |
+| --- | --- |
+| `0005` | the seam: a `ShadowAccountSource` trait, a hook at tier three of the read path, and a hook on the write funnel |
+| `0006` | something to put in it: the `state-store-source` crate, the validator wiring that builds one, and the switch that makes it authoritative |
 
 ## Why tier three
 
@@ -33,15 +39,66 @@ That is the right place to *verify* against all three tiers and the wrong place
 to *serve* from, because serving there answers unrooted reads out of rooted
 state. It was moved.
 
-## Verify, then serve
+## Verify, then serve, then replace
 
-The two are exclusive per read, because they cannot both happen: comparing
-needs the authoritative answer, and serving means not computing one.
+Three states, each strictly stronger than the last, and each off until the one
+before it has been clean for a long run.
+
+| state | env | reads answered by | written to |
+| --- | --- | --- | --- |
+| **observe** | `AGAVE_STATE_STORE_PATH` | index and storage | append-vec, index, **and** the store |
+| **serve** | `+ AGAVE_STATE_STORE_SERVE=1` | the store | append-vec, index, and the store |
+| **authoritative** | `+ AGAVE_STATE_STORE_AUTHORITATIVE=1` | the store | **the store only** |
+
+Observing and serving are exclusive per read, because they cannot both happen:
+comparing needs the authoritative answer, and serving means not computing one.
 
 - `is_serving()` false — the index and storage answer, and `observe()` is handed
   that answer so the source can check itself. Nothing changes for the validator.
 - `is_serving()` true — `serve()` answers and the index is not consulted. Only
   worth switching on after observing has been clean for a long run.
+- `is_authoritative()` true — no append-vec is written and no index entry is
+  made. This is where the memory actually goes away, and where the fallback
+  does too.
+
+### Why authoritative cannot be two steps
+
+"Stop writing append-vecs" and "stop populating the index" sound separable. They
+are not, and the type system says so:
+
+```rust
+// accounts-db/src/account_info.rs
+const _: () = assert!(size_of::<AccountInfo>() == 8);
+
+pub enum StorageLocation {
+    AccountsFile(AccountsFileId, Offset),  // the only variant
+}
+```
+
+An index entry is 8 bytes whose entire vocabulary is *which append-vec, which
+offset*. There is no way to spell "this account lives somewhere else". So a
+single branch at the top of `store_accounts_for_flush` skips all four
+operations together — `create_store`, `write_accounts_to_storage`,
+`self.storage.insert`, `update_index_for_flush` — and the read cache with them,
+because `store_in_read_cache_if_newest` decides what to keep by asking the
+index.
+
+### The two preconditions, and why they are refused rather than warned about
+
+`is_authoritative()` returns false, with an error logged, unless both hold:
+
+* **`SERVE` is also on.** Without it, reads still go to the index — which, with
+  nothing writing entries, answers *"no such account"* for everything. That is
+  not a degraded node. It is a node that has lost its entire state while
+  reporting itself healthy.
+* **`ACCEPT_NO_PROGRAM_SCANS` is set.** See below. The cost is a capability
+  disappearing, not a slower path, so it should not be reachable by accident.
+
+**Losing a write also clears authoritative**, not just serving. In the other two
+states a hole in the store is recoverable: the append-vecs still hold the truth
+and Agave can be restarted without the seam. Authoritative has no second copy,
+so the node has to stop claiming to serve rather than answer a read for an
+account it no longer has.
 
 The index lookup is no longer `?`-ed early, because a missing entry is an answer
 a source must be shown: inventing an account is as wrong as losing one.
@@ -129,44 +186,117 @@ which the source neither serves nor reports verdicts. Agave logs a plugin
 error and carries on, so nothing else would notice, and a store with a hole in
 it answering reads is far worse than one that admits it.
 
+## What authoritative mode costs
+
+One capability, and it is worth naming precisely rather than describing as a
+trade-off.
+
+`getProgramAccounts` — and `scan_accounts`, and the RPC calls built on them —
+does not look an account up. It asks *which accounts does this program own*,
+and Agave answers from the accounts index's **secondary** map, keyed by owner.
+This store is keyed by pubkey alone. There is nothing in it that can answer
+that question without reading every record.
+
+So in authoritative mode those calls either fail or degrade to a full store
+scan. At an assumed 500M accounts and 165 B mean size that is roughly 160 GB of
+reads, on the order of 50 s — not a serving path. The shipped config therefore
+no longer passes `--full-rpc-api`; a node that advertises an API it cannot back
+is worse than one that does not offer it.
+
+**For a verifying follower this is the right trade.** It replays, verifies, and
+answers point lookups. It is not an RPC provider.
+
+### Keeping the option open
+
+The "no" answer was not ruled out, only deferred, and deferring it costs
+nothing because the expensive part is already being paid:
+
+A second MDBX table, `(owner ‖ pubkey) → ()`, makes `getProgramAccounts` a
+range scan over a contiguous key prefix. Maintaining it needs the account's
+**old** owner at write time, to delete the stale entry — which is exactly the
+read `write_batch` already performs to compute the lattice-hash delta. The
+marginal cost is one extra put and one extra delete inside a transaction that
+is already open.
+
+It is not built because nothing needs it yet, and because an index nobody
+queries is an index nobody has tested. The reason it is written down is that
+the decision to go authoritative does not foreclose it.
+
 ## Builds, but has not run
 
-The seam, the source and the wiring compile; `solana-runtime` checks clean; and
-a patched `agave-validator` now links successfully. The binary is verified to
-contain the seam rather than assumed to:
+The seam, the source, the wiring and the authoritative switch compile, and a
+patched `agave-validator` links. The binary is verified to contain all three
+states rather than assumed to — the literals only exist if the code reading
+them is in there:
 
 ```text
-$ strings target/release/agave-validator | grep -o 'AGAVE_STATE_STORE_[A-Z_]*' | sort -u
+$ strings target/release/agave-validator \
+    | grep -oE 'AGAVE_STATE_STORE_(PATH|SERVE|AUTHORITATIVE|ACCEPT_NO_PROGRAM_SCANS|ACTIVE_ACCOUNTS|RECORD_CAPACITY|REPORT_EVERY)' \
+    | sort -u
+AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS
 AGAVE_STATE_STORE_ACTIVE_ACCOUNTS
+AGAVE_STATE_STORE_AUTHORITATIVE
 AGAVE_STATE_STORE_PATH
 AGAVE_STATE_STORE_RECORD_CAPACITY
 AGAVE_STATE_STORE_REPORT_EVERY
+AGAVE_STATE_STORE_SERVE
 ```
+
+(The bare `grep -o 'AGAVE_STATE_STORE_[A-Z_]*'` returns one run-together blob,
+because the literals sit adjacent in the string table with no separators. The
+alternation above is what actually splits them.)
 
 That took clearing the bindgen collision first — see `../../vendor/README.md`.
 
-**Nothing here has executed.** Neither the observed path nor the served one has
-run, so `diverged` is unmeasured and `AGAVE_STATE_STORE_SERVE` has never been
-set. Building is not evidence; the first observed run is.
+**Nothing here has executed.** None of the three states has run against a
+validator, so `diverged` is unmeasured and none of `SERVE`,
+`AUTHORITATIVE` or `ACCEPT_NO_PROGRAM_SCANS` has ever been set outside a unit
+test. Building is not evidence; the first observed run is. What *has* run is the
+Geyser-plugin path — `crates/shadow-store`, same store, no Agave changes —
+which tracked a live validator through 102 slots and 932 replay writes and
+matched at slot 5306. That is evidence about the store, not about this seam.
 
 ### Running it
 
 ```bash
 # Bootstrap a store from a real snapshot, offline.
 cargo run --release --example scan -p snapshot-reader -- <extracted-snapshot>
+```
 
-# Then boot the validator against it, with serving OFF.
-AGAVE_STATE_STORE_PATH=/data/solana/state-store AGAVE_STATE_STORE_REPORT_EVERY=100000   agave-validator --ledger <ledger> ...
+Then one state at a time, never skipping ahead:
+
+```bash
+# 1. Observe. Reads still come from the index; the store only checks itself.
+AGAVE_STATE_STORE_PATH=/data/solana/state-store \
+AGAVE_STATE_STORE_REPORT_EVERY=100000 \
+  agave-validator --ledger <ledger> ...
 ```
 
 Watch the `state-store source:` lines for `diverged`. Zero across a replay is
-what would justify `AGAVE_STATE_STORE_SERVE=1`; anything else names the
-accounts that differed and which field differed on each.
+what would justify the next step; anything else names the accounts that
+differed and which field differed on each.
 
-## The build blocker: two bindgens, one clang-sys
+```bash
+# 2. Serve. The store answers reads. The index is still written, so this is
+#    still reversible by unsetting one variable.
+AGAVE_STATE_STORE_SERVE=1 ...
 
-Linking this project's crates into the fork currently **breaks the RocksDB
-build**, and the diagnosis took three wrong turns worth recording.
+# 3. Authoritative. No append-vec, no index entry, no fallback.
+AGAVE_STATE_STORE_SERVE=1 \
+AGAVE_STATE_STORE_AUTHORITATIVE=1 \
+AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS=1 ...
+```
+
+Step 3 is the one that cannot be undone by restarting: from the first flush
+onwards, the append-vecs no longer hold current state, so going back means
+re-bootstrapping from a snapshot. Treat it as a destructive change to the
+accounts directory, because it is.
+
+## The build blocker, resolved: two bindgens, one clang-sys
+
+Linking this project's crates into the fork **broke the RocksDB build** until
+`mdbx-sys` was vendored with one line changed. The diagnosis took four wrong
+turns worth recording, and the fix is in `../../vendor/README.md`.
 
 The symptom is `librocksdb-sys`'s build script panicking:
 
@@ -208,11 +338,11 @@ artifact was already cached, so it "succeeded" in 0.44 s without building
 anything. Any future test of this has to force a fresh build, which is what
 `CARGO_TARGET_DIR` into a scratch directory is for.
 
-**Next thing to try**, in order of preference: a `mdbx-sys` feature that uses
-pre-generated bindings instead of running `bindgen` at all, which removes the
-second bindgen from the graph; a newer `libmdbx` whose `mdbx-sys` agrees with
-RocksDB's bindgen; or vendoring the MDBX bindings in this repo. Fighting the
-`clang-sys` version is the one approach already known not to work.
+**The fix was the third option**: `vendor/mdbx-sys/` is upstream 14.4.0 with
+exactly one line changed, `bindgen` moved from `0.73` to `0.72`, so there is one
+bindgen in the graph instead of two and `clang-sys`'s features unify the way
+RocksDB expects. A `[patch.crates-io]` entry in the root `Cargo.toml` points at
+it. Fighting the `clang-sys` version is the one approach known not to work.
 
-Until it is resolved, **no validator binary containing the read seam exists**,
-so the seam compiles and has never run.
+With that cleared, a validator binary containing the seam builds and links. It
+still has never run.

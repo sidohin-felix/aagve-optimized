@@ -236,21 +236,40 @@ Removing the index means taking over its consumers. Measured, by call site:
 | `update_secondary_indexes` | **No**, when `account_indexes` is empty, which is a follower's default |
 | `scan_accounts` for RPC (`accounts_db.rs:2451`) | **This is the cost.** See below |
 
-### The capability that would be lost
+### The capability that was given up
+
+**Decided: yes, give it up — and the door was left open.** Authoritative mode
+is implemented and off by default; what follows is why the cost was accepted
+and what reversing it would take.
 
 `getProgramAccounts` and friends resolve through Agave's *secondary* index:
 owner → accounts. `ColoredIndex` is a hash index keyed by pubkey and nothing
 else. `AccountRecord` carries an `owner`, but there is no index on it.
 
-So those calls would degrade from an indexed lookup to a **full scan of the
-store** — every account in MDBX, per call. Not impossible; a performance cliff.
-For a follower running `--private-rpc` with no `getProgramAccounts` users, that
-is an acceptable trade and should be stated as one. For anything serving
-general RPC it is not, and the `--full-rpc-api` in `dist/config.lowmem.json`
-would be writing a promise the store cannot keep.
+So those calls degrade from an indexed lookup to a **full scan of the store** —
+every account in MDBX, per call. At an assumed 500M accounts and 165 B mean
+size, roughly 160 GB of reads, on the order of 50 s. Not impossible; not a
+serving path.
 
-That is a product decision, not an implementation detail, and it has to be made
-before the work starts rather than discovered partway through.
+For a verifying follower — replay, verify, point lookups — that is an
+acceptable trade, and it is now stated as one in three places rather than
+implied: `--full-rpc-api` has been **removed** from
+`dist/config.lowmem.json` (with a test in `follower-config` that fails if it
+comes back), and authoritative mode refuses to turn on unless
+`AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS=1` says so out loud. For anything
+serving general RPC the trade is wrong, which is why that variable exists
+instead of a default.
+
+**Reversing it costs little, later.** A second MDBX table,
+`(owner ‖ pubkey) → ()`, turns `getProgramAccounts` into a range scan over a
+contiguous prefix. Maintaining it needs the account's *old* owner at write
+time, to delete the stale entry — which is exactly the read `write_batch`
+already does to compute the lattice-hash delta. One extra put and one extra
+delete inside a transaction that is already open. It is unbuilt because nothing
+queries it yet, not because it got harder.
+
+That was a product decision, not an implementation detail, and it was made
+before the work rather than discovered partway through.
 
 ### The safe ordering
 
@@ -258,8 +277,8 @@ before the work starts rather than discovered partway through.
    it has never been run.
 2. **Serve reads.** Reads come from the store; the index is still built, so
    this is reversible by unsetting one variable.
-3. **Then, as one change:** stop writing append-vecs, stop calling
-   `accounts_index.upsert`, and disable the consumers above. This is where the
+3. **Then, as one change (now implemented):** stop writing append-vecs, stop
+   calling `accounts_index.upsert`, and disable the consumers above. This is where the
    memory is reclaimed and where the project stops being able to fall back.
 
 Doing 3 before 1 would mean removing the fallback before establishing that the
