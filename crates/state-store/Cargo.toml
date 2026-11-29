@@ -11,6 +11,9 @@ colored-index.workspace = true
 accounts-lt-hash.workspace = true
 libmdbx.workspace = true
 thiserror.workspace = true
+# For `store-query`, the diagnostic binary: account keys are base58 everywhere
+# a human or a log writes them, and the store speaks raw bytes.
+bs58.workspace = true
 
 [dev-dependencies]
 accounts-lt-hash.workspace = true
