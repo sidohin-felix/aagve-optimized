@@ -138,13 +138,35 @@ only thing that puts state in:
 sudo systemctl stop solana
 ```
 
-Agave untars its snapshot into `accounts/` as `<slot>.<id>` storage files, and
-`store-bootstrap` reads that directory directly — so there is no need to
-extract the archive a second time:
+**Stop the validator first, and mean it.** A running Agave creates and removes
+append-vecs continuously as it flushes, shrinks and cleans, so reading its
+accounts directory races against it and dies on a vanished file.
+
+**And check the snapshot load actually finished.** If the node was stopped
+while `snapshot_storage_rebuilder` was still logging `rebuilt storages for N
+slots`, `accounts/run/` is a partial image — bootstrapping from it would load
+state that was never consistent. Confirm with:
+
+```bash
+sudo grep -c "rebuilt storages" /data/solana/log/validator.log
+```
+
+If in doubt, bootstrap from the **archive** instead. It cannot change under you
+and its filename carries the checksum to verify against:
+
+```bash
+sudo mkdir -p /data/solana/extracted
+sudo tar --use-compress-program=unzstd \
+  -xf /data/solana/snapshots/remote/snapshot-<SLOT>-<CHECKSUM>.tar.zst \
+  -C /data/solana/extracted
+```
+
+Either way, `store-bootstrap` finds the storage files itself — `accounts/run/`
+for a node's own directory, `accounts/` for an extracted archive:
 
 ```bash
 sudo /data/solana/bin/store-bootstrap \
-  --snapshot /data/solana/accounts \
+  --snapshot /data/solana/extracted \
   --store /data/solana/state-store \
   --active-accounts 8388608 \
   --streaming
