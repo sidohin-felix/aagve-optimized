@@ -111,7 +111,54 @@ impl StateStoreSource {
             },
         )?;
 
-        let authoritative = decide_authoritative(&config);
+        // A store with no checkpoint has never been bootstrapped, and neither
+        // serving nor authoritative mode can be honoured from one.
+        //
+        // Serving would answer every read from an empty store. Authoritative
+        // mode is worse: `generate_index_from` is answered from here, so the
+        // node would rebuild its bank against an identity lattice hash and a
+        // capitalization of zero -- a node that has no state at all and no
+        // append-vec index to notice with.
+        //
+        // This is the precondition the config-level guards cannot see, because
+        // it is a property of the store rather than of the configuration. It
+        // is checked here, where the store is open.
+        let bootstrapped = match store.checkpoint() {
+            Ok(Some(checkpoint)) => {
+                log::info!(
+                    "state-store source: store is bootstrapped to slot {}",
+                    checkpoint.slot
+                );
+                true
+            }
+            Ok(None) => {
+                log::error!(
+                    "state-store source: this store has no checkpoint, so it has \
+                     never been bootstrapped. Refusing to serve reads or act as \
+                     the durable tier from an empty store. Observing only. \
+                     Bootstrap it from a snapshot first: \
+                     `cargo run --release --example scan -p snapshot-reader -- \
+                     <extracted-snapshot>`"
+                );
+                false
+            }
+            Err(err) => {
+                log::error!(
+                    "state-store source: cannot read the store's checkpoint \
+                     ({err}); refusing to serve or be authoritative"
+                );
+                false
+            }
+        };
+
+        let authoritative = bootstrapped && decide_authoritative(&config);
+        let serve = bootstrapped && config.serve;
+        if config.serve && !bootstrapped {
+            log::error!("state-store source: SERVE was asked for and is refused");
+        }
+        if config.authoritative && !bootstrapped {
+            log::error!("state-store source: AUTHORITATIVE was asked for and is refused");
+        }
         log::info!(
             "state-store source: opened {:?}, checkpoint {:?}, hash {}, serving={}",
             config.path,
@@ -123,7 +170,7 @@ impl StateStoreSource {
             store: RwLock::new(store),
             verifier: ReadVerifier::new(),
             pending: Pending::new(),
-            serving: AtomicBool::new(config.serve),
+            serving: AtomicBool::new(serve),
             authoritative: AtomicBool::new(authoritative),
             last_slot: AtomicU64::new(0),
             stored: AtomicU64::new(0),

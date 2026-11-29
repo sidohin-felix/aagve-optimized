@@ -141,14 +141,30 @@ and cleaning finds no index entries pointing at them.
 * **`ACCEPT_NO_PROGRAM_SCANS` is set.** See below. The cost is a capability
   disappearing, not a slower path, so it should not be reachable by accident.
 
-A third precondition is not enforced and has to be met by hand: **the store
-must already hold the state.** In authoritative mode the storage files are not
-the truth, so `generate_index_from` is answered from the store — and a store
-that was never bootstrapped answers with an empty state and a hash that will
-fail the bank's verification. Bootstrap it first, offline, with
-`snapshot-reader`. If the scan fails outright the source loses track rather
-than falling back to scanning the storages, because an index describing state
-nobody maintains is worse than a node that stops.
+A third precondition **is** enforced, and it is a property of the store rather
+than of the configuration: **the store must already hold the state.** In
+authoritative mode the storage files are not the truth, so
+`generate_index_from` is answered from the store — and a store that was never
+bootstrapped answers with an identity hash and a capitalization of zero, which
+is a node with no state at all and no append-vec index left to notice with.
+
+A store with no checkpoint has never been bootstrapped, so the source checks
+that where the store is open and refuses **both** serving and authoritative
+mode, naming each refusal in the log. Observing is still allowed, because that
+is how a store gets populated. Serving from an empty store would be just as
+wrong as being authoritative from one — every read answered from an empty
+table.
+
+This began as a documented "precondition that is not enforced and has to be
+met by hand". Asking for it by hand is exactly how it gets forgotten. Four
+tests cover it against a real empty MDBX store, including the control that
+matters: a *bootstrapped* store asked to be authoritative is allowed to be, so
+the check discriminates rather than refusing unconditionally.
+
+Bootstrap with `snapshot-reader`. If the bootstrap scan itself fails at
+startup the source loses track rather than falling back to scanning the
+storages, because an index describing state nobody maintains is worse than a
+node that stops.
 
 **Losing a write also clears authoritative**, not just serving. In the other two
 states a hole in the store is recoverable: the append-vecs still hold the truth
