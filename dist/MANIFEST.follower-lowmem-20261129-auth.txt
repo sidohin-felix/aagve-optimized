@@ -1,15 +1,15 @@
-built: Sun Nov 29 10:05:53 AM UTC 2026
+built: Sun Nov 29 10:18:37 AM UTC 2026
 host: Ubuntu 24.04.3 LTS
 
 provenance
-  agave fork:  806be8c accounts-db: the other half of authoritative mode -- startup
-  this repo:   61d493f
+  agave fork:  88472d6 state-store-source: refuse to serve or be authoritative from an empty store
+  this repo:   12ea35b
   build tree:  ~/shadow-run, verified identical to the repo's crates/
                and vendor/ by per-file sha256 before building
 
 agave-validator
-  size:   77712464 bytes
-  sha256: fec1eda766d71045d118aae8796399f313b96ba349f5f2edce4e5d6a9d3d77eb
+  size:   77716416 bytes
+  sha256: 8166c99650f1e77bf6744a1b9dfbe46c78570f27825bb5680affda8571c4a0a5
   seam env vars present: 7
     AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS
     AGAVE_STATE_STORE_ACTIVE_ACCOUNTS
