@@ -254,6 +254,34 @@ impl ValidatorConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        // Follower mode and the RPC service are mutually exclusive, and this
+        // was found by a crash loop rather than by reading.
+        //
+        // rpc_service.rs asks for the node's OWN TPU QUIC address, so it can
+        // forward transactions it receives:
+        //
+        //     config.cluster_info.my_contact_info().tpu(Protocol::QUIC)
+        //         .ok_or("Invalid QUIC socket address for TPU")?
+        //
+        // `--follower` skips constructing the TPU, so that address does not
+        // exist and the RPC service cannot start. The validator then exits 1
+        // AFTER rebuilding 181 GB of storages, so each attempt is expensive and
+        // systemd retried it until StartLimitBurst stopped the loop.
+        //
+        // The RPC service only starts when --rpc-port is given, so leaving it
+        // out is the fix. A follower that serves no RPC loses nothing it was
+        // able to do: with the store authoritative, getProgramAccounts is gone
+        // anyway, and the transfer stream is the data path.
+        if self.follower && self.rpc_port.is_some() {
+            return Err(ConfigError::Invalid(
+                "follower mode cannot run the RPC service: rpc_service requires \
+                 the node's own TPU QUIC address, which --follower never creates, \
+                 and the validator exits after rebuilding its storages. Remove \
+                 rpc_port."
+                    .to_string(),
+            ));
+        }
+
         if self.no_snapshots {
             // Only `snapshot_interval_slots` is reported as a contradiction,
             // and the asymmetry is deliberate. It is an Option, so `Some`
@@ -668,5 +696,63 @@ mod snapshot_fetch_tests {
         );
         assert!(args.contains(&"--no-snapshots".to_string()));
         assert_eq!(c.duplicate_flags(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod follower_rpc_tests {
+    use super::*;
+
+    #[test]
+    fn follower_mode_with_an_rpc_port_is_refused() {
+        // Observed as a crash loop: the validator rebuilt 181 GB of storages,
+        // reached the RPC service, failed on "Invalid QUIC socket address for
+        // TPU", and exited 1 -- five times before systemd gave up. Cheap to
+        // catch here; expensive to discover there.
+        let c = ValidatorConfig {
+            follower: true,
+            rpc_port: Some(8899),
+            ..ValidatorConfig::default()
+        };
+        let err = c.validate().expect_err("must be refused");
+        assert!(
+            format!("{err}").contains("rpc_port"),
+            "the error should name the field to remove, got: {err}"
+        );
+    }
+
+    #[test]
+    fn follower_without_an_rpc_port_is_fine_and_so_is_rpc_without_follower() {
+        ValidatorConfig {
+            follower: true,
+            rpc_port: None,
+            ..ValidatorConfig::default()
+        }
+        .validate()
+        .expect("a follower that serves no RPC is the intended shape");
+
+        ValidatorConfig {
+            follower: false,
+            rpc_port: Some(8899),
+            ..ValidatorConfig::default()
+        }
+        .validate()
+        .expect("a normal node may serve RPC");
+    }
+
+    #[test]
+    fn the_shipped_blockchain3_config_does_not_ask_for_both() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../dist/config.blockchain3.json"
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!("skipped: no dist/config.blockchain3.json beside this crate");
+            return;
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        let c: ValidatorConfig =
+            serde_json::from_value(parsed["validator"].clone()).expect("valid section");
+        c.validate().expect("the shipped config must start");
     }
 }

@@ -51,7 +51,6 @@
     "no_voting": true,
     "private_rpc": true,
     "rpc_bind_address": "127.0.0.1",
-    "rpc_port": 8899,
     "accounts_index_limit": "25GB",
     "accounts_db_write_cache_limit": "2GB",
     "no_incremental_snapshots": true,
