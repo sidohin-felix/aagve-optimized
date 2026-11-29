@@ -43,3 +43,8 @@ libmdbx = "0.9"
 mdbx-sys = "=14.4.0"
 crossbeam-channel = "0.5"
 thiserror = "2"
+
+# See vendor/README.md: one bindgen in the graph, so a forked Agave's RocksDB
+# build script does not panic in clang-sys.
+[patch.crates-io]
+mdbx-sys = { path = "vendor/mdbx-sys" }

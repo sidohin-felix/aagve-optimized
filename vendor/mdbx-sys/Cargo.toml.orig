@@ -1,0 +1,22 @@
+[package]
+name = "mdbx-sys"
+version = "14.4.0"
+edition = "2024"
+links = "mdbx"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Rust bindings for libmdbx."
+documentation = "https://docs.rs/mdbx-sys"
+keywords = ["MDBX", "database", "storage-engine", "bindings", "library"]
+categories = ["database", "external-ffi-bindings"]
+
+[lib]
+name = "mdbx_sys"
+
+[dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1.0"
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
