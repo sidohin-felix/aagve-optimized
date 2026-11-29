@@ -129,11 +129,39 @@ which the source neither serves nor reports verdicts. Agave logs a plugin
 error and carries on, so nothing else would notice, and a store with a hole in
 it answering reads is far worse than one that admits it.
 
-## Not run yet
+## Builds, but has not run
 
-The seam, the source and the wiring all compile, and `solana-runtime` checks
-clean. **No validator binary containing them has been produced yet**, so
-nothing here has executed — neither the observed path nor the served one.
+The seam, the source and the wiring compile; `solana-runtime` checks clean; and
+a patched `agave-validator` now links successfully. The binary is verified to
+contain the seam rather than assumed to:
+
+```text
+$ strings target/release/agave-validator | grep -o 'AGAVE_STATE_STORE_[A-Z_]*' | sort -u
+AGAVE_STATE_STORE_ACTIVE_ACCOUNTS
+AGAVE_STATE_STORE_PATH
+AGAVE_STATE_STORE_RECORD_CAPACITY
+AGAVE_STATE_STORE_REPORT_EVERY
+```
+
+That took clearing the bindgen collision first — see `../../vendor/README.md`.
+
+**Nothing here has executed.** Neither the observed path nor the served one has
+run, so `diverged` is unmeasured and `AGAVE_STATE_STORE_SERVE` has never been
+set. Building is not evidence; the first observed run is.
+
+### Running it
+
+```bash
+# Bootstrap a store from a real snapshot, offline.
+cargo run --release --example scan -p snapshot-reader -- <extracted-snapshot>
+
+# Then boot the validator against it, with serving OFF.
+AGAVE_STATE_STORE_PATH=/data/solana/state-store AGAVE_STATE_STORE_REPORT_EVERY=100000   agave-validator --ledger <ledger> ...
+```
+
+Watch the `state-store source:` lines for `diverged`. Zero across a replay is
+what would justify `AGAVE_STATE_STORE_SERVE=1`; anything else names the
+accounts that differed and which field differed on each.
 
 ## The build blocker: two bindgens, one clang-sys
 
