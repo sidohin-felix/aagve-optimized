@@ -127,6 +127,22 @@ pub struct ValidatorConfig {
     #[serde(default = "default_true")]
     pub no_incremental_snapshots: bool,
 
+    /// `--no-snapshot-fetch`: load the snapshot that is already on disk and
+    /// never look for a newer one on the network.
+    ///
+    /// **Required with the store's authoritative mode**, and this was found the
+    /// hard way. On the first authoritative start the node had a store
+    /// bootstrapped to slot 475287653 and immediately began downloading a
+    /// snapshot for slot 475387677 -- 100,024 slots newer. Authoritative mode
+    /// answers Agave's index generation from the store, so the bank would have
+    /// been reconstructed at one slot against accounts from another: a
+    /// guaranteed verification failure, after 126 GB of download.
+    ///
+    /// The store's checkpoint decides which snapshot the node may boot from.
+    /// Fetching is how that decision gets taken away.
+    #[serde(default)]
+    pub no_snapshot_fetch: bool,
+
     /// `--no-snapshots`: disable **all** snapshot generation.
     ///
     /// Required in the store's authoritative mode, where there is no other
@@ -426,6 +442,7 @@ impl ValidatorConfig {
             (self.no_voting, "--no-voting"),
             (self.private_rpc, "--private-rpc"),
             (self.only_known_rpc, "--only-known-rpc"),
+            (self.no_snapshot_fetch, "--no-snapshot-fetch"),
             (self.no_snapshots, "--no-snapshots"),
             (
                 self.no_incremental_snapshots && !self.no_snapshots,
@@ -606,5 +623,50 @@ mod no_snapshots_tests {
         assert!(args.contains(&"--no-incremental-snapshots".to_string()));
         assert!(args.contains(&"50000".to_string()));
         assert!(!args.contains(&"--no-snapshots".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_fetch_tests {
+    use super::*;
+
+    #[test]
+    fn no_snapshot_fetch_reaches_the_command_line() {
+        let c = ValidatorConfig {
+            no_snapshot_fetch: true,
+            ..ValidatorConfig::default()
+        };
+        assert!(
+            c.to_args(Path::new(".")).contains(&"--no-snapshot-fetch".to_string()),
+            "the flag must actually be emitted"
+        );
+    }
+
+    #[test]
+    fn the_shipped_blockchain3_config_sets_it() {
+        // Authoritative mode fixes which snapshot the node may boot from: the
+        // store's checkpoint. Without this flag the first real start began
+        // downloading a snapshot 100,024 slots newer than the store, which
+        // would have reconstructed the bank at a slot the store knows nothing
+        // about. A config with authoritative mode and snapshot fetching is not
+        // a slow node, it is a node that cannot start.
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../dist/config.blockchain3.json"
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            eprintln!("skipped: no dist/config.blockchain3.json beside this crate");
+            return;
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        let c: ValidatorConfig =
+            serde_json::from_value(parsed["validator"].clone()).expect("valid validator section");
+        let args = c.to_args(Path::new("."));
+        assert!(
+            args.contains(&"--no-snapshot-fetch".to_string()),
+            "the authoritative-mode config must pin the node to its local snapshot"
+        );
+        assert!(args.contains(&"--no-snapshots".to_string()));
+        assert_eq!(c.duplicate_flags(), Vec::<String>::new());
     }
 }

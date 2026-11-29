@@ -739,6 +739,31 @@ fn main() -> ExitCode {
         });
     }
 
+    // Authoritative mode fixes which snapshot the node may boot from: the
+    // store's checkpoint. If Agave is allowed to fetch, it will take a newer
+    // one -- observed on the first real start, a store at slot 475287653 and a
+    // download for 475387677 -- and reconstruct the bank at a slot the store
+    // knows nothing about. The index is answered from the store, so that is a
+    // guaranteed verification failure reached after 126 GB of download.
+    //
+    // Checked here because this is the only place that knows both the mode and
+    // the argv.
+    let authoritative_effective = std::env::var("AGAVE_STATE_STORE_AUTHORITATIVE")
+        .map(|v| v == "1")
+        .unwrap_or(true);
+    if authoritative_effective && !argv.iter().any(|a| a == "--no-snapshot-fetch") {
+        eprintln!(
+            "error: authoritative mode without --no-snapshot-fetch. The node would \
+             look for a snapshot newer than the store's checkpoint, boot a bank at \
+             that slot, and have its accounts answered from a store that stops at an \
+             earlier one. Set \"no_snapshot_fetch\": true in the validator section."
+        );
+        set_phase(&store_path, Phase::Failed, |st| {
+            st.error = Some("authoritative without --no-snapshot-fetch".to_string());
+        });
+        return ExitCode::FAILURE;
+    }
+
     say("run", &format!("exec {}", argv[0]));
     if no_exec {
         say("run", "--no-exec given, stopping here");

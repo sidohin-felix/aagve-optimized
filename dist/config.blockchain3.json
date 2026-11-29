@@ -56,6 +56,7 @@
     "accounts_db_write_cache_limit": "2GB",
     "no_incremental_snapshots": true,
     "no_snapshots": true,
+    "no_snapshot_fetch": true,
     "limit_blockstore_size": 100000000,
     "log_messages_bytes_limit": 1024,
     "replay_transactions_threads": 8,
