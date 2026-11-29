@@ -1,7 +1,7 @@
 From e2f5c06d9674bbef3a8218f53c31fda6bd88aa69 Mon Sep 17 00:00:00 2001
 From: Felix Sidokhine <sidohin.felix@gmail.com>
 Date: Sun, 29 Nov 2026 08:40:11 +0000
-Subject: [PATCH 06/12] accounts-db: install a store source, and let it be the
+Subject: [PATCH 06/13] accounts-db: install a store source, and let it be the
  durable tier
 
 0005 put a seam at tier three but nothing to put in it. This adds the

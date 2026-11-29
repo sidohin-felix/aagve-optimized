@@ -1,7 +1,7 @@
 From 9ebce40f51bde0ebe956ee5efa103f6fc4215f28 Mon Sep 17 00:00:00 2001
 From: Felix Sidokhine <sidohin.felix@gmail.com>
 Date: Sun, 29 Nov 2026 10:28:33 +0000
-Subject: [PATCH 09/12] state-store-source: report what is in effect, not what
+Subject: [PATCH 09/13] state-store-source: report what is in effect, not what
  was requested
 
 The startup line printed config.serve, so a node whose serving had just

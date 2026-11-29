@@ -184,6 +184,14 @@ pub struct ValidatorConfig {
 
     /// `--follower`: skip constructing the TPU. Needs the patch series in
     /// `patches/tier2-follower`; stock Agave will reject it.
+    ///
+    /// This used to be refused alongside `rpc_port`, because the RPC service
+    /// asked for the node's own TPU QUIC address and `--follower` calls
+    /// `node.info.remove_tpu()`. Patch `0013` gives that lookup a fallback, so
+    /// the pair is allowed again -- a follower can serve read RPC and forward
+    /// transactions to leaders, because forwarding is outbound and needs no
+    /// TPU of its own. The guard is gone rather than relaxed: there is no
+    /// longer anything to guard against.
     #[serde(default)]
     pub follower: bool,
 
@@ -254,34 +262,6 @@ impl ValidatorConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
-        // Follower mode and the RPC service are mutually exclusive, and this
-        // was found by a crash loop rather than by reading.
-        //
-        // rpc_service.rs asks for the node's OWN TPU QUIC address, so it can
-        // forward transactions it receives:
-        //
-        //     config.cluster_info.my_contact_info().tpu(Protocol::QUIC)
-        //         .ok_or("Invalid QUIC socket address for TPU")?
-        //
-        // `--follower` skips constructing the TPU, so that address does not
-        // exist and the RPC service cannot start. The validator then exits 1
-        // AFTER rebuilding 181 GB of storages, so each attempt is expensive and
-        // systemd retried it until StartLimitBurst stopped the loop.
-        //
-        // The RPC service only starts when --rpc-port is given, so leaving it
-        // out is the fix. A follower that serves no RPC loses nothing it was
-        // able to do: with the store authoritative, getProgramAccounts is gone
-        // anyway, and the transfer stream is the data path.
-        if self.follower && self.rpc_port.is_some() {
-            return Err(ConfigError::Invalid(
-                "follower mode cannot run the RPC service: rpc_service requires \
-                 the node's own TPU QUIC address, which --follower never creates, \
-                 and the validator exits after rebuilding its storages. Remove \
-                 rpc_port."
-                    .to_string(),
-            ));
-        }
-
         if self.no_snapshots {
             // Only `snapshot_interval_slots` is reported as a contradiction,
             // and the asymmetry is deliberate. It is an Option, so `Some`
@@ -704,44 +684,23 @@ mod follower_rpc_tests {
     use super::*;
 
     #[test]
-    fn follower_mode_with_an_rpc_port_is_refused() {
-        // Observed as a crash loop: the validator rebuilt 181 GB of storages,
-        // reached the RPC service, failed on "Invalid QUIC socket address for
-        // TPU", and exited 1 -- five times before systemd gave up. Cheap to
-        // catch here; expensive to discover there.
-        let c = ValidatorConfig {
-            follower: true,
-            rpc_port: Some(8899),
-            ..ValidatorConfig::default()
-        };
-        let err = c.validate().expect_err("must be refused");
-        assert!(
-            format!("{err}").contains("rpc_port"),
-            "the error should name the field to remove, got: {err}"
-        );
-    }
-
-    #[test]
-    fn follower_without_an_rpc_port_is_fine_and_so_is_rpc_without_follower() {
+    fn follower_mode_may_now_serve_rpc() {
+        // It could not, until the RPC service's TPU-address lookup was given a
+        // fallback. The failure was not subtle -- "Invalid QUIC socket address
+        // for TPU", after a 181 GB storage rebuild, five times -- so the pair
+        // being accepted is worth asserting rather than assuming.
         ValidatorConfig {
             follower: true,
-            rpc_port: None,
+            rpc_port: Some(8899),
+            private_rpc: true,
             ..ValidatorConfig::default()
         }
         .validate()
-        .expect("a follower that serves no RPC is the intended shape");
-
-        ValidatorConfig {
-            follower: false,
-            rpc_port: Some(8899),
-            ..ValidatorConfig::default()
-        }
-        .validate()
-        .expect("a normal node may serve RPC");
+        .expect("a follower serving read RPC is the intended shape now");
     }
 
     #[test]
-    fn the_shipped_blockchain3_config_does_not_ask_for_both() {
+    fn the_shipped_blockchain3_config_starts_and_serves_rpc() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../dist/config.blockchain3.json"
@@ -754,5 +713,15 @@ mod follower_rpc_tests {
         let c: ValidatorConfig =
             serde_json::from_value(parsed["validator"].clone()).expect("valid section");
         c.validate().expect("the shipped config must start");
+        let args = c.to_args(Path::new("."));
+        assert!(
+            args.contains(&"--rpc-port".to_string()),
+            "balances are point lookups and the store can answer them; the \
+             config should expose RPC so something can ask"
+        );
+        assert!(
+            args.contains(&"--private-rpc".to_string()),
+            "bound to localhost: this is for the operator, not the public"
+        );
     }
 }

@@ -1,0 +1,82 @@
+From 265d99e666e00f6033c44dd127bef7c807e6b62c Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 17:07:34 +0000
+Subject: [PATCH 13/13] rpc: a node with no TPU can still serve reads and
+ forward transactions
+
+The RPC service refused to start without the node's own TPU QUIC address,
+and --follower removes it from contact info on purpose, to stop peers
+sending transactions to a node that cannot process them. Both choices are
+right; together they meant a verifying follower could not answer
+getBalance for an account whose data was sitting in its own store.
+
+That address is used in exactly one place: the fallback target when
+gossip has discovered no leaders. Transactions normally go to the TPUs of
+the leaders, over an outbound socket, so a node that receives nothing can
+still send.
+
+It now falls back to a loopback port nothing listens on, with a warning
+naming the consequence. Deliberately loopback: if the no-leaders case
+fires, the transaction is dropped locally rather than sent somewhere real
+by accident.
+
+So a follower can serve point-lookup RPC -- getBalance, getAccountInfo,
+getMultipleAccounts, and a token balance via a client-derived associated
+token account -- answered from the store. The scan-shaped methods
+remain unavailable in authoritative mode, which is the documented trade.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ rpc/src/rpc_service.rs | 32 ++++++++++++++++++++++++++++----
+ 1 file changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/rpc/src/rpc_service.rs b/rpc/src/rpc_service.rs
+index 27627d2..5a8cf63 100644
+--- a/rpc/src/rpc_service.rs
++++ b/rpc/src/rpc_service.rs
+@@ -510,14 +510,38 @@ impl JsonRpcService {
+ 
+         let RpcTpuClientArgs(identity_keypair, tpu_client_socket, client_runtime, cancel) =
+             config.rpc_tpu_client_args;
++        // A node with no TPU can still SEND, so refusing to start RPC over a
++        // missing TPU address costs more than it protects.
++        //
++        // This address is used in exactly one place: as the fallback target
++        // when gossip has discovered no leaders (see
++        // SendTransactionServiceLeaderUpdater::next_leaders). Transactions
++        // normally go to the LEADERS' TPUs over an outbound socket, so a node
++        // that receives nothing can still forward.
++        //
++        // `--follower` calls node.info.remove_tpu() on purpose, to stop peers
++        // sending transactions to a node that cannot process them. That is the
++        // right choice and it made the RPC service refuse to start at all --
++        // after rebuilding 181 GB of storages, so every attempt cost minutes.
++        //
++        // The fallback is deliberately a loopback port nothing listens on: if
++        // the no-leaders case ever fires, the transaction is dropped locally
++        // and never leaves the machine, rather than being sent somewhere real
++        // by accident.
+         let my_tpu_address = config
+             .cluster_info
+             .my_contact_info()
+             .tpu(Protocol::QUIC)
+-            .ok_or(format!(
+-                "Invalid {:?} socket address for TPU",
+-                Protocol::QUIC
+-            ))?;
++            .unwrap_or_else(|| {
++                warn!(
++                    "this node advertises no {:?} TPU address, which is expected in \
++                     follower mode. RPC will serve reads and will forward \
++                     transactions to leaders; if gossip knows no leaders, a \
++                     sendTransaction is dropped locally rather than forwarded.",
++                    Protocol::QUIC
++                );
++                SocketAddr::from(([127, 0, 0, 1], 1))
++            });
+         let leader_updater = create_leader_updater(
+             leader_info,
+             my_tpu_address,
+-- 
+2.43.0
+

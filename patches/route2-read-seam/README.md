@@ -1,6 +1,6 @@
 # The read seam
 
-Eight patches against Agave (applying on top of `../tier2-follower`), putting an
+Nine patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
 
@@ -14,6 +14,7 @@ it be the only thing there.
 | `0010` | a bootstrap in flight is not a bootstrapped store |
 | `0011` | let a fastboot snapshot be requested without exiting, so an unclean shutdown is survivable |
 | `0012` | answer index generation from metadata instead of a 37-minute scan of the store |
+| `0013` | a node with no TPU can still serve read RPC and forward transactions |
 
 ## Why tier three
 

@@ -1,7 +1,7 @@
 From 5c43874135f70fdb3dce3e62bb46904934fa7338 Mon Sep 17 00:00:00 2001
 From: Felix Sidokhine <sidohin.felix@gmail.com>
 Date: Sun, 29 Nov 2026 15:44:22 +0000
-Subject: [PATCH 12/12] state-store-source: answer index generation from
+Subject: [PATCH 12/13] state-store-source: answer index generation from
  metadata, not a 37-minute scan
 
 The bypass worked on the first real authoritative start -- "423416

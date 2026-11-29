@@ -1,14 +1,14 @@
 Deployed set — blockchain3 (/data/solana), 2026-11-29 14:27 UTC
 
 repo commit:  568a8b5
-agave fork:   5c43874   (patch series 0005-0012)
+agave fork:   265d99e   (patch series 0005-0013)
 build tree:   verified byte-identical to the repo before compiling --
               76 .rs/.toml files plus Cargo.lock, compared by sha256
 
-  agave-validator   05e9dae53db347a586da8b6f64ba60310f8315f5e245dfe9235cc390df36ddcf
+  agave-validator   30d75a1376170fcce1983b4fa8db61cf6d99bb549b517fa32730f746fd55402b
   follower-up       9a105876999815a0bbede4b8a1dec149e87619d3e7330f205fc005d04f2e0edd
   store-bootstrap   60907d4b463a96f3df20bfc9022e7313fa600220d15e49be5eb8473aa40aae71
-  follower-args     346c900d166a8511c867251cd9cd537958452b556168c935bc2f78b4ab084016
+  follower-args     c8379ccde1dbbc1c9df8eca5f34ba83d304b84d59d19deb4f53eca500624f2cf
   zmq-xfer-sub      a49d8abb4e146251ebdc37f6653012db92a5c82b4c7cddb35f773045f70f0839
   libzmq_transfers  4f8c3857a8ad42dcab580cda30d18abaca69cd5db88d4ec74d2e9f2ec24bf743
 
@@ -53,14 +53,31 @@ capture
   capped at 100 MB. Running detached; a ZMQ SUB socket reconnects on its own,
   so it survives the validator restarting.
 
-no RPC service, deliberately
-  rpc_port is absent from config.json, which is what disables the RPC service.
-  It is not a preference: rpc_service.rs asks for the node's own TPU QUIC
-  address so it can forward transactions, --follower never constructs a TPU, and
-  the validator therefore exits 1 -- after rebuilding 181 GB of storages, so
-  every attempt was minutes long and systemd retried until StartLimitBurst
-  stopped it. follower-config now refuses the combination outright.
+RPC on 127.0.0.1:8899 (--private-rpc), and what it can answer
+  Patch 0013 gives the RPC service's TPU-address lookup a fallback, so a
+  follower can serve RPC. Before it, rpc_service.rs refused to start without
+  the node's own TPU QUIC address and --follower removes that address on
+  purpose -- so a node could not report a balance for an account sitting in
+  its own store.
 
-  The node loses nothing it could actually do: with the store authoritative
-  getProgramAccounts is gone regardless, and the ZMQ transfer stream is the
-  data path.
+  WORKS (point lookups, answered from the store):
+    getBalance, getAccountInfo, getMultipleAccounts, getBlockHeight, getSlot
+    a token balance -- derive the associated token account client-side from
+    owner+mint, then getAccountInfo/getTokenAccountBalance on that address
+
+  DOES NOT WORK in authoritative mode (needs the index we removed):
+    getProgramAccounts, getTokenAccountsByOwner, getLargestAccounts
+
+  sendTransaction forwards to the LEADERS' TPUs over an outbound socket, so it
+  works without this node having a TPU. The one gap: if gossip has discovered
+  no leaders, the fallback target is a loopback port nothing listens on and the
+  transaction is dropped locally -- chosen over sending it somewhere real by
+  accident. Watch for the warning naming that.
+
+verified on the running node
+  getAccountInfo on the USDC mint returned fully parsed SPL token data -- a
+  point lookup answered from MDBX by a validator with no accounts index.
+  getSlot returns 475287653, the store checkpoint.
+  getHealth returns "Node is unhealthy", which is correct: nothing has replayed
+  yet, so every answer is as of the bootstrap slot and nothing newer. Treat
+  getHealth as the gate before trusting a balance.
