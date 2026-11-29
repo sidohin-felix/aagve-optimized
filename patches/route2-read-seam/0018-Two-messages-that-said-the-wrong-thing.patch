@@ -1,0 +1,59 @@
+From 89e90f28478fe5c3769c63909d07986b32dccc90 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 20:40:40 +0000
+Subject: [PATCH] Two messages that said the wrong thing
+
+Both are output-only, and both were mine.
+
+`snapshot_controller()` is shared by the exit path and
+`requestFastbootSnapshot`, and its warning named the exit path: "shutting down
+without taking snapshot". With a five-minute fastboot timer running, a node
+that was starting up perfectly well and shutting down not at all wrote that
+into its log every five minutes. It now says what is true for either caller.
+
+The unavailable-controller error had literal runs of spaces in it, from a
+multi-line string written without continuations. It reached operators looking
+like "the validator may still be                  starting up".
+---
+ validator/src/admin_rpc_service.rs | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/validator/src/admin_rpc_service.rs b/validator/src/admin_rpc_service.rs
+index 201a1ae..f3b39e6 100644
+--- a/validator/src/admin_rpc_service.rs
++++ b/validator/src/admin_rpc_service.rs
+@@ -83,8 +83,18 @@ impl AdminRpcRequestMetadata {
+     fn snapshot_controller(&self) -> Option<Arc<SnapshotController>> {
+         self.with_post_init(|post_init| Ok(post_init.snapshot_controller.clone()))
+             .map_err(|_| {
+-                // The error from with_post_init is not relevant, as it is meant for RPC callers
+-                warn!("snapshot_controller unavailable, shutting down without taking snapshot");
++                // The error from with_post_init is not relevant, as it is meant for RPC callers.
++                //
++                // Said without naming a caller, because this helper serves
++                // both the exit path and `requestFastbootSnapshot`. It used to
++                // say "shutting down without taking snapshot", which a
++                // five-minute timer then wrote into the log every five minutes
++                // on a node that was starting up perfectly well and shutting
++                // down not at all.
++                warn!(
++                    "snapshot_controller unavailable, so no snapshot was taken; the \
++                     validator is most likely still starting up"
++                );
+             })
+             .ok()
+     }
+@@ -384,7 +394,9 @@ impl AdminRpc for AdminRpcImpl {
+             // configuration problem while a node was simply 45 minutes into
+             // building an index.
+             None => Err(jsonrpc_core::Error::invalid_params(
+-                "snapshot controller unavailable: the validator may still be                  starting up, in which case retry; otherwise snapshots are not                  configured on this node",
++                "snapshot controller unavailable: the validator may still be \
++                 starting up, in which case retry; otherwise snapshots are \
++                 not configured on this node",
+             )),
+         }
+     }
+-- 
+2.43.0
+
