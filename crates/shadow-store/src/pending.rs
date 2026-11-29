@@ -25,8 +25,8 @@
 //! too early.
 
 use {
-    colored_index::AccountRecord,
-    std::collections::{BTreeMap, btree_map::Entry},
+    colored_index::{AccountRecord, Pubkey},
+    std::collections::{BTreeMap, HashMap, btree_map::Entry},
 };
 
 /// A bank, identified the way Agave identifies one.
@@ -46,6 +46,12 @@ pub struct Pending {
     /// below a root is a range scan rather than a search.
     batches: BTreeMap<BankKey, Vec<AccountRecord>>,
     records: usize,
+    /// How many buffered writes exist per pubkey.
+    ///
+    /// Kept so a read can ask "is my value for this account known-stale?" in
+    /// constant time. Without it the read verifier would have to scan every
+    /// batch, on the transaction load path.
+    held: HashMap<Pubkey, u32>,
 }
 
 impl Pending {
@@ -80,6 +86,7 @@ impl Pending {
                 limit,
             });
         }
+        *self.held.entry(record.key).or_insert(0) += 1;
         match self.batches.entry((slot, bank_id)) {
             Entry::Occupied(mut e) => e.get_mut().push(record),
             Entry::Vacant(e) => {
@@ -94,7 +101,25 @@ impl Pending {
     pub fn take(&mut self, slot: u64, bank_id: u64) -> Option<Vec<AccountRecord>> {
         let batch = self.batches.remove(&(slot, bank_id))?;
         self.records = self.records.saturating_sub(batch.len());
+        self.release(&batch);
         Some(batch)
+    }
+
+    /// Whether a buffered write exists for `key`, meaning the store's own
+    /// value for it is known to be behind the processing tip.
+    pub fn holds(&self, key: &Pubkey) -> bool {
+        self.held.contains_key(key)
+    }
+
+    fn release(&mut self, batch: &[AccountRecord]) {
+        for record in batch {
+            if let Some(n) = self.held.get_mut(&record.key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.held.remove(&record.key);
+                }
+            }
+        }
     }
 
     /// Drop a bank's writes, because it died.
@@ -102,6 +127,7 @@ impl Pending {
         match self.batches.remove(&(slot, bank_id)) {
             Some(batch) => {
                 self.records = self.records.saturating_sub(batch.len());
+                self.release(&batch);
                 batch.len()
             }
             None => 0,
@@ -124,6 +150,7 @@ impl Pending {
             if let Some(batch) = self.batches.remove(&key) {
                 dropped += batch.len();
                 self.records = self.records.saturating_sub(batch.len());
+                self.release(&batch);
             }
         }
         dropped
@@ -134,6 +161,7 @@ impl Pending {
     pub fn clear(&mut self) -> usize {
         let dropped = self.records;
         self.batches.clear();
+        self.held.clear();
         self.records = 0;
         dropped
     }
@@ -203,6 +231,34 @@ mod tests {
             "a bank that never roots must not be allowed to exhaust memory"
         );
         assert_eq!(pending.records(), 2);
+    }
+
+    #[test]
+    fn a_held_pubkey_is_known_stale_until_its_write_lands() {
+        let mut pending = Pending::new();
+        let key: Pubkey = [1u8; 32];
+        assert!(!pending.holds(&key));
+        pending.buffer(10, 1, record(1), 100).unwrap();
+        assert!(pending.holds(&key), "a buffered write makes it stale");
+
+        // The same account written again in a later slot: still held after the
+        // first lands, because the second has not.
+        pending.buffer(11, 1, record(1), 100).unwrap();
+        pending.take(10, 1).expect("slot 10 rooted");
+        assert!(pending.holds(&key), "slot 11's write is still pending");
+        pending.take(11, 1).expect("slot 11 rooted");
+        assert!(!pending.holds(&key), "now it is current");
+    }
+
+    #[test]
+    fn dropping_and_pruning_release_their_pubkeys() {
+        let mut pending = Pending::new();
+        pending.buffer(10, 1, record(1), 100).unwrap();
+        pending.buffer(12, 1, record(2), 100).unwrap();
+        pending.drop_bank(10, 1);
+        assert!(!pending.holds(&[1u8; 32]));
+        pending.prune_through(12);
+        assert!(!pending.holds(&[2u8; 32]));
     }
 
     #[test]

@@ -20,6 +20,7 @@ accounts-index rework is worth it.
 | [config/follower-tier1.sh](config/follower-tier1.sh) | Runs `agave-validator` with the flags `config.json` describes |
 | [scripts/make_fixtures.py](scripts/make_fixtures.py) | Pulls test fixtures from real mainnet blocks |
 | [patches/tier2-follower](patches/tier2-follower) | The Tier 2 `--follower` patch series for Agave |
+| [patches/route2-read-seam](patches/route2-read-seam) | The Agave patch putting a second accounts store on the load path, and why equality is not the test |
 | [docs/tier2-follower-notes.md](docs/tier2-follower-notes.md) | What that patch does, and which Tier 2 items turned out to be wrong |
 | [crates/colored-index](crates/colored-index) | 8-byte-per-entry colored-pointer index over the in-RAM active set |
 | [crates/mdbx-bench](crates/mdbx-bench) | Measures MDBX page structure and write amplification |

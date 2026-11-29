@@ -68,8 +68,10 @@ use {
 };
 
 mod pending;
+mod read_source;
 mod report;
 pub use pending::{BufferFull, Pending};
+pub use read_source::{LoadedAccount, ReadStats, ReadVerdict, ReadVerifier};
 pub use report::{Report, Verdict};
 
 /// How a borrowed Geyser account becomes a stored record.
