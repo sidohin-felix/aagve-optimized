@@ -262,3 +262,135 @@ fn the_bootstrap_scan_reproduces_the_validators_recorded_hash() {
     sorted.sort_unstable();
     assert_eq!(votes, &sorted, "Agave documents these as sorted");
 }
+
+/// The bucketed loader must reach byte-identical state to the sorted one.
+///
+/// It exists for speed, so the only thing that makes it acceptable is that it
+/// changes nothing about the result. Checked against a real validator's
+/// snapshot, and against that validator's own recorded hash, so "identical"
+/// is anchored to something external rather than to our other implementation.
+#[test]
+fn bucketed_and_sorted_loads_agree_on_the_real_snapshot() {
+    use snapshot_reader::bucketed::load_bucketed;
+
+    let (slot, expected) = slot_and_hash_from_name(&archive_path());
+    let dir = tempfile::tempdir().expect("tempdir");
+    unpack(dir.path());
+
+    let cfg = || StoreConfig {
+        active_accounts: 4096,
+        record_capacity: 8192,
+        ..StoreConfig::default()
+    };
+
+    // The sorted path, as the reference.
+    let sorted_dir = tempfile::tempdir().expect("tempdir");
+    let mut sorted = StateStore::open(sorted_dir.path(), cfg()).expect("open");
+    let sorted_report = Loader::new()
+        .load_sorted_in_memory(&mut sorted, dir.path())
+        .expect("sorted load");
+
+    // The bucketed path. A small bucket count so several buckets are actually
+    // used on a 349-account fixture.
+    let bucket_dir = tempfile::tempdir().expect("tempdir");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut bucketed = StateStore::open(bucket_dir.path(), cfg()).expect("open");
+    let report = load_bucketed(&mut bucketed, dir.path(), work.path(), 16).expect("bucketed load");
+
+    assert_eq!(report.load.records, sorted_report.records, "same records read");
+    assert_eq!(report.load.files, sorted_report.files, "same files read");
+    assert_eq!(report.load.highest_slot, slot);
+    assert!(report.buckets_used > 1, "the test should exercise several buckets");
+
+    // The two independent things that must match.
+    assert_eq!(
+        bucketed.lt_hash_checksum().to_string(),
+        sorted.lt_hash_checksum().to_string(),
+        "the two loaders disagree about the state they produced"
+    );
+    assert_eq!(
+        bucketed.lt_hash_checksum().to_string(),
+        expected,
+        "and it must still be the validator's own hash"
+    );
+    assert_eq!(
+        bucketed.checkpoint().unwrap().map(|c| c.slot),
+        Some(slot),
+        "checkpoint must be the highest slot, so replay resumes correctly"
+    );
+
+    // Bucket files are temporary and must not be left behind.
+    let leftover = std::fs::read_dir(work.path()).unwrap().count();
+    assert_eq!(leftover, 0, "bucket files should be consumed as they are read");
+
+    println!(
+        "buckets used {}, largest {}, duplicates dropped {}",
+        report.buckets_used, report.largest_bucket, report.duplicates
+    );
+}
+
+/// Latest slot must win, and the bucket a record lands in must not depend on
+/// its slot — otherwise two versions of one account could end up in different
+/// buckets and both survive.
+#[test]
+fn bucketed_keeps_the_newest_version_of_a_duplicated_account() {
+    use {
+        colored_index::AccountRecord,
+        snapshot_reader::bucketed::load_bucketed,
+    };
+
+    fn key_of(n: u64) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[0] = (n % 251) as u8;
+        k[1] = (n / 251) as u8;
+        k[8..16].copy_from_slice(&n.to_le_bytes());
+        k
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let accounts = dir.path().join("accounts");
+    std::fs::create_dir_all(&accounts).unwrap();
+
+    // Same 50 pubkeys in three files at rising slots, with rising lamports.
+    for (i, slot) in [10u64, 20, 30].iter().enumerate() {
+        let mut bytes = Vec::new();
+        for n in 0..50u64 {
+            let mut rec = vec![0u8; 136];
+            rec[8..16].copy_from_slice(&0u64.to_le_bytes());
+            rec[16..48].copy_from_slice(&key_of(n));
+            // lamports encode which file wrote them
+            rec[48..56].copy_from_slice(&(1_000 + (i as u64) * 100 + n).to_le_bytes());
+            rec[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::write(accounts.join(format!("{slot}.0")), &bytes).unwrap();
+    }
+
+    let store_dir = tempfile::tempdir().expect("tempdir");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut store = StateStore::open(
+        store_dir.path(),
+        StoreConfig {
+            active_accounts: 1024,
+            record_capacity: 2048,
+            ..StoreConfig::default()
+        },
+    )
+    .expect("open");
+
+    let report = load_bucketed(&mut store, dir.path(), work.path(), 64).expect("load");
+    assert_eq!(report.load.records, 150, "all three copies were read");
+    assert_eq!(report.duplicates, 100, "two older copies per key were dropped");
+
+    // Slot 30 wrote lamports 1_200 + n.
+    for n in 0..50u64 {
+        let got = store.get(&key_of(n)).unwrap().unwrap();
+        assert_eq!(
+            got.lamports,
+            1_200 + n,
+            "key {n} kept the wrong version; slot 30 should win"
+        );
+        assert_eq!(got.slot, 30);
+    }
+    let _ = AccountRecord::empty([0u8; 32], 0);
+}

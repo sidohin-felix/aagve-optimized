@@ -42,6 +42,9 @@ struct Args {
     active_accounts: usize,
     record_capacity: usize,
     streaming: bool,
+    bucketed: bool,
+    buckets: usize,
+    work: Option<PathBuf>,
     expect_hash: Option<String>,
     flush_every: usize,
 }
@@ -60,9 +63,18 @@ store-bootstrap --snapshot <dir> --store <dir> [options]
                             full table sweeps -- so a larger batch means far
                             fewer sweeps over a long load. Must stay inside
                             --record-capacity. Default 1000000.
+  --bucketed                RECOMMENDED for mainnet. Two passes: scatter
+                            records into bucket files by the leading bits of
+                            the pubkey, then sort each bucket and append. Keeps
+                            MDBX appending into filling pages, so the rate does
+                            not decay -- measured falling 3.6x in an hour on
+                            --streaming. Peak RAM is about total/buckets.
+  --buckets <n>             Power of two, default 256. Peak memory is roughly
+                            the account data divided by this.
+  --work <dir>              Where bucket files go. Default: alongside the store.
   --streaming               Load in slot order without sorting in memory.
-                            Slower per record but bounded RAM; use for a
-                            mainnet snapshot that will not fit.
+                            Bounded RAM, but the insert rate DECAYS as the
+                            B-tree grows. Prefer --bucketed.
   --expect-hash <checksum>  Fail unless the resulting lattice hash equals this.
                             A snapshot archive's filename carries it:
                             snapshot-<slot>-<CHECKSUM>.tar.zst
@@ -75,6 +87,9 @@ fn parse() -> Result<Args, String> {
     let mut active_accounts = 8_388_608usize;
     let mut record_capacity = None;
     let mut streaming = false;
+    let mut bucketed = false;
+    let mut buckets = snapshot_reader::bucketed::DEFAULT_BUCKETS;
+    let mut work = None;
     let mut expect_hash = None;
     let mut flush_every = 1_000_000usize;
 
@@ -101,6 +116,13 @@ fn parse() -> Result<Args, String> {
                     .parse()
                     .map_err(|e| format!("--flush-every: {e}"))?
             }
+            "--bucketed" => bucketed = true,
+            "--buckets" => {
+                buckets = value("--buckets")?
+                    .parse()
+                    .map_err(|e| format!("--buckets: {e}"))?
+            }
+            "--work" => work = Some(PathBuf::from(value("--work")?)),
             "--streaming" => streaming = true,
             "--expect-hash" => expect_hash = Some(value("--expect-hash")?),
             "-h" | "--help" => return Err("help".to_string()),
@@ -113,6 +135,9 @@ fn parse() -> Result<Args, String> {
         record_capacity: record_capacity.unwrap_or(active_accounts.saturating_mul(2)),
         active_accounts,
         streaming,
+        bucketed,
+        buckets,
+        work,
         expect_hash,
         flush_every,
     })
@@ -199,7 +224,13 @@ fn main() -> ExitCode {
         args.snapshot,
         args.active_accounts,
         args.record_capacity,
-        if args.streaming { "streaming" } else { "sorted" },
+        if args.bucketed {
+            "bucketed"
+        } else if args.streaming {
+            "streaming"
+        } else {
+            "sorted"
+        },
     );
     println!("  flushing every {} records", args.flush_every);
 
@@ -231,7 +262,31 @@ fn main() -> ExitCode {
 
     let loader = Loader::new().flush_every(args.flush_every);
     let start = Instant::now();
-    let report = if args.streaming {
+    let report = if args.bucketed {
+        if !args.buckets.is_power_of_two() || !(2..=65536).contains(&args.buckets) {
+            eprintln!("error: --buckets must be a power of two in 2..=65536");
+            return ExitCode::from(2);
+        }
+        let work = args
+            .work
+            .clone()
+            .unwrap_or_else(|| args.store.join("bootstrap-buckets"));
+        println!("  bucketing into {:?} across {} buckets", work, args.buckets);
+        snapshot_reader::bucketed::load_bucketed(
+            &mut store,
+            &args.snapshot,
+            &work,
+            args.buckets,
+        )
+        .map(|r| {
+            println!(
+                "  buckets used {}, largest {} records, {} older duplicates dropped",
+                r.buckets_used, r.largest_bucket, r.duplicates
+            );
+            let _ = std::fs::remove_dir_all(&work);
+            r.load
+        })
+    } else if args.streaming {
         loader.load(&mut store, &args.snapshot)
     } else {
         loader.load_sorted_in_memory(&mut store, &args.snapshot)

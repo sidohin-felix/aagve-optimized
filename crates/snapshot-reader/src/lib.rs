@@ -40,6 +40,7 @@
 //! pubkeys alone would not fit in RAM.
 
 pub mod appendvec;
+pub mod bucketed;
 pub mod scan;
 
 use {
