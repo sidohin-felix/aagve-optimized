@@ -87,6 +87,11 @@ mod state {
         pub store_hash: Option<String>,
         pub records: Option<u64>,
         pub checkpoint_slot: Option<u64>,
+        /// MDBX's high-water mark: what the file actually occupies.
+        pub store_high_water_bytes: Option<u64>,
+        /// Free pages inside that mark, which later writes will take up.
+        /// Climbing steadily is the signal that matters.
+        pub store_reusable_bytes: Option<u64>,
         pub error: Option<String>,
     }
 
@@ -116,6 +121,12 @@ mod state {
             }
             if let Some(v) = self.checkpoint_slot {
                 let _ = writeln!(out, "checkpoint_slot={v}");
+            }
+            if let Some(v) = self.store_high_water_bytes {
+                let _ = writeln!(out, "store_high_water_bytes={v}");
+            }
+            if let Some(v) = self.store_reusable_bytes {
+                let _ = writeln!(out, "store_reusable_bytes={v}");
             }
             if let Some(v) = &self.error {
                 // One line, so the format survives a multi-line error.
@@ -338,8 +349,25 @@ fn main() -> ExitCode {
         Ok(store) => match store.checkpoint() {
             Ok(Some(c)) if !store_path.join(IN_PROGRESS).exists() => {
                 say("store", &format!("already bootstrapped to slot {}", c.slot));
+                // Free with the store already open. Reporting it here rather
+                // than from `--status` is deliberate: asking what state the
+                // flow is in must not open anything.
+                let space = store.space().ok();
+                if let Some(sp) = &space {
+                    say(
+                        "store",
+                        &format!(
+                            "file {:.1} GB, of which {:.1} GB reusable ({:.1}%)",
+                            sp.high_water_bytes as f64 / 1e9,
+                            sp.reusable_bytes as f64 / 1e9,
+                            sp.reusable_fraction() * 100.0
+                        ),
+                    );
+                }
                 set_phase(&store_path, Phase::Verified, |st| {
                     st.checkpoint_slot = Some(c.slot);
+                    st.store_high_water_bytes = space.as_ref().map(|s| s.high_water_bytes);
+                    st.store_reusable_bytes = space.as_ref().map(|s| s.reusable_bytes);
                 });
                 true
             }
@@ -609,11 +637,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         say("bootstrap", "hash matches the archive filename");
+        let space = store.space().ok();
+        if let Some(sp) = &space {
+            say(
+                "bootstrap",
+                &format!(
+                    "file {:.1} GB, of which {:.1} GB reusable ({:.1}%)",
+                    sp.high_water_bytes as f64 / 1e9,
+                    sp.reusable_bytes as f64 / 1e9,
+                    sp.reusable_fraction() * 100.0
+                ),
+            );
+        }
         set_phase(&store_path, Phase::Verified, |st| {
             st.archive_slot = Some(archive.slot);
             st.archive_checksum = Some(archive.checksum.clone());
             st.store_hash = Some(got.clone());
             st.records = Some(report.records as u64);
+            st.store_high_water_bytes = space.as_ref().map(|s| s.high_water_bytes);
+            st.store_reusable_bytes = space.as_ref().map(|s| s.reusable_bytes);
         });
         if let Err(e) = std::fs::remove_file(store_path.join(IN_PROGRESS)) {
             eprintln!(
