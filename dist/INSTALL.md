@@ -15,6 +15,7 @@ does and does not prove, read `README.md`.
 | `bin/agave-validator` | Agave 5.0.0-alpha.1 **patched** with `--follower` and the state-store seam. Release build. |
 | `lib/libshadow_store.so` | The Geyser plugin: the same store, reached without patching Agave. Exports `_create_plugin`. MDBX is linked statically — no libmdbx package needed. |
 | `bin/follower-args` | Turns `config.json` into the `agave-validator` command line. `run.sh` execs what it prints, so no flag list lives in a script. |
+| `bin/store-bootstrap` | Loads an extracted snapshot into the state-store. **Required before authoritative mode**: the source refuses to serve or be the durable tier from a store with no checkpoint. Not to be confused with measuring a snapshot, which loads nothing. |
 | `config.json` | **The** config. Every tool reads it; none takes flags. |
 | `state-store.env` | Which of the three seam states the node runs in. The only file to edit to change state. |
 | `solana-follower.service` | The systemd unit. Descriptor limits and a clean shutdown through the admin socket. |

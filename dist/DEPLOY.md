@@ -128,6 +128,41 @@ same store and no Agave changes, tracked a live validator through 102 slots and
 this seam inside `accounts-db`. Expect the first run to find something, and
 treat `diverged > 0` as information rather than as failure.
 
+## Bootstrapping the store, for state 3
+
+Authoritative mode answers Agave's startup index generation from the store, so
+the store must already hold the state. There is a tool for it, and it is the
+only thing that puts state in:
+
+```bash
+sudo systemctl stop solana
+```
+
+Agave untars its snapshot into `accounts/` as `<slot>.<id>` storage files, and
+`store-bootstrap` reads that directory directly — so there is no need to
+extract the archive a second time:
+
+```bash
+sudo /data/solana/bin/store-bootstrap \
+  --snapshot /data/solana/accounts \
+  --store /data/solana/state-store \
+  --active-accounts 8388608 \
+  --streaming
+```
+
+`--streaming` is not optional at mainnet size: the sorted path holds every
+account in memory at once. The streaming path reads storage files in ascending
+slot order and lets later writes override earlier ones, which is what makes
+the newest version of a duplicated pubkey win.
+
+Pass `--expect-hash <CHECKSUM>` — the checksum in a snapshot archive's
+filename — to have the result verified rather than reported. It refuses to load
+into a store that already has a checkpoint, because loading twice would
+overwrite records replay had advanced past, which corrupts silently.
+
+Then start again. The log should say `store is bootstrapped to slot N` and
+`serving=true authoritative=true`.
+
 ## Changing state
 
 Edit `/data/solana/state-store.env`, then:
