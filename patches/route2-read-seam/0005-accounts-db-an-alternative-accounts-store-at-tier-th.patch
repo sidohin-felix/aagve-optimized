@@ -1,0 +1,278 @@
+From bcad21c7db5aae8c41b54ecc6372d6df35959cca Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 06:36:58 +0000
+Subject: [PATCH] accounts-db: an alternative accounts store at tier three of
+ the load path
+
+Route 2 replaces accounts-db's durable tier with a different store. This is
+the seam that store is read through, and where it sits is the whole design.
+
+AccountsDb::load is three tiers: the write cache, which holds unrooted slots
+and answers per-fork by walking ancestors; the read cache; and the accounts
+index plus the storage files. A replacement belongs at the third and only the
+third.
+
+That placement earns three things. Forks stay Agave's problem, because tier one
+keeps answering per-fork, so replay of unrooted slots reads its own writes
+above the seam -- which a store holding only rooted state could not do and now
+does not have to. The index stops being consulted on the read path when a
+source serves, and tier three is its only read-path consumer, which is where
+the 100+ GB at mainnet scale lives. And the slot comes from here: tier three
+answers (account, slot) from the index's slot list, and callers use it.
+
+Verifying and serving are exclusive per read, because they cannot both happen
+-- comparing needs the authoritative answer and serving means not computing
+one. With is_serving false the index and storage answer and observe() is handed
+that answer. With it true, serve() answers and the index is not touched.
+
+The index lookup is no longer early-returned with `?`: a missing entry is an
+answer a source has to be shown, since inventing an account is as wrong as
+losing one.
+
+One precondition is stated rather than assumed. Tier three is
+ancestor-filtered, so a source holding one version per account substitutes
+faithfully only while storage holds nothing unrooted. That is normally true
+because the write cache flushes on root, and it is exactly what observing
+measures: a source that disagrees here is reporting that the precondition does
+not hold.
+
+In a normal validator the field is None and the load path pays one null check.
+---
+ accounts-db/src/accounts_db.rs           | 85 +++++++++++++++++++-----
+ accounts-db/src/lib.rs                   |  1 +
+ accounts-db/src/shadow_account_source.rs | 79 ++++++++++++++++++++++
+ 3 files changed, 149 insertions(+), 16 deletions(-)
+ create mode 100644 accounts-db/src/shadow_account_source.rs
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 75cdf7b..a286411 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -53,6 +53,7 @@ use {
+         },
+         accounts_scan::{ScanConfig, ScanError, ScanGuard, ScanResult, ScanTracker},
+         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
++        shadow_account_source::ShadowAccountSource,
+         active_stats::{ActiveStatItem, ActiveStats},
+         ancestors::Ancestors,
+         append_vec::{self, AppendVec},
+@@ -758,6 +759,10 @@ pub struct AccountsDb {
+     /// GeyserPlugin accounts update notifier
+     accounts_update_notifier: Option<AccountsUpdateNotifier>,
+ 
++    /// An optional second accounts store, consulted on every load. See
++    /// `crate::shadow_account_source`. None in a normal validator.
++    shadow_account_source: Option<Arc<dyn ShadowAccountSource>>,
++
+     pub(crate) active_stats: ActiveStats,
+ 
+     /// debug feature to scan every storage and verify the index matches
+@@ -887,6 +892,7 @@ impl AccountsDb {
+             account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
+             shrink_ratio: accounts_db_config.shrink_ratio,
+             accounts_update_notifier,
++            shadow_account_source: None,
+             read_only_accounts_cache: ReadOnlyAccountsCache::new(
+                 read_cache_size.0,
+                 read_cache_size.1,
+@@ -2639,6 +2645,18 @@ impl AccountsDb {
+         }
+     }
+ 
++    /// Install a second accounts store, to be consulted on every load.
++    ///
++    /// Takes `&mut self` so it can only happen before the db is shared, which
++    /// keeps the load path free of synchronisation for it.
++    pub fn set_shadow_account_source(&mut self, source: Arc<dyn ShadowAccountSource>) {
++        self.shadow_account_source = Some(source);
++    }
++
++    pub fn has_shadow_account_source(&self) -> bool {
++        self.shadow_account_source.is_some()
++    }
++
+     /// note this returns None for accounts with zero lamports
+     pub fn load(
+         &self,
+@@ -2694,30 +2712,65 @@ impl AccountsDb {
+             return should_load_account.then_some((account, slot));
+         }
+ 
++        // Tier three: the index and the storage files. An alternative accounts
++        // store replaces exactly this tier -- see `crate::shadow_account_source`
++        // for why here and not in `load`, which would compare a rooted-only
++        // store against the two caches above and could not serve a read without
++        // answering unrooted reads out of rooted state.
++        //
++        // A source that is serving is asked first, so the index is not
++        // consulted at all. That is where the memory saving comes from: tier
++        // three is the index's only read-path consumer.
++        if let Some(shadow) = self.shadow_account_source.as_ref()
++            && shadow.is_serving()
++        {
++            let served = shadow.serve(pubkey);
++            if let Some((account, slot)) = served.as_ref()
++                && populate_read_cache == PopulateReadCache::True
++                && !account.is_zero_lamport()
++            {
++                self.store_in_read_cache_if_newest(pubkey, *slot, account);
++            }
++            return served;
++        }
++
+         // Get the storage under the index entry's lock: storages are removed only after the index
+-        // stops referring to them, so it is present
+-        let (slot, mut account_accessor) =
+-            self.accounts_index
+-                .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
+-                    (
+-                        slot_list_item.slot(),
+-                        self.get_account_accessor(slot_list_item),
+-                    )
+-                })?;
+-        self.load_account_stats
+-            .num_loaded_from_index_storage
+-            .fetch_add(1, Ordering::Relaxed);
++        // stops referring to them, so it is present.
++        //
++        // Not `?`: a missing index entry is an answer a shadow source has to be
++        // shown, because inventing an account is as wrong as losing one.
++        let from_storage = self
++            .accounts_index
++            .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
++                (
++                    slot_list_item.slot(),
++                    self.get_account_accessor(slot_list_item),
++                )
++            })
++            .and_then(|(slot, mut account_accessor)| {
++                self.load_account_stats
++                    .num_loaded_from_index_storage
++                    .fetch_add(1, Ordering::Relaxed);
++                account_accessor
++                    .get_account_shared_data_if(load_filter.as_ref())
++                    .map(|account| (account, slot))
++            });
+ 
+-        let maybe_account = account_accessor.get_account_shared_data_if(load_filter.as_ref());
++        if let Some(shadow) = self.shadow_account_source.as_ref() {
++            shadow.observe(
++                pubkey,
++                from_storage.as_ref().map(|(account, slot)| (account, *slot)),
++            );
++        }
+ 
+         // Skip zero lamport accounts; a cached one would still be returned after clean removes it
+-        if let Some(ref account) = maybe_account
++        if let Some((account, slot)) = from_storage.as_ref()
+             && populate_read_cache == PopulateReadCache::True
+             && !account.is_zero_lamport()
+         {
+-            self.store_in_read_cache_if_newest(pubkey, slot, account);
++            self.store_in_read_cache_if_newest(pubkey, *slot, account);
+         }
+-        maybe_account.map(|account| (account, slot))
++        from_storage
+     }
+ 
+     /// Stores `account` in the read cache if `slot` is the newest version of `pubkey` in the
+diff --git a/accounts-db/src/lib.rs b/accounts-db/src/lib.rs
+index e1f43a2..d5454e1 100644
+--- a/accounts-db/src/lib.rs
++++ b/accounts-db/src/lib.rs
+@@ -14,6 +14,7 @@ pub mod accounts_hash;
+ pub mod accounts_index;
+ pub mod accounts_scan;
+ pub mod accounts_update_notifier_interface;
++pub mod shadow_account_source;
+ mod active_stats;
+ pub mod ancestors;
+ mod ancient_append_vecs;
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+new file mode 100644
+index 0000000..4f11d01
+--- /dev/null
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -0,0 +1,79 @@
++//! An alternative accounts store, wired in below Agave's caches.
++//!
++//! This is the seam a replacement for `accounts-db`'s durable tier is read
++//! through. It sits at **tier three** of [`AccountsDb::load`], and that
++//! placement is the whole design:
++//!
++//! | tier | what it is | fork-aware? |
++//! | --- | --- | --- |
++//! | 1 | the write cache, `load_latest(pubkey, ancestors)` — unrooted slots | **yes** |
++//! | 2 | the read cache — newest-in-storage | by an ancestor check |
++//! | 3 | the accounts index and the storage files — the durable state | no |
++//!
++//! Replacing only tier three means:
++//!
++//! * **Forks stay Agave's problem.** Tier 1 keeps answering per-fork, so
++//!   replay of unrooted slots reads its own writes above this seam. A store
++//!   that holds only rooted state could not do that and does not have to.
++//! * **The index stops being consulted on the read path.** Tier 3 is its only
++//!   read-path consumer, and that index is what costs 100+ GB at mainnet
++//!   scale, so this is where a replacement earns its keep.
++//! * **The slot comes from here.** Tier 3 answers `(account, slot)` with the
++//!   slot from the index's slot list, and callers use it — address lookup
++//!   table deactivation among them. A source that serves reads has to know
++//!   when each account was last written.
++//!
++//! # Verify, then serve
++//!
++//! The two modes are deliberately exclusive per read, because they cannot both
++//! happen: comparing needs the authoritative answer, and serving means not
++//! computing one.
++//!
++//! * [`ShadowAccountSource::is_serving`] false — the index and storage answer,
++//!   and [`ShadowAccountSource::observe`] is handed that answer so the source
++//!   can check itself against it. Nothing changes for the validator.
++//! * [`ShadowAccountSource::is_serving`] true — [`ShadowAccountSource::serve`]
++//!   answers and **the index is not touched at all**. That is the point, and
++//!   also why it should only be switched on once observing has been clean for
++//!   a long time.
++//!
++//! # The precondition serving relies on
++//!
++//! Tier 3 is ancestor-filtered: it finds the newest *stored* version visible
++//! from `ancestors`. A source holding one version per account — the newest
++//! rooted one — substitutes faithfully only while storage holds nothing
++//! unrooted. That is normally true, because the write cache flushes on root,
++//! but it is a precondition rather than a guarantee. It is also exactly what
++//! observing measures: a source that disagrees here is telling you the
++//! precondition does not hold.
++
++use {solana_account::AccountSharedData, solana_clock::Slot, solana_pubkey::Pubkey};
++
++/// A replacement for the durable tier of the accounts store.
++pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
++    /// Whether this source is answering reads rather than checking itself.
++    ///
++    /// Checked before the index is consulted, so a source that says yes costs
++    /// the index nothing. A source may change its mind — returning false after
++    /// losing a write, for instance, when answering would be worse than not
++    /// having been asked.
++    fn is_serving(&self) -> bool {
++        false
++    }
++    /// Answer a read instead of the index and the storage files.
++    ///
++    /// Only called when [`ShadowAccountSource::is_serving`] is true. `None`
++    /// means the account does not exist, which is an answer the runtime acts
++    /// on — not a fallback to the index.
++    fn serve(&self, _pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
++        None
++    }
++
++    /// Compare this source's own answer against what the index and storage
++    /// returned, `None` included: an account that does not exist is an answer,
++    /// and a store that invents one is as wrong as one that loses one.
++    ///
++    /// Must not panic and must not block for long — this is the transaction
++    /// load path.
++    fn observe(&self, _pubkey: &Pubkey, _authoritative: Option<(&AccountSharedData, Slot)>) {}
++}
+-- 
+2.43.0
+

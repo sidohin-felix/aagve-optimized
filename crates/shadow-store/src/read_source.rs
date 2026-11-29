@@ -13,11 +13,18 @@
 //! # Why equality is the wrong test
 //!
 //! The shadow store holds the **rooted frontier** — writes are applied only
-//! when their slot roots, which is the whole point of [`crate::pending`]. But
-//! `AccountsDb::load` answers from the **processing tip**, which runs roughly
-//! 32 slots ahead. So for any account written in those slots the two *must*
-//! differ, and a plain equality check would report a flood of disagreements
-//! that are all correct behaviour.
+//! when their slot roots, which is the whole point of [`crate::pending`].
+//!
+//! The seam in the fork sits at tier three of `AccountsDb::load`, below both
+//! caches, so the answer handed over comes from the index and the storage
+//! files rather than from the processing tip. That removes most of the skew: an
+//! earlier version of the seam hooked `load` itself and compared against state
+//! up to ~32 slots ahead, so *every* recently written account differed and the
+//! signal drowned.
+//!
+//! Some skew remains, because the two can be briefly out of step — a write that
+//! has rooted and reached storage but that the plugin has not applied yet, or
+//! the reverse. So equality is still not the test.
 //!
 //! The distinction that makes the check meaningful is whether the plugin is
 //! still holding a write for that account:

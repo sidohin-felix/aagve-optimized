@@ -166,11 +166,25 @@ a store written by the previous build rather than misreading its records. It is
 deliberately **not** part of the accounts lattice hash, because Agave does not
 hash it — so adding it changed no hash, which the real-snapshot test confirms.
 
-The read seam already in the fork (`patches/route2-read-seam`) hooks
-`AccountsDb::load`, the whole path. That is the right place to *verify* against
-all three tiers. It is the wrong place to *serve* from, because serving there
-would answer unrooted reads from rooted state. Serving belongs at tier 3, below
-both caches.
+The read seam in the fork (`patches/route2-read-seam`) now sits at tier three,
+below both caches. It first hooked `AccountsDb::load`, the whole path — the
+right place to *verify* against all three tiers, and the wrong place to *serve*
+from, because serving there answers unrooted reads out of rooted state. Moving
+it also improved the comparison: the answer handed over now comes from storage
+rather than from state up to ~32 slots ahead, so disagreements that were
+unavoidable skew are gone.
+
+Verifying and serving are exclusive per read, because they cannot both happen:
+comparing needs the authoritative answer and serving means not computing one.
+With `is_serving()` false the index and storage answer and `observe()` checks
+against it; with it true, `serve()` answers and **the index is not consulted** —
+which is where the memory saving comes from, since tier three is the index's
+only read-path consumer.
+
+One precondition, stated rather than assumed: tier three is ancestor-filtered,
+so a source holding one version per account substitutes faithfully only while
+storage holds nothing unrooted. Normally true, because the write cache flushes
+on root — and it is exactly what observing measures.
 
 ## First milestone, if route 2 is taken
 
