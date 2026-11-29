@@ -4,8 +4,27 @@ Documentation=file:/data/solana/INSTALL.md
 After=network-online.target
 Wants=network-online.target
 
+# follower-up is the whole flow in one process: it bootstraps, verifies the
+# hash and then execs the validator in place. So systemd is the only
+# supervisor -- there is no watcher script, and nothing greps another
+# process's stdout for "RC=0". An exit code is the interface.
+#
+# A bootstrap that fails for a permanent reason (a corrupt archive, a hash that
+# will never match) would otherwise be retried forever at RestartSec intervals.
+# These bounds stop that after five attempts in an hour, leaving the unit failed
+# and the reason in <store>/follower-up.state.
+#
+# In [Unit], not [Service]: systemd moved both directives in v230 and ignores
+# them where they used to live, which would have made the bound silently absent.
+StartLimitBurst=5
+StartLimitIntervalSec=3600
+
 [Service]
 Type=simple
+# A dedicated user is least privilege and the right default, but it has to
+# EXIST: blockchain3 has no `solana` user and runs this as root, so installing
+# this file there unchanged would fail to start. Create the user, or change
+# these two lines to match the host.
 User=solana
 Group=solana
 
@@ -56,17 +75,6 @@ TimeoutStopSec=300
 Restart=on-failure
 RestartSec=30
 
-# follower-up is the whole flow in one process: it bootstraps, verifies the
-# hash and then execs the validator in place. So systemd is the only
-# supervisor -- there is no watcher script, and nothing greps another
-# process's stdout for "RC=0". An exit code is the interface.
-#
-# A bootstrap that fails for a permanent reason (a corrupt archive, a hash
-# that will never match) would otherwise be retried forever at RestartSec
-# intervals. These bounds stop that after five attempts in an hour, leaving
-# the unit failed and the reason in <store>/follower-up.state.
-StartLimitBurst=5
-StartLimitIntervalSec=3600
 
 # Agave writes its own log to validator.log via --log, so the journal only
 # carries the startup banner and anything escaping to stderr.

@@ -21,8 +21,17 @@ change entirely -- so every binary on this box lacked it, including one I had
 just said carried it. Piecemeal deployment is how a set drifts out of agreement
 with itself. All four above came from one verified tree in one pass.
 
+deliberate divergence from dist/solana-follower.service:
+  User=root, not User=solana. There is no `solana` user on this box, so
+  installing the template unchanged would fail to start. The template keeps the
+  least-privilege default and now says so; this host overrides it.
+
 systemd:
   solana.service          ExecStart=follower-up config.json   (the whole flow,
                           one process; systemd is the only supervisor)
   solana-fastboot.timer   every 5 min; ExecCondition skips it while the node is
                           down, so a firing then is a no-op not a failure
+  StartLimitBurst=5 / StartLimitIntervalSec=3600, in [Unit] -- systemd moved
+  both directives in v230 and ignores them in [Service], where I first put
+  them, which would have left the bound silently absent. Verified in effect:
+  `systemctl show solana -p StartLimitBurst` reports 5.
