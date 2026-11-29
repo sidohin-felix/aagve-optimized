@@ -1,0 +1,131 @@
+From 73ca2c41ef797d8ea00fe8376c2b7d44baead184 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 20:36:23 +0000
+Subject: [PATCH] Generating snapshots with no interval is not a contradiction
+
+`is_snapshot_config_valid` treated "generating snapshots" as "generating
+archives on an interval":
+
+    if !snapshot_config.should_generate_snapshots() { return true; }
+    let SnapshotInterval::Slots(full) = config.full_snapshot_archive_interval
+    else {
+        // if we *are* generating snapshots, then the full snapshot interval
+        // cannot be disabled
+        return false;
+    };
+
+So LoadAndGenerate with disabled intervals was refused -- which means
+`SnapshotConfig::new_generate_snapshots_externally()`, a constructor that
+exists for exactly that mode, produced a config this validator would not start
+on. With --snapshots-on-request-only the node died in 1.5 seconds on "snapshot
+intervals are incompatible", which names the wrong thing: the intervals were
+not incompatible with each other, they were absent.
+
+Disabled intervals are now valid when generating -- that is "generate only when
+asked". An incremental interval with no full interval to anchor it stays
+invalid, because an incremental snapshot is defined relative to a full one, and
+that is the only case the check should have been rejecting.
+
+The test asserts all three: the on-request-only config is valid, the orphan
+incremental is not, and the cases that already worked still do. It is built
+from new_generate_snapshots_externally() rather than spelling out the fields,
+so it stays honest if that constructor changes.
+---
+ Cargo.lock            |  2 ++
+ core/src/validator.rs | 55 +++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3abed07..59c2847 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -457,6 +457,7 @@ dependencies = [
+  "solana-accounts-db",
+  "solana-clock",
+  "solana-pubkey 4.4.0",
++ "solana-sdk-ids",
+  "state-store",
+ ]
+ 
+@@ -12138,6 +12139,7 @@ name = "state-store"
+ version = "0.1.0"
+ dependencies = [
+  "accounts-lt-hash",
++ "bs58",
+  "colored-index",
+  "libmdbx",
+  "thiserror 2.0.21",
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index abf76cc..3beb72d 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -3125,8 +3125,19 @@ pub fn is_snapshot_config_valid(snapshot_config: &SnapshotConfig) -> bool {
+     let SnapshotInterval::Slots(full_snapshot_interval_slots) =
+         snapshot_config.full_snapshot_archive_interval
+     else {
+-        // if we *are* generating snapshots, then the full snapshot interval cannot be disabled
+-        return false;
++        // Generating with no interval is not a contradiction: it is "generate
++        // only when asked", which is exactly what
++        // `SnapshotConfig::new_generate_snapshots_externally()` describes and
++        // what `--snapshots-on-request-only` selects. Rejecting it meant that
++        // constructor produced a config the validator refused to start on.
++        //
++        // What would be wrong is an incremental interval with no full interval
++        // to anchor it, since an incremental snapshot is defined relative to a
++        // full one. So that, and only that, is still invalid here.
++        return matches!(
++            snapshot_config.incremental_snapshot_archive_interval,
++            SnapshotInterval::Disabled
++        );
+     };
+ 
+     match snapshot_config.incremental_snapshot_archive_interval {
+@@ -3720,4 +3731,44 @@ mod tests {
+             ..SnapshotConfig::new_load_only()
+         }));
+     }
++
++    /// Generating snapshots with no interval is "generate only when asked",
++    /// not a contradiction.
++    ///
++    /// This check used to reject it, which made
++    /// `SnapshotConfig::new_generate_snapshots_externally()` -- a constructor
++    /// that exists for exactly that mode -- produce a config the validator
++    /// refused to start on. The node died in 1.5 seconds with "snapshot
++    /// intervals are incompatible", which names the wrong thing: the intervals
++    /// were not incompatible with each other, they were absent.
++    #[test]
++    fn generating_without_an_interval_is_valid() {
++        let on_request_only = SnapshotConfig::new_generate_snapshots_externally();
++        assert!(on_request_only.should_generate_snapshots());
++        assert!(
++            is_snapshot_config_valid(&on_request_only),
++            "generate-on-request-only must be a valid configuration"
++        );
++
++        // An incremental interval with no full interval to anchor it is still
++        // wrong: an incremental snapshot is defined relative to a full one.
++        // Built from the on-request-only config so `usage` and the disabled
++        // full interval come from the constructor rather than being spelled
++        // out, which also keeps this honest if that constructor changes.
++        let orphan_incremental = SnapshotConfig {
++            incremental_snapshot_archive_interval: SnapshotInterval::Slots(
++                std::num::NonZeroU64::new(100).unwrap(),
++            ),
++            ..SnapshotConfig::new_generate_snapshots_externally()
++        };
++        assert!(
++            !is_snapshot_config_valid(&orphan_incremental),
++            "an incremental interval with no full interval has nothing to anchor it"
++        );
++
++        // And the cases that already worked keep working.
++        assert!(is_snapshot_config_valid(&SnapshotConfig::new_load_only()));
++        assert!(is_snapshot_config_valid(&SnapshotConfig::new_disabled()));
++        assert!(is_snapshot_config_valid(&SnapshotConfig::default()));
++    }
+ }
+-- 
+2.43.0
+
