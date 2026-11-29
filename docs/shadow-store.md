@@ -80,9 +80,30 @@ Agave loaded its snapshot, streamed all 349 accounts to the plugin through
 validator had recorded for that slot. Through the real plugin path, in a live
 process.
 
-Note `replay_accounts=0`: that result confirms the **bootstrap**, not live
-tracking. The verdict lands at the end of startup, before replay has written
-anything.
+And again after live replay, once writes wait for their slot to root:
+
+```text
+slot=5204 verdict=match ours=27W4243781Pys… theirs=27W4243781Pys… replay_accounts=0
+slot=5306 verdict=match ours=5Yq3LGZGSwj66… theirs=5Yq3LGZGSwj66… replay_accounts=932
+```
+
+The first is the bootstrap. The second is the one that matters: 102 slots
+later, after 932 account writes tracked through live replay, the store agreed
+with the snapshot the validator wrote at slot 5306 — a hash neither side had
+seen when the run began. Two comparisons, two matches, no mismatches and
+nothing untrusted.
+
+So the loop closes: bootstrap from Agave's snapshot load, track writes through
+the rooted frontier, and agree with the validator's own published hash at a
+slot chosen by the validator.
+
+One number worth noting rather than hiding: the store was 33 MB for roughly
+3 MB of account data. That is MDBX holding freed pages from about a hundred
+small commits — one flush per rooted slot, each only a handful of writes. At
+mainnet's ~1,086 writes per slot the per-commit overhead amortises over two
+orders of magnitude more data, so this is a small-scale artefact rather than a
+measurement, but it has not been measured at scale and should not be assumed
+away.
 
 ## Writes wait for their slot to root
 
@@ -168,6 +189,11 @@ plain deployment mistake: the `.so` had been built from a copy of the tree made
 before the archive-comparison code was written.)
 
 ## What it does not do
+
+**Run at mainnet scale.** Everything above is a single-node development
+cluster: 349 accounts, a few hundred writes per comparison. Nothing here has
+been exercised against mainnet's account population, and the RAM tier sizing,
+the pending-buffer limit and the flush cadence are all guesses until it has.
 
 **Compare at every slot.** The plugin interface carries no per-slot accounts
 lattice hash, so comparison happens where Agave publishes one: at a snapshot.
