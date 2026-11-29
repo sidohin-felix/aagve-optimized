@@ -1,9 +1,9 @@
-built: Sun Nov 29 09:06:15 AM UTC 2026
+built: Sun Nov 29 09:07:22 AM UTC 2026
 host: Ubuntu 24.04.3 LTS
 
 provenance
   agave fork:  e2f5c06 accounts-db: install a store source, and let it be the durable tier
-  this repo:   9a905f5
+  this repo:   0b65191
   build tree:  ~/shadow-run, verified identical to the repo's crates/
                and vendor/ by per-file sha256 before building
 
