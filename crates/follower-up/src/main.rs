@@ -174,16 +174,28 @@ struct Archive {
     checksum: String,
 }
 
-/// The newest bank snapshot slot in the ledger, if any.
+/// Bank snapshots live in `<snapshots dir>/snapshots/<slot>/`.
 ///
-/// Bank snapshots are what fastboot loads, and they live under the ledger
-/// directory as one numerically-named directory per slot -- not under the
-/// snapshot archives directory, which holds `.tar.zst` archives. Returning
-/// `None` covers "no ledger configured", "no such directory" and "no bank
-/// snapshots in it" alike, because all three mean the same thing to the
-/// caller: there is nothing here to boot a bank from.
-fn newest_bank_snapshot_slot(ledger: Option<&str>) -> Option<u64> {
-    let dir = Path::new(ledger?).join("snapshot");
+/// Agave calls this `BANK_SNAPSHOTS_DIR` and hangs it off `--snapshots` (the
+/// ledger directory when that is not given), so the path doubles the word:
+/// `/data/solana/snapshots/snapshots/475287705`. Easy to get wrong -- the
+/// first version of this looked under `<ledger>/snapshot`, which exists on no
+/// node.
+const BANK_SNAPSHOTS_DIR: &str = "snapshots";
+
+/// The newest bank snapshot slot, if any.
+///
+/// A bank snapshot is what fastboot loads: the serialized bank without an
+/// archive. It is the only thing that can put a bank back at the slot an
+/// authoritative store has reached.
+///
+/// `None` covers "nothing configured", "no such directory" and "no bank
+/// snapshots in it" alike, because all three mean the same to the caller:
+/// there is nothing here to boot a bank from. A non-numeric entry is skipped
+/// rather than fatal -- Agave leaves `tmp-snapshot-archive-*` directories in
+/// there, and a check that panics on one is worse than no check.
+fn newest_bank_snapshot_slot(snapshots_dir: Option<&Path>) -> Option<u64> {
+    let dir = snapshots_dir?.join(BANK_SNAPSHOTS_DIR);
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u64>().ok())
@@ -780,6 +792,29 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Say so at the start, not at the next restart.
+    //
+    // The refusal below fires when the damage is already done -- the store has
+    // moved past every bank and the only way back is a rebuild. This is the
+    // same condition caught one run earlier, while it is still free to fix: an
+    // authoritative node that writes no bank snapshots is building towards
+    // being unrestartable, and the first flush is the point of no return.
+    //
+    // A warning rather than a refusal, because this start is fine. It is the
+    // *next* one that will not be.
+    if authoritative_effective
+        && !argv.iter().any(|a| a == "--snapshots-on-request-only")
+    {
+        let how = if argv.iter().any(|a| a == "--no-snapshots") {
+            "no_snapshots leaves Agave in SnapshotUsage::LoadOnly, which refuses even a              snapshot asked for explicitly"
+        } else {
+            "no snapshot generation is configured"
+        };
+        eprintln!(
+            "warning: this node will not be restartable. In authoritative mode the store is              the durable tier and moves forward on every flush, but the bank's capitalization,              lattice hash and blockhash queue come only from a snapshot -- and {how}. From the              first flush onwards the two describe different moments, and the only way back is              to re-bootstrap the store from an archive. Set \"snapshots_on_request_only\":              true in the validator section instead, and have something ask for a bank snapshot              periodically."
+        );
+    }
+
     // The mirror of the check above, and the one that was missing.
     //
     // In authoritative mode the store *is* the durable tier, so it moves
@@ -814,16 +849,28 @@ fn main() -> ExitCode {
             .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
             .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
         let archive_slot = archives_dir.as_deref().and_then(newest_archive).map(|a| a.slot);
+        // Agave hangs the bank snapshots directory off `--snapshots`, falling
+        // back to the ledger. Not off `shadow.snapshot_archives_dir`, which is
+        // this flow's own setting for where the *archives* are.
+        let bank_snapshots_parent = doc
+            .validator
+            .snapshots
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| doc.validator.ledger.as_ref().map(PathBuf::from));
         if let (Some(checkpoint), Some(archive_slot)) = (checkpoint, archive_slot)
             && checkpoint > archive_slot
-            && newest_bank_snapshot_slot(doc.validator.ledger.as_deref())
-                .is_none_or(|bank_slot| bank_slot < checkpoint)
+            && newest_bank_snapshot_slot(bank_snapshots_parent.as_deref())
+                .is_none_or(|bank_slot| bank_slot != checkpoint)
         {
             eprintln!(
                 "error: the store has moved past every bank this node can boot. Its \
                  checkpoint is slot {checkpoint}; the newest snapshot archive is slot \
-                 {archive_slot}, and the ledger holds no bank snapshot at slot \
-                 {checkpoint} or later. Agave would rebuild the bank at \
+                 {archive_slot}, and there is no bank snapshot at slot {checkpoint}. \
+                 It has to be that slot exactly: a bank carries the capitalization and \
+                 lattice hash of one moment, and the store holds the accounts of one \
+                 moment, so a bank from any other slot disagrees with it in one \
+                 direction or the other. Agave would rebuild the bank at \
                  {archive_slot}, take the accounts index from the store at \
                  {checkpoint}, and refuse to start on a capitalization mismatch.\n\
                  \n\
@@ -858,39 +905,38 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// The subtlety worth pinning: bank snapshots are numerically-named
-    /// directories under `<ledger>/snapshot`, not archives under the snapshot
-    /// archives directory, and the three ways of having none have to be
-    /// indistinguishable to the caller.
+    /// The layout worth pinning, because the first version of this looked
+    /// under `<ledger>/snapshot` and would have passed every node as having no
+    /// bank snapshot: they live in `<snapshots dir>/snapshots/<slot>/`.
     #[test]
-    fn the_newest_bank_snapshot_is_found_under_the_ledger() {
-        assert_eq!(newest_bank_snapshot_slot(None), None, "no ledger configured");
+    fn the_newest_bank_snapshot_is_found_beside_the_archives() {
+        assert_eq!(newest_bank_snapshot_slot(None), None, "nothing configured");
 
         let dir = std::env::temp_dir().join(format!("follower-up-bank-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.to_str().unwrap();
 
         assert_eq!(
-            newest_bank_snapshot_slot(Some(ledger)),
+            newest_bank_snapshot_slot(Some(&dir)),
             None,
-            "a ledger with no snapshot directory has no bank to boot from"
+            "a snapshots directory with no bank snapshots directory has no bank"
         );
 
-        std::fs::create_dir_all(dir.join("snapshot")).unwrap();
+        let banks = dir.join(BANK_SNAPSHOTS_DIR);
+        std::fs::create_dir_all(&banks).unwrap();
         assert_eq!(
-            newest_bank_snapshot_slot(Some(ledger)),
+            newest_bank_snapshot_slot(Some(&dir)),
             None,
-            "an empty snapshot directory is the same answer"
+            "an empty bank snapshots directory is the same answer"
         );
 
         for slot in ["475287653", "475287705", "475287690"] {
-            std::fs::create_dir_all(dir.join("snapshot").join(slot)).unwrap();
+            std::fs::create_dir_all(banks.join(slot)).unwrap();
         }
-        // A stray non-numeric entry must not break the scan: the ledger holds
-        // other things, and a diagnostic that panics on one is worthless.
-        std::fs::create_dir_all(dir.join("snapshot").join("tmp-bank")).unwrap();
-        assert_eq!(newest_bank_snapshot_slot(Some(ledger)), Some(475287705));
+        // Agave leaves these behind; a check that panics on one is worse than
+        // no check. Observed on the real box.
+        std::fs::create_dir_all(banks.join("tmp-snapshot-archive-UT0ymr")).unwrap();
+        assert_eq!(newest_bank_snapshot_slot(Some(&dir)), Some(475287705));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

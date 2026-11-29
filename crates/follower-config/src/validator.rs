@@ -162,6 +162,26 @@ pub struct ValidatorConfig {
     #[serde(default)]
     pub no_snapshots: bool,
 
+    /// Write bank snapshots only when asked for over the admin socket, never
+    /// on an interval, and no archives at all.
+    ///
+    /// This is what an authoritative node needs instead of `no_snapshots`.
+    /// `no_snapshots` leaves Agave in `SnapshotUsage::LoadOnly`, which gates
+    /// *every* snapshot, an explicitly requested one included -- so the store
+    /// advances on each flush while the bank's capitalization, lattice hash
+    /// and blockhash queue stay at the slot the node started from. From the
+    /// first flush onwards the two describe different moments and the node
+    /// cannot be restarted: Agave refuses with a bare "capitalization
+    /// mismatch". Seen with a store at slot 475287705 and the only archive at
+    /// 475287653, recoverable then only by a 74-minute rebuild.
+    ///
+    /// This keeps the generation path open without putting any snapshot work
+    /// on a timer, so `agave-validator fastboot-snapshot` can produce a bank
+    /// to restart from. Archive generation stays off, which is the point:
+    /// archives need storage files and an authoritative node writes none.
+    #[serde(default)]
+    pub snapshots_on_request_only: bool,
+
     /// Full-snapshot interval, in slots. Named `snapshot_interval_slots`
     /// because that is the flag Agave reads when incrementals are disabled.
     pub snapshot_interval_slots: Option<u64>,
@@ -288,6 +308,25 @@ impl ValidatorConfig {
                     conflicting.join(" and "),
                 )));
             }
+        }
+        if self.no_snapshots && self.snapshots_on_request_only {
+            return Err(ConfigError::Invalid(
+                "no_snapshots and snapshots_on_request_only both turn interval snapshot \
+                 generation off and Agave declares them as conflicting, but they differ on \
+                 the thing that matters: no_snapshots also refuses a snapshot asked for \
+                 explicitly, so a node whose accounts live in an alternative store can never \
+                 write a bank to restart from. Keep snapshots_on_request_only for such a \
+                 node and drop no_snapshots."
+                    .to_string(),
+            ));
+        }
+        if self.snapshots_on_request_only && self.snapshot_interval_slots.is_some() {
+            return Err(ConfigError::Invalid(
+                "snapshots_on_request_only means no snapshot is written on an interval, so \
+                 snapshot_interval_slots cannot take effect. Remove it rather than leaving a \
+                 setting that does nothing."
+                    .to_string(),
+            ));
         }
         let dupes = self.duplicate_flags();
         if !dupes.is_empty() {
@@ -416,7 +455,7 @@ impl ValidatorConfig {
         opt(
             "--snapshot-interval-slots",
             self.snapshot_interval_slots
-                .filter(|_| !self.no_snapshots)
+                .filter(|_| !self.no_snapshots && !self.snapshots_on_request_only)
                 .map(|v| v.to_string()),
         );
         opt(
@@ -453,7 +492,13 @@ impl ValidatorConfig {
             (self.no_snapshot_fetch, "--no-snapshot-fetch"),
             (self.no_snapshots, "--no-snapshots"),
             (
-                self.no_incremental_snapshots && !self.no_snapshots,
+                self.snapshots_on_request_only,
+                "--snapshots-on-request-only",
+            ),
+            (
+                self.no_incremental_snapshots
+                    && !self.no_snapshots
+                    && !self.snapshots_on_request_only,
                 "--no-incremental-snapshots",
             ),
             (self.follower, "--follower"),
@@ -632,6 +677,61 @@ mod no_snapshots_tests {
         assert!(args.contains(&"50000".to_string()));
         assert!(!args.contains(&"--no-snapshots".to_string()));
     }
+    #[test]
+    fn the_two_snapshot_switches_cannot_both_be_set() {
+        let v = ValidatorConfig {
+            no_snapshots: true,
+            snapshots_on_request_only: true,
+            ..ValidatorConfig::default()
+        };
+        let err = v.validate().expect_err("both set must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("snapshots_on_request_only"),
+            "the error has to name the one to keep, got: {msg}"
+        );
+    }
+
+    /// The flag exists so an authoritative node can still write a bank to
+    /// restart from, so it has to actually reach the command line -- and it
+    /// must not drag along the two flags Agave declares as conflicting with it.
+    #[test]
+    fn on_request_only_reaches_the_command_line_alone() {
+        let v = ValidatorConfig {
+            snapshots_on_request_only: true,
+            no_incremental_snapshots: true,
+            ..ValidatorConfig::default()
+        };
+        v.validate().expect("valid on its own");
+        let args = v.to_args(Path::new("."));
+        assert!(
+            args.iter().any(|a| a == "--snapshots-on-request-only"),
+            "the flag must be emitted: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--no-snapshots"),
+            "must not also pass --no-snapshots: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--no-incremental-snapshots"),
+            "Agave declares that one as conflicting: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--snapshot-interval-slots"),
+            "no interval under on-request-only: {args:?}"
+        );
+    }
+
+    #[test]
+    fn an_interval_alongside_on_request_only_is_refused() {
+        let v = ValidatorConfig {
+            snapshots_on_request_only: true,
+            snapshot_interval_slots: Some(100),
+            ..ValidatorConfig::default()
+        };
+        v.validate().expect_err("an interval that cannot take effect is refused");
+    }
+
 }
 
 #[cfg(test)]
@@ -674,7 +774,20 @@ mod snapshot_fetch_tests {
             args.contains(&"--no-snapshot-fetch".to_string()),
             "the authoritative-mode config must pin the node to its local snapshot"
         );
-        assert!(args.contains(&"--no-snapshots".to_string()));
+        // Not --no-snapshots: that one leaves Agave in SnapshotUsage::LoadOnly,
+        // which refuses even an explicitly requested snapshot, so the store
+        // advances on every flush while the bank stays at the slot the node
+        // started from and the node becomes unrestartable. The authoritative
+        // config has to keep the generation path open without putting any
+        // snapshot on a timer.
+        assert!(
+            args.contains(&"--snapshots-on-request-only".to_string()),
+            "an authoritative node needs a bank it can restart from: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--no-snapshots".to_string()),
+            "--no-snapshots would make the node unrestartable: {args:?}"
+        );
         assert_eq!(c.duplicate_flags(), Vec::<String>::new());
     }
 }

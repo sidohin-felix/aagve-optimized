@@ -1,0 +1,465 @@
+From 6633248846fe2dbc55a6ddd301fbcf8cd7b28ae3 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 19:14:03 +0000
+Subject: [PATCH] Give an authoritative node a bank it can restart from
+
+In authoritative mode the store is the durable tier, so it advances on every
+flush, while the bank's capitalization, lattice hash and blockhash queue come
+only from a snapshot. Nothing was writing one, so from the first flush onwards
+the two described different moments and the node could not be started at all:
+
+    capitalization mismatch: expected: 638407310879519670,
+                            calculated: 638407349506301848
+
+Measured with a store at slot 475287705 and the only archive at 475287653. The
+message names neither side, and the only recovery was re-bootstrapping the
+store from the archive -- 74 minutes.
+
+A stock node does not have this problem: its append-vecs run ahead of the last
+bank snapshot too, but the snapshot records exactly which storages belong to it
+and the newer ones are ignored on load. This store is one collapsed view keyed
+by pubkey and cannot be rolled back, so running ahead is not recoverable. It
+has to not happen.
+
+Three parts, because any one alone still leaves the pair out of step.
+
+1. --snapshots-on-request-only. The reason no snapshot was written is one line
+   upstream of every mechanism involved: --no-snapshots sets both archive
+   intervals to Disabled, which lands on SnapshotUsage::LoadOnly, which makes
+   should_generate_snapshots() false -- and that gate stops every snapshot,
+   including one asked for over the admin socket. So requestFastbootSnapshot
+   returned, the timer fired, and nothing was ever written; the symptom was a
+   request that timed out, which reads like a slow node rather than a disabled
+   feature. SnapshotConfig::new_generate_snapshots_externally() already
+   described the mode that fixes it and nothing on the command line could ask
+   for it. Archive generation stays off: archives read accounts out of
+   append-vecs and an authoritative node writes none.
+
+2. ShadowAccountSource::settle_through(slot), called in
+   handle_snapshot_request between the forced write-cache flush and the bank's
+   serialization -- the one moment both halves can be pinned to the same slot.
+   The seam settles there and nowhere else. It used to settle each slot as the
+   next one's first write arrived, which is exactly how the store reached
+   475287705 while the bank sat at 475287653. Holding costs RAM between
+   snapshots and costs a crash the writes since the last one, which is what a
+   snapshot interval has always cost. AGAVE_STATE_STORE_SETTLE_BUDGET (default
+   4,000,000 dirty records) bounds the memory if snapshots stop arriving, and
+   says in the log that no bank describes the slot it settled at.
+
+   A source that cannot settle returns false and
+   SnapshotError::ShadowSourceNotSettled aborts the snapshot, rather than
+   writing one that describes a moment the store cannot answer for. A bad pair
+   only fails on the next restart, which is the worst moment to find out.
+
+3. The bank snapshots directory is <--snapshots>/snapshots/<slot>/, not the
+   ledger -- the ledger only when --snapshots is absent. Recorded here because
+   two earlier attempts at this looked under the ledger and would have found no
+   bank snapshot on any node.
+---
+ accounts-db/src/accounts_db.rs                |  10 ++
+ accounts-db/src/shadow_account_source.rs      |  18 ++
+ runtime/src/accounts_background_service.rs    |  23 +++
+ snapshots/src/error.rs                        |   7 +
+ state-store-source/src/lib.rs                 | 168 +++++++++++++++++-
+ .../src/commands/run/args/snapshot_config.rs  |  45 ++++-
+ 6 files changed, 267 insertions(+), 4 deletions(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 3c882fc..be174f7 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -2653,6 +2653,16 @@ impl AccountsDb {
+         self.shadow_account_source = Some(source);
+     }
+ 
++    /// Ask an alternative store to make its durable state cover `slot`.
++    ///
++    /// `true` when there is no such store, because then nothing has to be
++    /// settled and the caller has nothing to worry about.
++    pub fn settle_shadow_account_source_through(&self, slot: Slot) -> bool {
++        self.shadow_account_source
++            .as_ref()
++            .is_none_or(|shadow| shadow.settle_through(slot))
++    }
++
+     pub fn has_shadow_account_source(&self) -> bool {
+         self.shadow_account_source.is_some()
+     }
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+index baaf08b..8b94759 100644
+--- a/accounts-db/src/shadow_account_source.rs
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -159,6 +159,24 @@ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+     /// The source is expected to have the state already: in authoritative mode
+     /// the storage files are not the truth, so this is answered from whatever
+     /// the source bootstrapped from.
++    /// Commit everything written for slots up to and including `slot`.
++    ///
++    /// Called when a bank snapshot is about to be taken, which is the one
++    /// moment the two halves of a node's state have to agree on a slot. A bank
++    /// carries the capitalization, lattice hash and blockhash queue of one
++    /// moment; a store holds the accounts of one moment. Restarting needs them
++    /// to be the same moment, and nothing else in the design makes that true:
++    /// a source is free to commit lazily, and the one in this repo does -- it
++    /// settles a slot when the *next* slot's first write arrives, so at any
++    /// instant its durable state is a slot or more behind the root.
++    ///
++    /// Returning false means the source could not settle and its durable state
++    /// does not cover `slot`. The snapshot would then describe a moment the
++    /// store cannot answer for, so the caller must not treat it as usable.
++    fn settle_through(&self, _slot: Slot) -> bool {
++        true
++    }
++
+     fn index_generation_info(&self, _owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
+         None
+     }
+diff --git a/runtime/src/accounts_background_service.rs b/runtime/src/accounts_background_service.rs
+index 44953ec..4e00cf3 100644
+--- a/runtime/src/accounts_background_service.rs
++++ b/runtime/src/accounts_background_service.rs
+@@ -274,6 +274,29 @@ impl SnapshotRequestHandler {
+                     .fetch_max_flush_root()
+                     .expect("Roots have been flushed")
+         );
++        // The forced flush above has handed every account for every root up to
++        // this slot to an alternative accounts store, if one is installed, but
++        // such a store is free to commit lazily -- so its durable state can
++        // still be a slot or more behind the bank about to be serialized. Settle
++        // it here, between the flush and the serialization, so the snapshot and
++        // the store describe the same moment. Without this the pair is unusable
++        // on restart and Agave rejects it with a bare "capitalization
++        // mismatch", naming neither side.
++        if !snapshot_root_bank
++            .rc
++            .accounts
++            .accounts_db
++            .settle_shadow_account_source_through(snapshot_root_bank.slot())
++        {
++            error!(
++                "the alternative accounts store could not settle at slot {}, so a snapshot \
++                 taken here would describe a moment it cannot answer for. Not taking one.",
++                snapshot_root_bank.slot()
++            );
++            return Err(SnapshotError::ShadowSourceNotSettled(
++                snapshot_root_bank.slot(),
++            ));
++        }
+         flush_accounts_cache_time.stop();
+ 
+         let mut clean_time = Measure::start("clean_time");
+diff --git a/snapshots/src/error.rs b/snapshots/src/error.rs
+index 3f87cf2..7316dca 100644
+--- a/snapshots/src/error.rs
++++ b/snapshots/src/error.rs
+@@ -15,6 +15,13 @@ pub enum SnapshotError {
+     #[error("I/O error: {0}")]
+     Io(#[from] io::Error),
+ 
++    /// An alternative accounts store could not make its durable state cover the
++    /// snapshot's slot, so the snapshot would describe a moment it cannot
++    /// answer for. Taking it would produce a pair that only fails on the next
++    /// restart, which is the worst moment to find out.
++    #[error("the alternative accounts store did not settle at slot {0}")]
++    ShadowSourceNotSettled(solana_clock::Slot),
++
+     #[error("AccountsFile error: {0}")]
+     AccountsFileError(#[from] AccountsFileError),
+ 
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 9260af6..e187848 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -79,6 +79,34 @@ pub struct StateStoreSource {
+     pending: Pending,
+     serving: AtomicBool,
+     authoritative: AtomicBool,
++    /// Bounded tracing. The existing counters report every N *observed* loads,
++    /// and serving mode never observes, so they never printed -- which left a
++    /// bank hash divergence with no instrumentation on either path that could
++    /// have caused it. These log the first few of each and a total per slot,
++    /// which is enough to see the shape without flooding a mainnet log.
++    traced_reads: AtomicU64,
++    traced_writes: AtomicU64,
++    slot_writes: AtomicU64,
++    /// Dirty records tolerated before settling without a bank snapshot.
++    ///
++    /// The safety valve on the rule below, and it should never fire: if bank
++    /// snapshots stop arriving the RAM tier would otherwise grow until `put`
++    /// fails, and a store that stops accepting writes is worse than one whose
++    /// checkpoint is awkward. Settling anyway bounds the memory and leaves the
++    /// checkpoint at a slot with no bank -- which `follower-up` refuses on the
++    /// next start, with the reason, rather than anybody discovering it later.
++    settle_budget: usize,
++
++    /// Accounts to trace every read and write of, from
++    /// `AGAVE_STATE_STORE_TRACE_KEYS` (a file of base58 keys, one per line).
++    ///
++    /// The first-N traces above show the shape of the traffic but not the
++    /// accounts in question, and a bank hash divergence names its slot, from
++    /// which Agave's own `bank_hash_details` names every account written
++    /// there. Feeding that list back in is what turns "a hash differs" into
++    /// "this account was served this value at this slot". Empty means off, so
++    /// this costs one empty-set lookup per read when unused.
++    trace_keys: std::collections::HashSet<[u8; 32]>,
+     /// The highest slot written so far, so a flush can be triggered when it
+     /// advances.
+     last_slot: AtomicU64,
+@@ -212,6 +240,14 @@ impl StateStoreSource {
+             pending: Pending::new(),
+             serving: AtomicBool::new(serve),
+             authoritative: AtomicBool::new(authoritative),
++            traced_reads: AtomicU64::new(0),
++            traced_writes: AtomicU64::new(0),
++            slot_writes: AtomicU64::new(0),
++            settle_budget: std::env::var("AGAVE_STATE_STORE_SETTLE_BUDGET")
++                .ok()
++                .and_then(|v| v.parse().ok())
++                .unwrap_or(4_000_000),
++            trace_keys: load_trace_keys(),
+             last_slot: AtomicU64::new(0),
+             stored: AtomicU64::new(0),
+             observed: AtomicU64::new(0),
+@@ -256,6 +292,11 @@ impl StateStoreSource {
+         }
+     }
+ 
++    /// Whether this account is on the watch list.
++    fn traced(&self, key: &[u8; 32]) -> bool {
++        !self.trace_keys.is_empty() && self.trace_keys.contains(key)
++    }
++
+     /// Once a write is lost this store is incomplete, so it stops serving and
+     /// stops claiming its comparisons mean anything.
+     ///
+@@ -333,6 +374,26 @@ impl ShadowAccountSource for StateStoreSource {
+         self.authoritative.load(Ordering::Relaxed)
+     }
+ 
++    fn settle_through(&self, slot: Slot) -> bool {
++        if !self.is_trustworthy() {
++            return false;
++        }
++        // `last_slot` moves with it, so the next write's slot comparison does
++        // not try to settle a slot that has already been settled. That would be
++        // harmless -- an empty dirty set returns early and leaves the
++        // checkpoint on disk alone -- but a counter that lies about what has
++        // been written is how the last round of this took a day to find.
++        self.last_slot.fetch_max(slot, Ordering::Relaxed);
++        self.slot_writes.store(0, Ordering::Relaxed);
++        self.flush_through(slot);
++        let settled = self.is_trustworthy();
++        log::info!(
++            "state-store source: settled through slot {slot} for a bank snapshot: {}",
++            if settled { "committed" } else { "FAILED" }
++        );
++        settled
++    }
++
+     fn index_generation_info(&self, owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
+         // One pass over the whole store. At mainnet scale this is minutes, and
+         // it replaces a scan of every append-vec, so it is the same order of
+@@ -389,7 +450,29 @@ impl ShadowAccountSource for StateStoreSource {
+     fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+         let guard = self.store.read().ok()?;
+         let record = match guard.get_uncached(&pubkey.to_bytes()) {
+-            Ok(found) => found?,
++            Ok(found) => {
++                // Traced including the MISS case, because "no such account" is
++                // an answer the runtime acts on. A miss that should have been a
++                // hit diverges silently, and nothing was watching for it.
++                let t = self.traced_reads.fetch_add(1, Ordering::Relaxed);
++                if t < 12 || self.traced(&pubkey.to_bytes()) {
++                    match &found {
++                        Some(r) => log::info!(
++                            "state-store source: read #{t} key {pubkey} HIT slot {} \
++                             lamports {} owner {} data {} bytes",
++                            r.slot,
++                            r.lamports,
++                            solana_pubkey::Pubkey::new_from_array(r.owner),
++                            r.data.len()
++                        ),
++                        None => log::info!(
++                            "state-store source: read #{t} key {pubkey} MISS -- \
++                             answered as no-such-account"
++                        ),
++                    }
++                }
++                found?
++            }
+             Err(e) => {
+                 // A read failure must not be reported as "no such account":
+                 // that is a valid answer the runtime acts on, and answering it
+@@ -461,9 +544,52 @@ impl ShadowAccountSource for StateStoreSource {
+         if slot > previous {
+             self.last_slot.store(slot, Ordering::Relaxed);
+             if previous > 0 {
+-                self.flush_through(previous);
++                let n = self.slot_writes.swap(0, Ordering::Relaxed);
++                log::debug!(
++                    "state-store source: slot {previous} complete, {n} accounts \
++                     written; held in RAM until the next bank snapshot. next slot {slot}"
++                );
++            }
++            // The checkpoint may only ever land on a slot that has a bank
++            // snapshot, and `settle_through` is the only thing that knows when
++            // that is. This used to settle every slot, which is why a store
++            // reached slot 475287705 while the only bank was at 475287653 and
++            // the node could not be started at all.
++            //
++            // A normal Agave node has it easier: its append-vecs run ahead of
++            // the last bank snapshot too, but the snapshot records exactly
++            // which storages belong to it, so the rest are ignored on load.
++            // This store is one collapsed view keyed by pubkey and cannot be
++            // rolled back to an earlier slot, so running ahead is not
++            // recoverable -- it has to not happen.
++            //
++            // Holding costs RAM, which the valve bounds, and costs a crash the
++            // writes since the last snapshot, which is the same thing a
++            // snapshot interval has always cost.
++            if self.settle_budget > 0 {
++                let dirty = self.store.read().map(|g| g.dirty_len()).unwrap_or(0);
++                if dirty >= self.settle_budget {
++                    log::error!(
++                        "state-store source: {dirty} records are waiting for a bank \
++                         snapshot, over the {} budget, so settling at slot {previous} \
++                         anyway to bound memory. No bank describes that slot, so this \
++                         node will refuse to start until the store is rebuilt -- \
++                         something should be asking for a fastboot snapshot and is not.",
++                        self.settle_budget
++                    );
++                    self.flush_through(previous);
++                }
+             }
+         }
++        self.slot_writes.fetch_add(1, Ordering::Relaxed);
++        let t = self.traced_writes.fetch_add(1, Ordering::Relaxed);
++        if t < 12 || self.traced(&pubkey.to_bytes()) {
++            log::info!(
++                "state-store source: write #{t} slot {slot} key {pubkey} \
++                 lamports {lamports} owner {owner} data {} bytes",
++                data.len()
++            );
++        }
+ 
+         let record = colored_index::AccountRecord {
+             key: pubkey.to_bytes(),
+@@ -512,6 +638,44 @@ impl Drop for StateStoreSource {
+ /// * Without the acknowledgement, a capability disappears silently:
+ ///   `getProgramAccounts` resolves through the index's secondary owner map, and
+ ///   this store is keyed by pubkey alone.
++/// Read the watch list named by `AGAVE_STATE_STORE_TRACE_KEYS`.
++///
++/// Unreadable file or unparseable line: logged and skipped. A diagnostic that
++/// refuses to start is a diagnostic nobody runs, and an empty watch list is
++/// exactly the normal case.
++fn load_trace_keys() -> std::collections::HashSet<[u8; 32]> {
++    let mut keys = std::collections::HashSet::new();
++    let Ok(path) = std::env::var("AGAVE_STATE_STORE_TRACE_KEYS") else {
++        return keys;
++    };
++    let text = match std::fs::read_to_string(&path) {
++        Ok(text) => text,
++        Err(e) => {
++            log::error!("state-store source: cannot read trace keys {path:?}: {e}");
++            return keys;
++        }
++    };
++    let mut bad = 0usize;
++    for line in text.lines() {
++        let line = line.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        match line.parse::<Pubkey>() {
++            Ok(key) => {
++                keys.insert(key.to_bytes());
++            }
++            Err(_) => bad += 1,
++        }
++    }
++    log::info!(
++        "state-store source: tracing every read and write of {} accounts from \
++         {path:?} ({bad} lines unparseable)",
++        keys.len()
++    );
++    keys
++}
++
+ pub fn decide_authoritative(config: &Config) -> bool {
+     if !config.authoritative {
+         false
+diff --git a/validator/src/commands/run/args/snapshot_config.rs b/validator/src/commands/run/args/snapshot_config.rs
+index b09dcd5..ae1271f 100644
+--- a/validator/src/commands/run/args/snapshot_config.rs
++++ b/validator/src/commands/run/args/snapshot_config.rs
+@@ -36,7 +36,9 @@ pub(crate) fn new_config(
+         use_direct_io,
+     } = options;
+     let (full_snapshot_archive_interval, incremental_snapshot_archive_interval) =
+-        if matches.is_present("no_snapshots") {
++        if matches.is_present("no_snapshots")
++            || matches.is_present("snapshots_on_request_only")
++        {
+             // snapshots are disabled
+             (SnapshotInterval::Disabled, SnapshotInterval::Disabled)
+         } else {
+@@ -140,8 +142,27 @@ pub(crate) fn new_config(
+         NonZeroUsize
+     )?;
+ 
++    // Disabled intervals used to mean `LoadOnly`, which is the one thing a node
++    // with an alternative accounts store cannot live with.
++    //
++    // `LoadOnly` makes `should_generate_snapshots()` false, and that gate stops
++    // *every* snapshot, including one asked for explicitly over the admin
++    // socket. In authoritative mode the store is the durable tier and moves
++    // forward on every flush, while the bank's capitalization, lattice hash and
++    // blockhash queue come only from a snapshot. With no snapshot ever written,
++    // the two drift apart from the first flush onwards and the node cannot be
++    // restarted at all -- observed with a store at slot 475287705 and the only
++    // archive at 475287653, which Agave refuses with a bare
++    // "capitalization mismatch".
++    //
++    // `SnapshotConfig::new_generate_snapshots_externally()` already describes
++    // the mode that fixes it -- generate on request, never on an interval --
++    // and nothing on the command line could ask for it. This is that flag.
++    let on_request_only = matches.is_present("snapshots_on_request_only");
+     let snapshot_config = SnapshotConfig {
+-        usage: if full_snapshot_archive_interval == SnapshotInterval::Disabled {
++        usage: if on_request_only {
++            SnapshotUsage::LoadAndGenerate
++        } else if full_snapshot_archive_interval == SnapshotInterval::Disabled {
+             SnapshotUsage::LoadOnly
+         } else {
+             SnapshotUsage::LoadAndGenerate
+@@ -206,6 +227,26 @@ pub(crate) fn args(default_args: &DefaultArgs) -> Vec<Arg<'_, '_>> {
+                 "full_snapshot_interval_slots",
+             ])
+             .help("Disable all snapshot generation"),
++        Arg::with_name("snapshots_on_request_only")
++            .long("snapshots-on-request-only")
++            .takes_value(false)
++            .conflicts_with_all(&[
++                "no_snapshots",
++                "no_incremental_snapshots",
++                "snapshot_interval_slots",
++                "full_snapshot_interval_slots",
++            ])
++            .help("Write bank snapshots only when asked, never on an interval")
++            .long_help(
++                "Write bank snapshots only when asked for over the admin socket, never on an \
++                 interval, and write no snapshot archives at all. Unlike --no-snapshots, which \
++                 refuses to generate anything whatsoever, this leaves the generation path \
++                 available so `agave-validator fastboot-snapshot` can produce a bank to restart \
++                 from. Intended for a node whose accounts live in an alternative store: the store \
++                 is the durable tier, but the bank's capitalization, lattice hash and blockhash \
++                 queue still have to come from somewhere, and with nothing ever written the node \
++                 cannot be restarted once the store has moved past the snapshot it started from.",
++            ),
+         Arg::with_name("snapshot_interval_slots")
+             .long("snapshot-interval-slots")
+             .alias("incremental-snapshot-interval-slots")
+-- 
+2.43.0
+

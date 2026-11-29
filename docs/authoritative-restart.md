@@ -7,8 +7,13 @@ I told the user this, and it was wrong:
 > Fixing it means teaching the store to checkpoint bank metadata too, which
 > isn't built.
 
-Agave already checkpoints bank metadata, `--no-snapshots` does not disable it,
-and this node's `ExecStop` already triggers it. The mechanism is **fastboot**.
+Agave already checkpoints bank metadata, and this node's `ExecStop` already
+triggers it. The mechanism is **fastboot**.
+
+**But `--no-snapshots` does disable it, and the rest of this section was wrong
+about that for a while.** See "What `--no-snapshots` actually costs" below: the
+gate is upstream of every line the table cites. The claim cost a 74-minute
+store rebuild to discover.
 
 ## What fastboot is
 
@@ -25,10 +30,12 @@ Four things establish that it survives `--no-snapshots`:
 | archiving is explicitly not required for it | `core/src/snapshot_packager_service.rs:371` |
 | loadability is a **version file**, not the accounts | `is_bank_snapshot_loadable`, `runtime/src/snapshot_utils.rs:346` |
 
-Bank snapshots live under the **ledger** directory
-(`bank_snapshots_dir: ledger_path`), not the snapshots directory — which is why
-deleting a 22 GB ledger to "clean up" would have thrown away the restart path
-along with the blocks.
+Bank snapshots live in `<--snapshots>/snapshots/<slot>/`, falling back to the
+ledger directory only when `--snapshots` is not given. This node gives it, so
+they belong at `/data/solana/snapshots/snapshots/` — **not** under the ledger,
+as an earlier version of this document and a first attempt at the `follower-up`
+check both had it. Agave calls the subdirectory `BANK_SNAPSHOTS_DIR` and its
+name is `snapshots`, so the real path doubles the word.
 
 So a clean `systemctl stop solana` checkpoints the metadata, and the next start
 calls `get_highest_loadable_bank_snapshot` and fastboots from it. Restarts do
@@ -120,3 +127,99 @@ The honest shape of the cost:
 Which puts the emphasis in the right place: the thing worth engineering is not
 pre-placing files, it is making sure a fastboot snapshot exists — hence the
 periodic-request fix above.
+
+## What `--no-snapshots` actually costs
+
+The table above is accurate about fastboot's internals and useless, because one
+line decides the matter before any of them is reached:
+
+```rust
+// validator/src/commands/run/args/snapshot_config.rs
+usage: if full_snapshot_archive_interval == SnapshotInterval::Disabled {
+    SnapshotUsage::LoadOnly
+} else {
+    SnapshotUsage::LoadAndGenerate
+},
+```
+
+`--no-snapshots` sets both archive intervals to `Disabled`, which lands on
+`LoadOnly`, which makes `should_generate_snapshots()` false — and that gate
+stops every snapshot, an explicitly requested one included. So
+`requestFastbootSnapshot` returns, the timer fires, `systemctl list-timers`
+looks healthy, and no bank is ever written. The symptom on the box was a
+request that timed out, which reads like a slow node rather than a disabled
+feature.
+
+### Why that is fatal here, not merely inconvenient
+
+In authoritative mode the store is the durable tier, so it advances on every
+flush. The bank's capitalization, lattice hash and blockhash queue come only
+from a snapshot. With no snapshot ever written the two describe different
+moments from the first flush onwards, and Agave refuses to start:
+
+```
+capitalization mismatch: expected: 638407310879519670,
+                        calculated: 638407349506301848
+```
+
+Measured, with a store at slot 475287705 and the only archive at 475287653. The
+message names neither side, and the only recovery was re-bootstrapping the
+store from the archive: 74 minutes.
+
+A stock node does not have this problem. Its append-vecs also run ahead of the
+last bank snapshot, but the snapshot records exactly which storages belong to
+it, so the newer ones are ignored on load. **This store is one collapsed view
+keyed by pubkey. It cannot be rolled back to an earlier slot**, so running
+ahead of the bank is not something to recover from — it has to not happen.
+
+## The fix
+
+Three parts, because the first alone would still leave the pair out of step.
+
+**1. A mode that generates on request only.**
+`SnapshotConfig::new_generate_snapshots_externally()` — `LoadAndGenerate` with
+both intervals `Disabled` — already described exactly what was needed, and
+nothing on the command line could ask for it.
+`--snapshots-on-request-only` does, and `follower-config` exposes it as
+`snapshots_on_request_only`, refusing it alongside `no_snapshots` with a
+message saying which to keep. Archive generation stays off, which is the point:
+archives read accounts out of append-vecs and an authoritative node writes none.
+
+**2. The checkpoint only ever lands on a slot that has a bank snapshot.**
+`ShadowAccountSource::settle_through(slot)` is called in
+`handle_snapshot_request`, between the forced write-cache flush and the bank's
+serialization — the one moment both halves can be pinned to the same slot. The
+seam settles there and **nowhere else**: `store` used to settle each slot as the
+next one's first write arrived, which is precisely how the store reached
+475287705 while the bank sat at 475287653.
+
+Holding costs RAM between snapshots and costs a crash the writes since the last
+one, which is what a snapshot interval has always cost.
+`AGAVE_STATE_STORE_SETTLE_BUDGET` (default 4,000,000 dirty records) is the
+valve: over it, the store settles anyway to bound memory, logs that no bank
+describes that slot, and lets `follower-up` refuse the next start with the
+reason. It should never fire; if it does, something has stopped asking for
+snapshots.
+
+A source that cannot settle returns false, and
+`SnapshotError::ShadowSourceNotSettled` aborts the snapshot rather than writing
+one that describes a moment the store cannot answer for. A bad pair only fails
+on the next restart, which is the worst moment to find out.
+
+**3. `follower-up` refuses an incoherent pair up front.**
+Before the four-minute bank rebuild, not after: it compares the store's
+checkpoint against the newest archive and against the newest bank snapshot, and
+requires the bank snapshot's slot to **equal** the checkpoint. Not "at or
+after" — a bank from any other slot disagrees with the store in one direction
+or the other. It also warns, on every authoritative start without
+`--snapshots-on-request-only`, that this node will not be restartable, because
+that is worth saying one run before the damage rather than one run after.
+
+## What remains unverified
+
+Fastboot in authoritative mode still has not run end to end. The packager
+flushes `snapshot_storages`; in authoritative mode that list is empty, so the
+loop is a no-op and the accounts come from the store through the
+`generate_index_from` bypass. That should work, and "should" is how every bug
+in this document introduced itself. The test is a restart that does not rebuild
+the store, and it has not been done yet.
