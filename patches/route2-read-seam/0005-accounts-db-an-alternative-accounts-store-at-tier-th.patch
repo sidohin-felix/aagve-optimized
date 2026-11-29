@@ -1,51 +1,83 @@
-From bcad21c7db5aae8c41b54ecc6372d6df35959cca Mon Sep 17 00:00:00 2001
+From 1815c311f665bb3225dd089c1fb61aaeedb7a5d4 Mon Sep 17 00:00:00 2001
 From: aagve-optimized <noreply@anthropic.com>
 Date: Sun, 29 Nov 2026 06:36:58 +0000
-Subject: [PATCH] accounts-db: an alternative accounts store at tier three of
- the load path
+Subject: [PATCH] accounts-db: an alternative accounts store at tier three,
+ both halves
 
-Route 2 replaces accounts-db's durable tier with a different store. This is
-the seam that store is read through, and where it sits is the whole design.
+Route 2 replaces accounts-db's durable tier with a different store. This is the
+seam that store is wired through, and it now covers reads and writes.
 
 AccountsDb::load is three tiers: the write cache, which holds unrooted slots
 and answers per-fork by walking ancestors; the read cache; and the accounts
 index plus the storage files. A replacement belongs at the third and only the
-third.
+third. Forks stay Agave's problem, because tier one keeps answering per-fork.
+The index leaves the read path when a source serves, and tier three is its only
+read-path consumer, which is where the 100+ GB at mainnet scale lives. And the
+slot comes from here, since tier three answers (account, slot) from the index's
+slot list and callers use it.
 
-That placement earns three things. Forks stay Agave's problem, because tier one
-keeps answering per-fork, so replay of unrooted slots reads its own writes
-above the seam -- which a store holding only rooted state could not do and now
-does not have to. The index stops being consulted on the read path when a
-source serves, and tier three is its only read-path consumer, which is where
-the 100+ GB at mainnet scale lives. And the slot comes from here: tier three
-answers (account, slot) from the index's slot list, and callers use it.
+The read half hooks load's tier three. Verifying and serving are exclusive per
+read, because comparing needs the authoritative answer and serving means not
+computing one: with is_serving false the index and storage answer and observe()
+is handed that answer; with it true, serve() answers and the index is not
+touched. The index lookup is no longer early-returned with `?`, because a
+missing entry is an answer a source has to be shown -- inventing an account is
+as wrong as losing one.
 
-Verifying and serving are exclusive per read, because they cannot both happen
--- comparing needs the authoritative answer and serving means not computing
-one. With is_serving false the index and storage answer and observe() is handed
-that answer. With it true, serve() answers and the index is not touched.
+The write half hooks write_accounts_to_storage, the single funnel through which
+accounts reach a storage file. A source taking every call there holds what the
+append-vecs hold, which is what makes serving possible at all: without it a
+source can only read a store somebody else populated and has no way to stay
+current. The values are passed as scalars and slices rather than as a
+StorableAccounts, which is generic and cannot cross a dyn boundary, and they
+are the post-defaulting values -- a zero-lamport account arrives as a default
+account, exactly as the append-vec would store it.
 
-The index lookup is no longer early-returned with `?`: a missing entry is an
-answer a source has to be shown, since inventing an account is as wrong as
-losing one.
-
-One precondition is stated rather than assumed. Tier three is
-ancestor-filtered, so a source holding one version per account substitutes
-faithfully only while storage holds nothing unrooted. That is normally true
-because the write cache flushes on root, and it is exactly what observing
-measures: a source that disagrees here is reporting that the precondition does
-not hold.
+A [patch.crates-io] entry points mdbx-sys at a vendored copy asking for the
+same bindgen as librocksdb-sys. Two bindgens in one graph share a clang-sys
+whose features Cargo unions, and the RocksDB build script then panics with "a
+libclang shared library is not loaded on this thread".
 
 In a normal validator the field is None and the load path pays one null check.
 ---
- accounts-db/src/accounts_db.rs           | 85 +++++++++++++++++++-----
- accounts-db/src/lib.rs                   |  1 +
- accounts-db/src/shadow_account_source.rs | 79 ++++++++++++++++++++++
- 3 files changed, 149 insertions(+), 16 deletions(-)
+ Cargo.toml                                    |   3 +
+ accounts-db/src/accounts_db.rs                | 105 +++++++++++++++---
+ .../src/accounts_db/accounts_db_config.rs     |  10 ++
+ accounts-db/src/lib.rs                        |   1 +
+ accounts-db/src/shadow_account_source.rs      | 102 +++++++++++++++++
+ 5 files changed, 205 insertions(+), 16 deletions(-)
  create mode 100644 accounts-db/src/shadow_account_source.rs
 
+diff --git a/Cargo.toml b/Cargo.toml
+index 616e3be..fc3552e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,6 +3,7 @@ members = [
+     "account-decoder",
+     "account-decoder-client-types",
+     "accounts-db",
++    "state-store-source",
+     "accounts-db/store-histogram",
+     "banking-stage-ingress-types",
+     "banks-client",
+@@ -364,6 +365,7 @@ solana-account-decoder-client-types = { path = "account-decoder-client-types", v
+ solana-account-info = "3.2.0"
+ solana-account-view = "3.0.0"
+ solana-accounts-db = { path = "accounts-db", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
++agave-state-store-source = { path = "state-store-source", version = "=5.0.0-alpha.1" }
+ solana-address = "2.9.1"
+ solana-address-lookup-table-interface = "4.0.0"
+ solana-banks-client = { path = "banks-client", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
+@@ -628,6 +630,7 @@ lto = "fat"
+ codegen-units = 1
+ 
+ [patch.crates-io]
++mdbx-sys = { path = "../shadow-run/vendor/mdbx-sys" }
+ blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
+ # for details, see https://github.com/anza-xyz/crossbeam/commit/5ee1c6ec671d94db14ed9238eb99e59a84555aad
+ crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
 diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
-index 75cdf7b..a286411 100644
+index 75cdf7b..521e599 100644
 --- a/accounts-db/src/accounts_db.rs
 +++ b/accounts-db/src/accounts_db.rs
 @@ -53,6 +53,7 @@ use {
@@ -71,7 +103,7 @@ index 75cdf7b..a286411 100644
              account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
              shrink_ratio: accounts_db_config.shrink_ratio,
              accounts_update_notifier,
-+            shadow_account_source: None,
++            shadow_account_source: accounts_db_config.shadow_account_source.clone(),
              read_only_accounts_cache: ReadOnlyAccountsCache::new(
                  read_cache_size.0,
                  read_cache_size.1,
@@ -176,6 +208,68 @@ index 75cdf7b..a286411 100644
      }
  
      /// Stores `account` in the read cache if `slot` is the newest version of `pubkey` in the
+@@ -4301,6 +4354,26 @@ impl AccountsDb {
+             return infos;
+         }
+ 
++        // Hand the same accounts to an alternative store, if one is installed.
++        // This is the write half of the tier-three seam: every account that
++        // reaches a storage file passes through here, so a source that takes
++        // every call holds what the append-vecs hold and can therefore serve
++        // reads. See `crate::shadow_account_source`.
++        if let Some(shadow) = self.shadow_account_source.as_ref() {
++            for i in 0..num_accounts {
++                accounts_and_meta_to_store.account_default_if_zero_lamport(i, |account| {
++                    shadow.store(
++                        accounts_and_meta_to_store.slot(i),
++                        account.pubkey(),
++                        account.lamports(),
++                        account.owner(),
++                        account.executable(),
++                        account.data(),
++                    );
++                });
++            }
++        }
++
+         let store_id = storage.id();
+         let stored_account_offsets = storage
+             .write_accounts(accounts_and_meta_to_store)
+diff --git a/accounts-db/src/accounts_db/accounts_db_config.rs b/accounts-db/src/accounts_db/accounts_db_config.rs
+index 39caf22..b2015dc 100644
+--- a/accounts-db/src/accounts_db/accounts_db_config.rs
++++ b/accounts-db/src/accounts_db/accounts_db_config.rs
+@@ -15,6 +15,14 @@ use {
+ 
+ #[derive(Debug, Default, Clone)]
+ pub struct AccountsDbConfig {
++    /// An alternative accounts store to consult on every load. See
++    /// `crate::shadow_account_source`. None in a normal validator.
++    ///
++    /// Carried on the config rather than set afterwards because the config is
++    /// already threaded from the command line down to `AccountsDb::new`, and
++    /// the setter needs `&mut self` — by the time anything else can reach the
++    /// db it is behind an `Arc`.
++    pub shadow_account_source: Option<std::sync::Arc<dyn crate::shadow_account_source::ShadowAccountSource>>,
+     pub index: Option<AccountsIndexConfig>,
+     pub account_indexes: Option<AccountSecondaryIndexes>,
+     pub bank_hash_details_dir: PathBuf,
+@@ -46,6 +54,7 @@ pub struct AccountsDbConfig {
+ }
+ 
+ pub const ACCOUNTS_DB_CONFIG_FOR_TESTING: AccountsDbConfig = AccountsDbConfig {
++    shadow_account_source: None,
+     index: Some(ACCOUNTS_INDEX_CONFIG_FOR_TESTING),
+     account_indexes: None,
+     bank_hash_details_dir: PathBuf::new(), // tests don't use bank hash details
+@@ -67,6 +76,7 @@ pub const ACCOUNTS_DB_CONFIG_FOR_TESTING: AccountsDbConfig = AccountsDbConfig {
+ };
+ 
+ pub const ACCOUNTS_DB_CONFIG_FOR_BENCHMARKS: AccountsDbConfig = AccountsDbConfig {
++    shadow_account_source: None,
+     index: Some(ACCOUNTS_INDEX_CONFIG_FOR_BENCHMARKS),
+     account_indexes: None,
+     bank_hash_details_dir: PathBuf::new(), // benches don't use bank hash details
 diff --git a/accounts-db/src/lib.rs b/accounts-db/src/lib.rs
 index e1f43a2..d5454e1 100644
 --- a/accounts-db/src/lib.rs
@@ -190,10 +284,10 @@ index e1f43a2..d5454e1 100644
  mod ancient_append_vecs;
 diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
 new file mode 100644
-index 0000000..4f11d01
+index 0000000..b0637e2
 --- /dev/null
 +++ b/accounts-db/src/shadow_account_source.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,102 @@
 +//! An alternative accounts store, wired in below Agave's caches.
 +//!
 +//! This is the seam a replacement for `accounts-db`'s durable tier is read
@@ -272,6 +366,29 @@ index 0000000..4f11d01
 +    /// Must not panic and must not block for long — this is the transaction
 +    /// load path.
 +    fn observe(&self, _pubkey: &Pubkey, _authoritative: Option<(&AccountSharedData, Slot)>) {}
++
++    /// An account is being written to storage at `slot`.
++    ///
++    /// Called from `write_accounts_to_storage`, the single funnel through which
++    /// accounts reach the storage files — so a source that takes every call
++    /// here holds exactly what the append-vecs hold. That is what makes serving
++    /// possible: until the write half is hooked, a source can only read a store
++    /// somebody else populated, and it has no way to stay current.
++    ///
++    /// The values are passed as scalars and slices rather than as a
++    /// `StorableAccounts`, which is generic and cannot cross a `dyn` boundary.
++    /// They are the post-defaulting values — a zero-lamport account arrives as
++    /// a default account, exactly as the append-vec would store it.
++    fn store(
++        &self,
++        _slot: Slot,
++        _pubkey: &Pubkey,
++        _lamports: u64,
++        _owner: &Pubkey,
++        _executable: bool,
++        _data: &[u8],
++    ) {
++    }
 +}
 -- 
 2.43.0

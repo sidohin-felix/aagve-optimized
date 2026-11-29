@@ -98,23 +98,42 @@ Three pieces, all in the fork:
 The crate takes this repo by relative path, assuming it sits beside the Agave
 checkout. Adjust it for your layout.
 
-## What it does and does not do yet
+## Both halves
 
-**Reads only, verification only.** `is_serving()` returns false, so the
-validator's behaviour is unchanged and the store is never asked to answer. The
-serve path compiles and has never run.
+**The write half** hooks `write_accounts_to_storage`, the single funnel through
+which accounts reach a storage file — three callers, all going through it. A
+source that takes every call there holds what the append-vecs hold, which is
+what makes serving possible at all: before it, a source could only read a store
+somebody else had populated (the Geyser plugin in another `dlopen`'d instance,
+or `snapshot-reader` offline) with no way to stay current.
 
-**No writes.** Nothing on this side populates the store; it reads one built
-elsewhere — by `snapshot-reader` from a snapshot, or by the `shadow-store`
-Geyser plugin in an earlier run. So the store does not follow the validator as
-it advances, and once replay passes the slot the store was built at,
-disagreements are expected rather than meaningful.
+Two details. `StorableAccounts` is generic and cannot cross a `dyn` boundary,
+so the hook erases it to scalars and slices. And it passes the
+*post-defaulting* values, via `account_default_if_zero_lamport` — a
+zero-lamport account arrives as a default account, exactly as the append-vec
+would store it, so the store holds what storage holds rather than what the
+caller offered.
 
-That is why the first useful run halts the validator at the snapshot's own
-slot: then every read is against state the store actually holds, and a non-zero
-`diverged` count means something real. Closing the gap means taking over the
-*write* path too, so `store_accounts` reaches this store instead of the
-append-vecs — and that is what finally makes Agave's index removable.
+**Flushing needs no second hook.** Writes arrive grouped by slot as the write
+cache flushes, so the source flushes when it sees a slot higher than the last.
+One comparison per write, and no extra Agave surface.
+
+**Serving is off by default.** `AGAVE_STATE_STORE_SERVE=1` turns it on, and
+until then the index and storage answer while the store only checks itself.
+Worth switching on once `diverged` has stayed at zero for a long run — at which
+point the index is no longer consulted on the read path, which is where the
+memory saving lives.
+
+**Losing a write stops both.** A failed put, flush or read clears a flag, after
+which the source neither serves nor reports verdicts. Agave logs a plugin
+error and carries on, so nothing else would notice, and a store with a hole in
+it answering reads is far worse than one that admits it.
+
+## Not run yet
+
+The seam, the source and the wiring all compile, and `solana-runtime` checks
+clean. **No validator binary containing them has been produced yet**, so
+nothing here has executed — neither the observed path nor the served one.
 
 ## The build blocker: two bindgens, one clang-sys
 

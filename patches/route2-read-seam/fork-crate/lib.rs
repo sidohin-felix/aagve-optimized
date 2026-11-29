@@ -1,35 +1,39 @@
 //! `state-store` as an alternative accounts store for a forked Agave.
 //!
-//! This is the glue that route 2 needs and that neither side can own alone:
-//! the trait lives in `accounts-db`, the store lives in this project's own
-//! crates, and something has to implement one in terms of the other.
+//! This is the glue route 2 needs and that neither side can own alone: the
+//! trait lives in `accounts-db`, the store lives in this project's crates, and
+//! something has to implement one in terms of the other.
 //!
-//! # What it does today
+//! It covers **both halves of tier three**:
 //!
-//! Reads only, and verification only. It opens an existing store and, on every
-//! tier-three load, compares its own answer against the index and the storage
-//! files. `is_serving` returns false, so the validator's behaviour is
-//! unchanged and the store is never asked to answer.
+//! * `store` takes every account reaching a storage file, from
+//!   `write_accounts_to_storage` — the single funnel. So this store holds what
+//!   the append-vecs hold.
+//! * `observe` compares its own answer against the index and storage on every
+//!   load, and `serve` can answer instead.
 //!
-//! # What it does not do
+//! Having the write half is what makes serving possible at all. Before it, a
+//! source could only read a store somebody else had populated — the Geyser
+//! plugin in another `dlopen`'d instance, or `snapshot-reader` offline — with
+//! no way to stay current.
 //!
-//! **Writes.** Nothing here populates the store; it reads one that was
-//! populated elsewhere — by `snapshot-reader` from a snapshot, or by the
-//! `shadow-store` Geyser plugin in a previous run. So the store does not track
-//! the validator as it advances, and once the validator replays past the slot
-//! the store was built at, disagreements are expected rather than meaningful.
+//! # Verify first
 //!
-//! That is why the first useful run halts the validator at the snapshot's own
-//! slot: then every read is against state the store actually holds, and a
-//! non-zero `diverged` count means something real.
+//! `AGAVE_STATE_STORE_SERVE` is unset by default, so `is_serving` is false:
+//! the index and storage answer, and this store only checks itself. Set it to
+//! `1` and the index is no longer consulted on the read path, which is where
+//! the memory saving lives — and is only reasonable once `diverged` has stayed
+//! at zero for a long run.
 //!
-//! Closing that gap means taking over the *write* path too, so that
-//! `store_accounts` reaches this store instead of the append-vecs. That is the
-//! next step and it is what finally makes the index removable.
+//! # Flushing
+//!
+//! There is no second hook for slot boundaries. Writes arrive grouped by slot
+//! as the write cache flushes, so this flushes when it sees a slot higher than
+//! the last — which costs one comparison per write and no extra Agave surface.
 
 use {
     shadow_store::{LoadedAccount, Pending, ReadVerifier},
-    solana_account::{AccountSharedData, ReadableAccount},
+    solana_account::{Account, AccountSharedData, ReadableAccount},
     solana_accounts_db::shadow_account_source::ShadowAccountSource,
     solana_clock::Slot,
     solana_pubkey::Pubkey,
@@ -37,43 +41,56 @@ use {
     std::{
         fmt,
         path::Path,
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            RwLock,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
     },
 };
 
-/// Where the store is and how big its RAM tier may be.
+/// Where the store is, how large its RAM tier may be, and whether it serves.
 pub struct Config {
     pub path: std::path::PathBuf,
     pub active_accounts: usize,
     pub record_capacity: usize,
+    /// Answer reads instead of the index. Off unless explicitly asked for.
+    pub serve: bool,
     /// Log a line every this many observed loads. 0 disables.
     pub report_every: u64,
 }
 
-/// A `state-store` behind `accounts-db`'s tier-three read path.
+/// `state-store` behind both halves of `accounts-db`'s tier three.
 pub struct StateStoreSource {
-    store: StateStore,
+    store: RwLock<StateStore>,
     verifier: ReadVerifier,
-    /// Empty: nothing buffers writes on this side yet, so no answer can be
-    /// explained away as "a pending write has not landed". Every disagreement
-    /// is therefore reported as a divergence, which is the honest default
-    /// until the write path is taken over.
+    /// Empty. Nothing is buffered on this side: a write arrives here only when
+    /// Agave is already committing it to storage, so there is no window in
+    /// which this store is deliberately behind. Every disagreement is
+    /// therefore a real one.
     pending: Pending,
+    serving: AtomicBool,
+    /// The highest slot written so far, so a flush can be triggered when it
+    /// advances.
+    last_slot: AtomicU64,
+    stored: AtomicU64,
     observed: AtomicU64,
+    served: AtomicU64,
+    flushes: AtomicU64,
+    lost: AtomicBool,
     report_every: u64,
 }
 
 impl fmt::Debug for StateStoreSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StateStoreSource")
-            .field("path", &self.store.path())
-            .field("checkpoint", &self.store.checkpoint().ok().flatten().map(|c| c.slot))
+            .field("serving", &self.serving.load(Ordering::Relaxed))
+            .field("stored", &self.stored.load(Ordering::Relaxed))
+            .field("observed", &self.observed.load(Ordering::Relaxed))
             .finish()
     }
 }
 
 impl StateStoreSource {
-    /// Open the store at `config.path`. It must already exist and hold state.
     pub fn open(config: &Config) -> Result<Self, state_store::StoreError> {
         let store = StateStore::open(
             &config.path,
@@ -84,24 +101,31 @@ impl StateStoreSource {
             },
         )?;
         log::info!(
-            "state-store source: opened {:?}, checkpoint {:?}, hash {}",
+            "state-store source: opened {:?}, checkpoint {:?}, hash {}, serving={}",
             config.path,
             store.checkpoint().ok().flatten().map(|c| c.slot),
             store.lt_hash_checksum(),
+            config.serve,
         );
         Ok(Self {
-            store,
+            store: RwLock::new(store),
             verifier: ReadVerifier::new(),
             pending: Pending::new(),
+            serving: AtomicBool::new(config.serve),
+            last_slot: AtomicU64::new(0),
+            stored: AtomicU64::new(0),
             observed: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
             report_every: config.report_every,
         })
     }
 
-    /// Build from `AGAVE_STATE_STORE_PATH`, if it is set.
+    /// Build from the environment, if `AGAVE_STATE_STORE_PATH` is set.
     ///
-    /// An environment variable rather than a command-line flag on purpose:
-    /// this is an experimental seam, and a flag would imply it is supported.
+    /// Environment variables rather than command-line flags on purpose: this
+    /// is an experimental seam and a flag would imply it is supported.
     pub fn from_env() -> Option<Self> {
         let path = std::env::var("AGAVE_STATE_STORE_PATH").ok()?;
         let num = |name: &str, default: usize| {
@@ -114,6 +138,7 @@ impl StateStoreSource {
             path: Path::new(&path).to_path_buf(),
             active_accounts: num("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", 1 << 20),
             record_capacity: num("AGAVE_STATE_STORE_RECORD_CAPACITY", 1 << 21),
+            serve: std::env::var("AGAVE_STATE_STORE_SERVE").is_ok_and(|v| v == "1"),
             report_every: num("AGAVE_STATE_STORE_REPORT_EVERY", 100_000) as u64,
         };
         match Self::open(&config) {
@@ -125,8 +150,61 @@ impl StateStoreSource {
         }
     }
 
+    /// Once a write is lost this store is incomplete, so it stops serving and
+    /// stops claiming its comparisons mean anything.
+    ///
+    /// Agave logs and carries on, so nothing else would notice.
+    fn lose_track(&self, why: &str) {
+        if !self.lost.swap(true, Ordering::Relaxed) {
+            self.serving.store(false, Ordering::Relaxed);
+            log::error!(
+                "state-store source: lost a write ({why}); no longer serving and \
+                 no longer reporting verdicts"
+            );
+        }
+    }
+
+    pub fn is_trustworthy(&self) -> bool {
+        !self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Settle everything written for slots below `slot`.
+    fn flush_through(&self, slot: Slot) {
+        let Ok(mut guard) = self.store.write() else {
+            self.lose_track("the store lock is poisoned");
+            return;
+        };
+        if let Err(e) = guard.flush(slot) {
+            self.lose_track(&format!("flush at slot {slot}: {e}"));
+            return;
+        }
+        // Bound the RAM tier. The thresholds are against `active_accounts`,
+        // which is what the index was sized for; the slab is larger on purpose.
+        let active = guard.config().active_accounts;
+        if active > 0 && guard.resident() > active * 75 / 100 {
+            let want = guard.resident().saturating_sub(active / 2);
+            guard.age();
+            let freed = guard.evict(want);
+            if freed > 0 {
+                // Compact straight away: eviction leaves tombstones, and an
+                // insert is refused on probe length rather than free space.
+                guard.compact_index();
+            }
+        }
+        guard.maintain();
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn report(&self) -> String {
-        self.verifier.line()
+        let serving = self.serving.load(Ordering::Relaxed);
+        format!(
+            "serving={serving} stored={} served={} flushes={} trustworthy={} {}",
+            self.stored.load(Ordering::Relaxed),
+            self.served.load(Ordering::Relaxed),
+            self.flushes.load(Ordering::Relaxed),
+            self.is_trustworthy(),
+            self.verifier.line(),
+        )
     }
 
     pub fn examples(&self) -> Vec<String> {
@@ -136,12 +214,43 @@ impl StateStoreSource {
 
 impl ShadowAccountSource for StateStoreSource {
     fn is_serving(&self) -> bool {
-        // Verification only. Serving would mean this store answering reads the
-        // runtime executes against, and nothing has earned that yet.
-        false
+        self.serving.load(Ordering::Relaxed)
+    }
+
+    fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+        let guard = self.store.read().ok()?;
+        let record = match guard.get_uncached(&pubkey.to_bytes()) {
+            Ok(found) => found?,
+            Err(e) => {
+                // A read failure must not be reported as "no such account":
+                // that is a valid answer the runtime acts on, and answering it
+                // wrongly would diverge silently.
+                drop(guard);
+                self.lose_track(&format!("read failed while serving: {e}"));
+                return None;
+            }
+        };
+        self.served.fetch_add(1, Ordering::Relaxed);
+        let account = AccountSharedData::from(Account {
+            lamports: record.lamports,
+            data: record.data.to_vec(),
+            owner: Pubkey::new_from_array(record.owner),
+            executable: record.executable,
+            rent_epoch: record.rent_epoch,
+        });
+        // The slot the account was last written at, which is why the record
+        // carries one. Agave's callers use it.
+        Some((account, record.slot))
     }
 
     fn observe(&self, pubkey: &Pubkey, authoritative: Option<(&AccountSharedData, Slot)>) {
+        if !self.is_trustworthy() {
+            return;
+        }
+        let Ok(guard) = self.store.read() else {
+            self.lose_track("the store lock is poisoned");
+            return;
+        };
         let theirs = authoritative.map(|(account, _slot)| LoadedAccount {
             lamports: account.lamports(),
             owner: account.owner().as_ref(),
@@ -149,17 +258,74 @@ impl ShadowAccountSource for StateStoreSource {
             data: account.data(),
         });
         self.verifier
-            .observe(&self.store, &self.pending, &pubkey.to_bytes(), theirs);
+            .observe(&guard, &self.pending, &pubkey.to_bytes(), theirs);
+        drop(guard);
 
         if self.report_every == 0 {
             return;
         }
         let n = self.observed.fetch_add(1, Ordering::Relaxed) + 1;
         if n % self.report_every == 0 {
-            log::info!("state-store source: {}", self.verifier.line());
-            for example in self.verifier.examples().iter().take(4) {
+            log::info!("state-store source: {}", self.report());
+            for example in self.examples().iter().take(4) {
                 log::info!("state-store source: diverged {example}");
             }
         }
+    }
+
+    fn store(
+        &self,
+        slot: Slot,
+        pubkey: &Pubkey,
+        lamports: u64,
+        owner: &Pubkey,
+        executable: bool,
+        data: &[u8],
+    ) {
+        if !self.is_trustworthy() {
+            return;
+        }
+        // Writes arrive grouped by slot as the write cache flushes, so a slot
+        // higher than the last means everything below it is complete. That is
+        // the flush point, and it needs no extra hook in Agave.
+        let previous = self.last_slot.load(Ordering::Relaxed);
+        if slot > previous {
+            self.last_slot.store(slot, Ordering::Relaxed);
+            if previous > 0 {
+                self.flush_through(previous);
+            }
+        }
+
+        let record = colored_index::AccountRecord {
+            key: pubkey.to_bytes(),
+            lamports,
+            owner: owner.to_bytes(),
+            executable,
+            rent_epoch: u64::MAX,
+            data: data.to_vec().into_boxed_slice(),
+            slot,
+        };
+        let Ok(guard) = self.store.read() else {
+            self.lose_track("the store lock is poisoned");
+            return;
+        };
+        if let Err(e) = guard.put(record) {
+            drop(guard);
+            self.lose_track(&format!("put failed at slot {slot}: {e}"));
+            return;
+        }
+        self.stored.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for StateStoreSource {
+    fn drop(&mut self) {
+        // Settle whatever is dirty, so the store is left consistent with a
+        // slot rather than with nothing.
+        let slot = self.last_slot.load(Ordering::Relaxed);
+        if slot > 0 {
+            self.flush_through(slot);
+        }
+        log::info!("state-store source: closing, {}", self.report());
     }
 }

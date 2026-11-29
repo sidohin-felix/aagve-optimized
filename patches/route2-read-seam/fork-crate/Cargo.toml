@@ -17,6 +17,7 @@ log = { workspace = true }
 # This project's own crates. The path assumes the repository sits beside the
 # Agave checkout; adjust it for your layout.
 state-store = { path = "../../shadow-run/crates/state-store" }
+colored-index = { path = "../../shadow-run/crates/colored-index" }
 shadow-store = { path = "../../shadow-run/crates/shadow-store" }
 
 [lints]
