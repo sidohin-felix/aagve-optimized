@@ -1,0 +1,244 @@
+From e95ff0133552e55b7301e2d97d82625490c2b009 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 18:47:14 +0000
+Subject: [PATCH] accounts-db: a closed account is not an ephemeral one
+
+`is_ancestor_zero_lamport` is a third consumer of tier three, beside `load`
+and `generate_index_from`, and the read seam did not cover it: it asks the
+write cache and then goes straight to the accounts index. With a serving store
+the index is empty, so it answered `None` -- no such account -- for everything
+the store holds.
+
+Its one caller, `write_accounts_to_cache`, reads `None` as *ephemeral*:
+created and closed inside this slot, therefore unable to affect any hash,
+therefore safe to drop instead of storing a zero-lamport tombstone. With the
+wrong `None` that inverts, and every account closed during replay kept its
+last live value.
+
+On mainnet slot 475287656: `num_ephemeral_accounts_skipped` equalled
+`num_removed_accounts` in every slot (51, 45, 38 -- all of them), a Token-2022
+account closed before the snapshot kept its slot-475287365 value, three
+transactions that must fail with Anchor's AccountNotInitialized succeeded,
+twelve accounts ended on the wrong balance, and the bank hash diverged. With
+this fix that slot computes BE6KaBELcusEWzyNUj5ak6kY2RYL4YHypTPmUrUTyTFb,
+which is the cluster's.
+
+Also: apply `load_filter` on the shadow read path. On the index path the
+predicate is applied inside the storage read, so a caller that passes one is
+entitled to assume tier three honoured it -- `preload_required_account` does,
+and treats `None` as "cannot be a fee payer, abort before execution". Here
+`validate_fee_payer` re-checks owner, data and lamports and returns the same
+error, so no behaviour changes today; the contract should not depend on that.
+
+Also: write the bank hash details file where a mismatch is first detected. The
+other two callers need the block to reach finality (and then panic) or the bank
+to be pruned, so a follower that diverges while catching up produced no dump at
+all -- which is why slot 475287741 has none.
+---
+ accounts-db/src/accounts_db.rs       | 69 +++++++++++++++++++++++++---
+ accounts-db/src/accounts_db/tests.rs | 69 ++++++++++++++++++++++++++++
+ core/src/replay_stage.rs             | 17 +++++++
+ 3 files changed, 148 insertions(+), 7 deletions(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index fca2d84..3c882fc 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -2724,7 +2724,18 @@ impl AccountsDb {
+         if let Some(shadow) = self.shadow_account_source.as_ref()
+             && shadow.is_serving()
+         {
+-            let served = shadow.serve(pubkey);
++            // The predicate is applied here, not left to the caller. On the
++            // index path below it is applied inside the storage read, so a
++            // caller that passes one is entitled to assume tier three honoured
++            // it -- `AccountLoader::preload_required_account` does exactly
++            // that, and treats `None` as "this account cannot be a fee payer,
++            // abort before execution". A source that answered an unfiltered
++            // account would turn that abort into an execution.
++            let served = shadow.serve(pubkey).filter(|(account, _slot)| {
++                load_filter.as_ref().is_none_or(|load_filter| {
++                    load_filter(account.lamports(), account.owner(), account.data().len())
++                })
++            });
+             if let Some((account, slot)) = served.as_ref()
+                 && populate_read_cache == PopulateReadCache::True
+                 && !account.is_zero_lamport()
+@@ -4296,19 +4307,63 @@ impl AccountsDb {
+ 
+     /// Returns whether the latest version of pubkey from ancestors is zero-lamport
+     /// Returns `None` if the account doesn't exist
++    ///
++    /// # Why this asks the alternative store
++    ///
++    /// This is the *third* consumer of tier three, alongside `load` and
++    /// `generate_index_from`, and it was the one the read seam missed. The cost
++    /// of missing it is not a slow path but a wrong answer, so it is worth
++    /// spelling out.
++    ///
++    /// `write_accounts_to_cache` drops a zero-lamport account when this returns
++    /// `None`, on the reasoning that an account which never existed and now has
++    /// no lamports cannot affect any hash. That reasoning is sound only while
++    /// `None` really means "no such account". With an alternative store serving
++    /// tier three the index is empty, so the index branch below answered `None`
++    /// for *every* account the store holds -- and every account closed during
++    /// replay was therefore classified ephemeral and its zero-lamport tombstone
++    /// silently dropped. The account's last live version then stayed visible
++    /// forever, and the next transaction to touch it saw an account the cluster
++    /// had already closed.
++    ///
++    /// Measured, on mainnet slot 475287656: `num_ephemeral_accounts_skipped`
++    /// equalled `num_removed_accounts` in every slot (51, 45, 38 -- i.e. all of
++    /// them), a Token-2022 account closed before the snapshot kept its
++    /// slot-475287365 value, three transactions that must fail with Anchor's
++    /// `AccountNotInitialized` succeeded instead, twelve accounts ended on the
++    /// wrong balance, and the bank hash diverged from the cluster's.
++    ///
++    /// `serve` already filters zero-lamport records, so its `None` and this
++    /// function's `None` mean the same thing, and `Some(account)` is by
++    /// construction the newest version the store holds. The two outcomes the
++    /// caller distinguishes -- ephemeral and ancestor-already-zero -- both end
++    /// in "do not store", so collapsing them costs only the counter's
++    /// precision.
+     fn is_ancestor_zero_lamport(&self, pubkey: &Pubkey, ancestors: &Ancestors) -> Option<bool> {
+         if let Some((cached_account, _cache_slot)) =
+             self.accounts_cache.load_latest(pubkey, ancestors)
+         {
+             // Check the write cache first; a hit is the freshest version visible on this fork,
+             // so return it
+-            Some(cached_account.account.lamports() == 0)
+-        } else {
+-            self.accounts_index
+-                .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
+-                    slot_list_item.info().is_zero_lamport()
+-                })
++            return Some(cached_account.account.lamports() == 0);
+         }
++
++        // Tier three. Asked here for the same reason as in `do_load`: a store
++        // that is serving has replaced the index, and no ancestor is involved
++        // because the write cache above has already answered for every
++        // unrooted slot.
++        if let Some(shadow) = self.shadow_account_source.as_ref()
++            && shadow.is_serving()
++        {
++            return shadow
++                .serve(pubkey)
++                .map(|(account, _slot)| account.lamports() == 0);
++        }
++
++        self.accounts_index
++            .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
++                slot_list_item.info().is_zero_lamport()
++            })
+     }
+ 
+     // Stores accounts in the write cache. If an account is zero-lamport and not present in the
+diff --git a/accounts-db/src/accounts_db/tests.rs b/accounts-db/src/accounts_db/tests.rs
+index 325b807..2f89a91 100644
+--- a/accounts-db/src/accounts_db/tests.rs
++++ b/accounts-db/src/accounts_db/tests.rs
+@@ -42,3 +42,72 @@ impl AccountsDb {
+             })
+     }
+ }
++
++/// A source that serves exactly one account, for the tier-three call sites.
++#[derive(Debug)]
++struct OneAccount {
++    key: Pubkey,
++    account: Option<AccountSharedData>,
++}
++
++impl crate::shadow_account_source::ShadowAccountSource for OneAccount {
++    fn is_serving(&self) -> bool {
++        true
++    }
++
++    fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
++        if *pubkey != self.key {
++            return None;
++        }
++        // A real source filters zero-lamport records, because a closed account
++        // is not an account. The double does the same, or the test would not be
++        // testing the contract the caller relies on.
++        self.account
++            .clone()
++            .filter(|account| account.lamports() != 0)
++            .map(|account| (account, 1))
++    }
++}
++
++/// Closing an account must not be mistaken for an account that never existed.
++///
++/// `write_accounts_to_cache` drops a zero-lamport account when
++/// `is_ancestor_zero_lamport` says `None`, on the reasoning that an account
++/// which never existed and now has no lamports cannot affect a hash. When a
++/// serving store replaced the index, that function asked the index anyway, so
++/// it said `None` for every account the store held -- and every account closed
++/// during replay lost its tombstone and kept its last live value. On mainnet
++/// slot 475287656 that resurrected a closed Token-2022 account and diverged the
++/// bank hash. See `docs/bank-hash-divergence-475287656.md`.
++#[test]
++fn a_served_account_is_not_ephemeral() {
++    let db = AccountsDb::new_for_tests_with_config(Vec::new(), AccountsDbConfig::default());
++    let live = Pubkey::new_unique();
++    let never_existed = Pubkey::new_unique();
++
++    // Without a source the index is the only answer, and it holds nothing.
++    let ancestors = Ancestors::default();
++    assert_eq!(db.is_ancestor_zero_lamport(&live, &ancestors), None);
++
++    let mut db = AccountsDb::new_for_tests_with_config(Vec::new(), AccountsDbConfig::default());
++    db.set_shadow_account_source(std::sync::Arc::new(OneAccount {
++        key: live,
++        account: Some(AccountSharedData::new(42, 0, &Pubkey::default())),
++    }));
++
++    // The account the store holds exists and is not zero-lamport, so closing it
++    // is a real removal and its tombstone has to be stored.
++    assert_eq!(
++        db.is_ancestor_zero_lamport(&live, &ancestors),
++        Some(false),
++        "a live account in the store must not look ephemeral"
++    );
++
++    // One the store does not hold is genuinely absent, which is the answer that
++    // lets the caller drop it.
++    assert_eq!(
++        db.is_ancestor_zero_lamport(&never_existed, &ancestors),
++        None,
++        "an account no tier holds is absent"
++    );
++}
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 0df27cb..515d0c1 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -1537,6 +1537,23 @@ impl ReplayStage {
+                          {expected_hash} however we computed: {computed_hash}",
+                     );
+ 
++                    // Dump the accounts this slot wrote, here, where the
++                    // mismatch is first known.
++                    //
++                    // The other two callers fire too late to be useful: one
++                    // needs the block to reach finality (and then panics), the
++                    // other needs the bank to be pruned from BankForks. A node
++                    // that diverges and stops short of finality -- which is
++                    // what a follower catching up does -- produces no dump at
++                    // all, and the mismatch is then a pair of hashes with
++                    // nothing behind them. Diagnosing slot 475287656 took the
++                    // dump from one run that happened to reach the votor path;
++                    // slot 475287741 produced none, and that is the whole
++                    // reason this call exists.
++                    if let Err(err) = solana_runtime::bank::bank_hash_details::write_bank_hash_details_file(bank) {
++                        warn!("Unable to write bank hash details file: {err}");
++                    }
++
+                     datapoint_warn!(
+                         "bank_hash_mismatch",
+                         ("slot", bank_slot, i64),
+-- 
+2.43.0
+

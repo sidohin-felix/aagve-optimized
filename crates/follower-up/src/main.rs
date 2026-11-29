@@ -174,6 +174,22 @@ struct Archive {
     checksum: String,
 }
 
+/// The newest bank snapshot slot in the ledger, if any.
+///
+/// Bank snapshots are what fastboot loads, and they live under the ledger
+/// directory as one numerically-named directory per slot -- not under the
+/// snapshot archives directory, which holds `.tar.zst` archives. Returning
+/// `None` covers "no ledger configured", "no such directory" and "no bank
+/// snapshots in it" alike, because all three mean the same thing to the
+/// caller: there is nothing here to boot a bank from.
+fn newest_bank_snapshot_slot(ledger: Option<&str>) -> Option<u64> {
+    let dir = Path::new(ledger?).join("snapshot");
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u64>().ok())
+        .max()
+}
+
 /// `snapshot-<slot>-<checksum>.tar.zst`
 fn parse_archive(path: &Path) -> Option<Archive> {
     let name = path.file_name()?.to_str()?;
@@ -764,6 +780,69 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // The mirror of the check above, and the one that was missing.
+    //
+    // In authoritative mode the store *is* the durable tier, so it moves
+    // forward as slots are flushed -- but the bank does not. The bank's
+    // capitalization, lattice hash and blockhash queue come from a snapshot,
+    // and once the store's checkpoint passes the newest snapshot's slot the
+    // two describe different moments. Agave then rebuilds the bank at the
+    // snapshot's slot, asks the store for the index, and refuses to start:
+    //
+    //     capitalization mismatch: expected 638407310879519670,
+    //                             calculated 638407349506301848
+    //
+    // Observed for real with a store at slot 475287705 and the only archive at
+    // 475287653. The message names neither the store nor the snapshot, so it
+    // tells an operator nothing about what to do. Refusing here, before a
+    // four-minute bank rebuild, says what is wrong and what fixes it.
+    //
+    // A bank snapshot in the ledger at or after the store's checkpoint makes
+    // the pair coherent again -- that is what fastboot loads -- so the refusal
+    // only stands when there is none.
+    if authoritative_effective {
+        let checkpoint = std::fs::read_to_string(state_path(&store_path))
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("checkpoint_slot=")?.parse::<u64>().ok())
+            });
+        let archives_dir = doc
+            .shadow
+            .snapshot_archives_dir
+            .clone()
+            .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
+            .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
+        let archive_slot = archives_dir.as_deref().and_then(newest_archive).map(|a| a.slot);
+        if let (Some(checkpoint), Some(archive_slot)) = (checkpoint, archive_slot)
+            && checkpoint > archive_slot
+            && newest_bank_snapshot_slot(doc.validator.ledger.as_deref())
+                .is_none_or(|bank_slot| bank_slot < checkpoint)
+        {
+            eprintln!(
+                "error: the store has moved past every bank this node can boot. Its \
+                 checkpoint is slot {checkpoint}; the newest snapshot archive is slot \
+                 {archive_slot}, and the ledger holds no bank snapshot at slot \
+                 {checkpoint} or later. Agave would rebuild the bank at \
+                 {archive_slot}, take the accounts index from the store at \
+                 {checkpoint}, and refuse to start on a capitalization mismatch.\n\
+                 \n\
+                 This is what \"no_snapshots\": true costs in authoritative mode: the \
+                 store advances on every flush and nothing ever writes a bank to match \
+                 it, so the node is unrestartable from its first flush onwards. Either \
+                 fetch a snapshot archive at slot {checkpoint} or later and re-bootstrap \
+                 the store from it, or let the node write bank snapshots so a restart \
+                 has something to fastboot from."
+            );
+            set_phase(&store_path, Phase::Failed, |st| {
+                st.error = Some(format!(
+                    "store at {checkpoint} is ahead of the newest bank at {archive_slot}"
+                ));
+            });
+            return ExitCode::FAILURE;
+        }
+    }
+
     say("run", &format!("exec {}", argv[0]));
     if no_exec {
         say("run", "--no-exec given, stopping here");
@@ -773,4 +852,46 @@ fn main() -> ExitCode {
     let err = cmd.exec();
     eprintln!("error: could not exec {}: {err}", argv[0]);
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The subtlety worth pinning: bank snapshots are numerically-named
+    /// directories under `<ledger>/snapshot`, not archives under the snapshot
+    /// archives directory, and the three ways of having none have to be
+    /// indistinguishable to the caller.
+    #[test]
+    fn the_newest_bank_snapshot_is_found_under_the_ledger() {
+        assert_eq!(newest_bank_snapshot_slot(None), None, "no ledger configured");
+
+        let dir = std::env::temp_dir().join(format!("follower-up-bank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.to_str().unwrap();
+
+        assert_eq!(
+            newest_bank_snapshot_slot(Some(ledger)),
+            None,
+            "a ledger with no snapshot directory has no bank to boot from"
+        );
+
+        std::fs::create_dir_all(dir.join("snapshot")).unwrap();
+        assert_eq!(
+            newest_bank_snapshot_slot(Some(ledger)),
+            None,
+            "an empty snapshot directory is the same answer"
+        );
+
+        for slot in ["475287653", "475287705", "475287690"] {
+            std::fs::create_dir_all(dir.join("snapshot").join(slot)).unwrap();
+        }
+        // A stray non-numeric entry must not break the scan: the ledger holds
+        // other things, and a diagnostic that panics on one is worthless.
+        std::fs::create_dir_all(dir.join("snapshot").join("tmp-bank")).unwrap();
+        assert_eq!(newest_bank_snapshot_slot(Some(ledger)), Some(475287705));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
