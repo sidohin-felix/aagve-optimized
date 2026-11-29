@@ -191,6 +191,80 @@ so a source holding one version per account substitutes faithfully only while
 storage holds nothing unrooted. Normally true, because the write cache flushes
 on root — and it is exactly what observing measures.
 
+## Steps 3 and 4 are one change, not two
+
+I described the remaining work as four steps: observe, serve, stop writing
+append-vecs, then stop populating the index. The third and fourth are the same
+change, and the reason is a 32-bit struct.
+
+`AccountInfo` is what the accounts index stores as its value:
+
+```rust
+pub enum StorageLocation {
+    AccountsFile(AccountsFileId, Offset),
+}
+
+pub struct AccountInfo {
+    store_id: AccountsFileId,
+    account_offset_and_flags: PackedOffsetAndFlags,  // 31-bit offset + zero-lamport bit
+}
+const _: () = assert!(size_of::<AccountInfo>() == 8);
+```
+
+One variant. No `Cached`, no `External`, nowhere to say "this account lives in
+another store" — and a static assertion pinning the size so adding one is a
+deliberate change to the index's wire shape, not an oversight to patch around.
+
+So the index's only vocabulary for an account is *a file and an offset into
+it*. Stop writing the append-vec and there is no offset to record; the
+`AccountInfo` is meaningless. Keep the index and you must keep writing
+append-vecs. **There is no halfway: either Agave's index and its storage files
+both stay, or they both go.**
+
+Which means the current arrangement is not a stepping stone toward the memory
+win. It is a stable, useful configuration — the store writes alongside and
+checks itself — and it is not one step away from anything.
+
+### What going the whole way requires
+
+Removing the index means taking over its consumers. Measured, by call site:
+
+| consumer | needed by a follower? |
+| --- | --- |
+| `clean_accounts` → `accounts_index.scan` (`accounts_db.rs:1500`) | **No.** MDBX reuses pages; there are no append-vecs to clean or shrink |
+| snapshot generation → `get_storages` | **No**, for a follower that bootstraps from others' snapshots and serves none |
+| `update_secondary_indexes` | **No**, when `account_indexes` is empty, which is a follower's default |
+| `scan_accounts` for RPC (`accounts_db.rs:2451`) | **This is the cost.** See below |
+
+### The capability that would be lost
+
+`getProgramAccounts` and friends resolve through Agave's *secondary* index:
+owner → accounts. `ColoredIndex` is a hash index keyed by pubkey and nothing
+else. `AccountRecord` carries an `owner`, but there is no index on it.
+
+So those calls would degrade from an indexed lookup to a **full scan of the
+store** — every account in MDBX, per call. Not impossible; a performance cliff.
+For a follower running `--private-rpc` with no `getProgramAccounts` users, that
+is an acceptable trade and should be stated as one. For anything serving
+general RPC it is not, and the `--full-rpc-api` in `dist/config.lowmem.json`
+would be writing a promise the store cannot keep.
+
+That is a product decision, not an implementation detail, and it has to be made
+before the work starts rather than discovered partway through.
+
+### The safe ordering
+
+1. **Observe.** `diverged=0` sustained. Nothing below is safe without it, and
+   it has never been run.
+2. **Serve reads.** Reads come from the store; the index is still built, so
+   this is reversible by unsetting one variable.
+3. **Then, as one change:** stop writing append-vecs, stop calling
+   `accounts_index.upsert`, and disable the consumers above. This is where the
+   memory is reclaimed and where the project stops being able to fall back.
+
+Doing 3 before 1 would mean removing the fallback before establishing that the
+replacement answers reads correctly.
+
 ## First milestone, if route 2 is taken
 
 Narrow and falsifiable: **a forked `agave-validator` that replays mainnet

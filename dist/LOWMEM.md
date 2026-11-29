@@ -88,7 +88,14 @@ Watch for `state-store source:` lines. The field that matters is `diverged`:
 
 Only once `diverged` holds at zero is `AGAVE_STATE_STORE_SERVE=1` reasonable.
 That stops the index being *consulted* on reads. It still does not stop it
-being *built*.
+being *built*, and it cannot: the index's only way to describe an account is a
+file and an offset into it (`StorageLocation::AccountsFile`, one variant,
+inside an 8-byte `AccountInfo` with a static size assert). So the append-vec
+write and the index entry go together, and both only go when the store takes
+over the index's other jobs as well. See
+`docs/storage-integration-route.md` — including the `getProgramAccounts`
+capability that would be lost, which makes the `--full-rpc-api` in this config
+a promise the store could not keep.
 
 ## What to expect to go wrong
 
