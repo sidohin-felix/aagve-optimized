@@ -195,6 +195,33 @@ cluster: 349 accounts, a few hundred writes per comparison. Nothing here has
 been exercised against mainnet's account population, and the RAM tier sizing,
 the pending-buffer limit and the flush cadence are all guesses until it has.
 
+**Evict.** This is the one that bounds a run. The plugin calls
+`StateStore::maintain`, which reclaims records displaced by an overwrite and
+grows the index — but a clean, flushed record stays resident. So the RAM tier
+holds every *distinct* account written since the plugin started, and
+`RecordSlab`'s capacity is fixed at construction and cannot grow. A run
+therefore ends, as an `UNTRUSTED` verdict rather than a crash, once
+`record_capacity` distinct accounts have been written.
+
+`cargo run --release --example budget -p shadow-store` prints the cost. An
+`AccountRecord` is 104 B and an index entry is 8 B, so at an assumed 165 B of
+account data:
+
+| resident accounts | index | slab | account data | total |
+| --- | --- | --- | --- | --- |
+| 1 M | 16 MiB | 99 MiB | 157 MiB | **273 MiB** |
+| 10 M | 256 MiB | 992 MiB | 1.54 GiB | **2.76 GiB** |
+| 50 M | 1.00 GiB | 4.84 GiB | 7.68 GiB | **13.53 GiB** |
+
+plus the pending buffer — 513 MiB at the default `max_buffered_records` of
+2,000,000. MDBX is opened `NoWriteMap`, so the store on disk costs reclaimable
+page cache rather than anonymous memory and is not part of that budget.
+
+At mainnet's measured churn of ~50,000 distinct accounts per 150 slots, the
+default 2,097,152-record slab is on the order of an hour. Calling
+`StateStore::evict` when the slab runs short would bound it properly; nothing
+does yet.
+
 **Compare at every slot.** The plugin interface carries no per-slot accounts
 lattice hash, so comparison happens where Agave publishes one: at a snapshot.
 Between snapshots the plugin reports its own hash per rooted slot, which shows
