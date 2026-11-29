@@ -136,9 +136,10 @@ impl StateStoreSource {
                     "state-store source: this store has no checkpoint, so it has \
                      never been bootstrapped. Refusing to serve reads or act as \
                      the durable tier from an empty store. Observing only. \
-                     Bootstrap it from a snapshot first: \
-                     `cargo run --release --example scan -p snapshot-reader -- \
-                     <extracted-snapshot>`"
+                     Bootstrap it from a snapshot first \
+                     with `store-bootstrap --snapshot <extracted> --store \
+                     <this path>`. NOT the `scan` example: that measures a \
+                     snapshot without loading it and leaves no store behind."
                 );
                 false
             }
@@ -159,12 +160,20 @@ impl StateStoreSource {
         if config.authoritative && !bootstrapped {
             log::error!("state-store source: AUTHORITATIVE was asked for and is refused");
         }
+        // Report what is IN EFFECT, and separately what was asked for. This
+        // line used to print `config.serve` -- the request -- so a node whose
+        // serving had just been refused still logged `serving=true` three
+        // lines below the refusal. A status line that contradicts the lines
+        // above it is worse than no status line.
         log::info!(
-            "state-store source: opened {:?}, checkpoint {:?}, hash {}, serving={}",
+            "state-store source: opened {:?}, checkpoint {:?}, hash {}, \
+             serving={serve} authoritative={authoritative} \
+             (requested serve={} authoritative={})",
             config.path,
             store.checkpoint().ok().flatten().map(|c| c.slot),
             store.lt_hash_checksum(),
             config.serve,
+            config.authoritative,
         );
         Ok(Self {
             store: RwLock::new(store),

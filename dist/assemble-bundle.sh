@@ -15,6 +15,10 @@ cp "$HOME/agave/target/release/agave-validator" "$OUT/bin/"
 # deployable -- an earlier bundle shipped with only the validator and the
 # plugin, and the systemd unit could not have started it.
 cp "$HOME/shadow-run/target/release/follower-args" "$OUT/bin/"
+# Without this, authoritative mode is unreachable: it is the only thing that
+# puts state into the store, and the docs used to point at the `scan` example,
+# which measures a snapshot and leaves no store behind.
+cp "$HOME/shadow-run/target/release/store-bootstrap" "$OUT/bin/"
 cp "$HOME/shadow-run/target/release/libshadow_store.so" "$OUT/lib/"
 
 STAGE="$HOME/shadow-run/dist-staging"
@@ -25,7 +29,7 @@ cp "$STAGE/INSTALL.md"          "$OUT/INSTALL.md"
 cp "$STAGE/state-store.env"     "$OUT/state-store.env"
 cp "$STAGE/run.sh"              "$OUT/run.sh"
 cp "$STAGE/solana-follower.service" "$OUT/solana-follower.service"
-chmod +x "$OUT/run.sh" "$OUT/bin/follower-args"
+chmod +x "$OUT/run.sh" "$OUT/bin/follower-args" "$OUT/bin/store-bootstrap"
 
 BIN="$OUT/bin/agave-validator"
 SO="$OUT/lib/libshadow_store.so"
@@ -79,6 +83,13 @@ FOLLOWER_FLAGS=$("$BIN" --help 2>&1 | grep -c -- '--follower' || true)
   # records the exact command line this bundle will actually exec.
   echo "  argv it produces from the bundled config.json:"
   ( cd "$OUT" && ./bin/follower-args config.json 2>&1 | sed 's/^/    /' )
+  echo
+  echo "store-bootstrap"
+  echo "  size:   $(stat -c%s "$OUT/bin/store-bootstrap") bytes"
+  echo "  sha256: $(sha256sum "$OUT/bin/store-bootstrap" | cut -d' ' -f1)"
+  echo "  Loads an extracted snapshot into the store. REQUIRED before"
+  echo "  authoritative mode: the source refuses to serve or be the durable"
+  echo "  tier from a store with no checkpoint."
   echo
   echo "minimum host libraries"
   echo "  The highest symbol version each file needs. That maximum is what"

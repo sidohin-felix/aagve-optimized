@@ -1,0 +1,65 @@
+From 9ebce40f51bde0ebe956ee5efa103f6fc4215f28 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 10:28:33 +0000
+Subject: [PATCH 9/9] state-store-source: report what is in effect, not what
+ was requested
+
+The startup line printed config.serve, so a node whose serving had just
+been refused logged "serving=true" three lines under the refusal that
+denied it. A status line contradicting the lines above it is worse than
+none. It now reports the effective serving and authoritative flags and
+names the requested values separately.
+
+The refusal message also pointed at `cargo run --example scan`, which
+measures a snapshot without loading it and leaves no store behind -- so
+following it would have changed nothing and the refusal would have
+repeated. It now names store-bootstrap, which actually loads one.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 732725b..5e8fc8c 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -136,9 +136,10 @@ impl StateStoreSource {
+                     "state-store source: this store has no checkpoint, so it has \
+                      never been bootstrapped. Refusing to serve reads or act as \
+                      the durable tier from an empty store. Observing only. \
+-                     Bootstrap it from a snapshot first: \
+-                     `cargo run --release --example scan -p snapshot-reader -- \
+-                     <extracted-snapshot>`"
++                     Bootstrap it from a snapshot first \
++                     with `store-bootstrap --snapshot <extracted> --store \
++                     <this path>`. NOT the `scan` example: that measures a \
++                     snapshot without loading it and leaves no store behind."
+                 );
+                 false
+             }
+@@ -159,12 +160,20 @@ impl StateStoreSource {
+         if config.authoritative && !bootstrapped {
+             log::error!("state-store source: AUTHORITATIVE was asked for and is refused");
+         }
++        // Report what is IN EFFECT, and separately what was asked for. This
++        // line used to print `config.serve` -- the request -- so a node whose
++        // serving had just been refused still logged `serving=true` three
++        // lines below the refusal. A status line that contradicts the lines
++        // above it is worse than no status line.
+         log::info!(
+-            "state-store source: opened {:?}, checkpoint {:?}, hash {}, serving={}",
++            "state-store source: opened {:?}, checkpoint {:?}, hash {}, \
++             serving={serve} authoritative={authoritative} \
++             (requested serve={} authoritative={})",
+             config.path,
+             store.checkpoint().ok().flatten().map(|c| c.slot),
+             store.lt_hash_checksum(),
+             config.serve,
++            config.authoritative,
+         );
+         Ok(Self {
+             store: RwLock::new(store),
+-- 
+2.43.0
+

@@ -331,8 +331,12 @@ matched at slot 5306. That is evidence about the store, not about this seam.
 ### Running it
 
 ```bash
-# Bootstrap a store from a real snapshot, offline.
-cargo run --release --example scan -p snapshot-reader -- <extracted-snapshot>
+# Bootstrap a store from a real snapshot, offline. This is a prerequisite for
+# state 3, not a diagnostic: `scan` only MEASURES a snapshot and leaves no
+# store behind, which is what every earlier version of this instruction said.
+cargo run --release --bin store-bootstrap -p snapshot-reader -- \
+  --snapshot <extracted-snapshot> --store /data/solana/state-store \
+  --expect-hash <CHECKSUM from the archive filename>
 ```
 
 Then one state at a time, never skipping ahead:

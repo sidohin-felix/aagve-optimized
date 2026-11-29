@@ -12,6 +12,10 @@ state-store = { workspace = true }
 memmap2 = "0.9"
 thiserror.workspace = true
 
+[[bin]]
+name = "store-bootstrap"
+path = "src/bin/store-bootstrap.rs"
+
 [dev-dependencies]
 tempfile = "3"
 # For the two program IDs Agave's index generation asks about

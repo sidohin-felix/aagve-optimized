@@ -1,0 +1,240 @@
+//! Load an extracted snapshot into a state-store, so a node can run
+//! authoritative.
+//!
+//! This is a **prerequisite**, not a diagnostic. In authoritative mode the
+//! append-vecs are not the truth: Agave's startup index generation is answered
+//! from the store, so a store that has never been bootstrapped answers with an
+//! identity hash and a capitalization of zero. The source refuses to serve or
+//! be authoritative from such a store, and this is the tool that fixes that.
+//!
+//! ```bash
+//! store-bootstrap --snapshot <extracted-snapshot> --store /data/solana/state-store
+//! ```
+//!
+//! `--snapshot` is a directory containing `accounts/`, or an `accounts/`
+//! directory itself — i.e. an *extracted* archive, not the `.tar.zst`.
+//!
+//! Do not confuse this with the `scan` example, which measures a snapshot
+//! **without loading it** and leaves no store behind. Every earlier
+//! instruction in this repository pointed at `scan` for bootstrapping; that
+//! was wrong, and this binary is what those instructions meant.
+
+use {
+    snapshot_reader::Loader,
+    state_store::{StateStore, StoreConfig},
+    std::{path::PathBuf, process::ExitCode, time::Instant},
+};
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+struct Args {
+    snapshot: PathBuf,
+    store: PathBuf,
+    active_accounts: usize,
+    record_capacity: usize,
+    streaming: bool,
+    expect_hash: Option<String>,
+}
+
+fn usage() -> &'static str {
+    "\
+store-bootstrap --snapshot <dir> --store <dir> [options]
+
+  --snapshot <dir>          An EXTRACTED snapshot (containing accounts/), or an
+                            accounts/ directory. Not a .tar.zst.
+  --store <dir>             Where the MDBX store lives. Created if absent.
+  --active-accounts <n>     RAM tier size. Default 8388608.
+  --record-capacity <n>     Record slab size. Default 2x active-accounts.
+  --streaming               Load in slot order without sorting in memory.
+                            Slower per record but bounded RAM; use for a
+                            mainnet snapshot that will not fit.
+  --expect-hash <checksum>  Fail unless the resulting lattice hash equals this.
+                            A snapshot archive's filename carries it:
+                            snapshot-<slot>-<CHECKSUM>.tar.zst
+"
+}
+
+fn parse() -> Result<Args, String> {
+    let mut snapshot = None;
+    let mut store = None;
+    let mut active_accounts = 8_388_608usize;
+    let mut record_capacity = None;
+    let mut streaming = false;
+    let mut expect_hash = None;
+
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--snapshot" => snapshot = Some(PathBuf::from(value("--snapshot")?)),
+            "--store" => store = Some(PathBuf::from(value("--store")?)),
+            "--active-accounts" => {
+                active_accounts = value("--active-accounts")?
+                    .parse()
+                    .map_err(|e| format!("--active-accounts: {e}"))?
+            }
+            "--record-capacity" => {
+                record_capacity = Some(
+                    value("--record-capacity")?
+                        .parse()
+                        .map_err(|e| format!("--record-capacity: {e}"))?,
+                )
+            }
+            "--streaming" => streaming = true,
+            "--expect-hash" => expect_hash = Some(value("--expect-hash")?),
+            "-h" | "--help" => return Err("help".to_string()),
+            other => return Err(format!("unexpected argument {other}")),
+        }
+    }
+    Ok(Args {
+        snapshot: snapshot.ok_or("--snapshot is required")?,
+        store: store.ok_or("--store is required")?,
+        record_capacity: record_capacity.unwrap_or(active_accounts.saturating_mul(2)),
+        active_accounts,
+        streaming,
+        expect_hash,
+    })
+}
+
+fn main() -> ExitCode {
+    let args = match parse() {
+        Ok(a) => a,
+        Err(e) => {
+            if e == "help" {
+                print!("{}", usage());
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("error: {e}\n\n{}", usage());
+            return ExitCode::from(2);
+        }
+    };
+
+    if !args.snapshot.exists() {
+        eprintln!("error: no such snapshot directory: {:?}", args.snapshot);
+        eprintln!("note: this takes an EXTRACTED snapshot, not a .tar.zst archive.");
+        return ExitCode::from(2);
+    }
+    if let Err(e) = std::fs::create_dir_all(&args.store) {
+        eprintln!("error: cannot create {:?}: {e}", args.store);
+        return ExitCode::from(2);
+    }
+
+    // Refuse to load into a store that already holds state. Loading twice
+    // would overwrite records whose newer versions came from replay, which is
+    // silent corruption rather than a visible failure.
+    let mut store = match StateStore::open(
+        &args.store,
+        StoreConfig {
+            active_accounts: args.active_accounts,
+            record_capacity: args.record_capacity,
+            ..StoreConfig::default()
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot open the store at {:?}: {e}", args.store);
+            return ExitCode::FAILURE;
+        }
+    };
+    match store.checkpoint() {
+        Ok(Some(c)) => {
+            eprintln!(
+                "error: this store already has a checkpoint at slot {}. Bootstrapping \
+                 again would overwrite records that replay may have advanced past, \
+                 which corrupts silently. Delete {:?} first if that is what you want.",
+                c.slot, args.store
+            );
+            return ExitCode::FAILURE;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("error: cannot read the store's checkpoint: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!(
+        "bootstrapping {:?}\n  from {:?}\n  RAM tier {} accounts, slab {}, {} load",
+        args.store,
+        args.snapshot,
+        args.active_accounts,
+        args.record_capacity,
+        if args.streaming { "streaming" } else { "sorted" },
+    );
+
+    let loader = Loader::new();
+    let start = Instant::now();
+    let report = if args.streaming {
+        loader.load(&mut store, &args.snapshot)
+    } else {
+        loader.load_sorted_in_memory(&mut store, &args.snapshot)
+    };
+    let report = match report {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: loading failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let secs = start.elapsed().as_secs_f64();
+
+    let checksum = store.lt_hash_checksum().to_string();
+    println!(
+        "loaded {} records from {} files in {:.1}s ({:.0} records/s)\n  \
+         {} of account data, {} dead, {} flushes, highest slot {}\n  \
+         lattice hash {}",
+        report.records,
+        report.files,
+        secs,
+        report.records as f64 / secs.max(1e-9),
+        human(report.data_bytes as u64),
+        report.dead,
+        report.flushes,
+        report.highest_slot,
+        checksum,
+    );
+
+    match store.checkpoint() {
+        Ok(Some(c)) => println!("  checkpoint slot {}", c.slot),
+        Ok(None) => {
+            eprintln!(
+                "error: the load left no checkpoint, so the source would still refuse \
+                 to serve. This is a bug, not a configuration problem."
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("error: cannot read the checkpoint back: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(expected) = &args.expect_hash {
+        if &checksum != expected {
+            eprintln!(
+                "error: lattice hash mismatch.\n  expected {expected}\n  got      {checksum}\n\
+                 The store does not hold the state that snapshot describes. Do not run \
+                 authoritative against it."
+            );
+            return ExitCode::FAILURE;
+        }
+        println!("  hash matches --expect-hash");
+    } else {
+        println!(
+            "note: pass --expect-hash <checksum from the archive filename> to have this \
+             verified rather than merely reported."
+        );
+    }
+
+    println!("\ndone. The source will now accept SERVE and AUTHORITATIVE for this store.");
+    ExitCode::SUCCESS
+}
