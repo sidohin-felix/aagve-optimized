@@ -123,8 +123,11 @@ fn parse() -> Result<Args, String> {
 ///
 /// Only called on a store this run created, and only when leaving it would be
 /// worse than removing it.
+/// The name of the in-progress marker. A store carrying this is mid-load.
+pub const IN_PROGRESS: &str = ".bootstrap-in-progress";
+
 fn wipe(dir: &std::path::Path) -> std::io::Result<()> {
-    for name in ["mdbx.dat", "mdbx.lck"] {
+    for name in ["mdbx.dat", "mdbx.lck", IN_PROGRESS] {
         let p = dir.join(name);
         if p.exists() {
             std::fs::remove_file(&p)?;
@@ -210,6 +213,20 @@ fn main() -> ExitCode {
             args.flush_every, args.record_capacity
         );
         return ExitCode::from(2);
+    }
+
+    // A load flushes periodically, and every flush persists the checkpoint.
+    // So a store is checkpointed -- and therefore looks bootstrapped -- from
+    // the first flush onwards, long before it is complete. The failure paths
+    // below delete it, but that does nothing for the window while a load is
+    // still running: anything opening the store during it sees a valid
+    // checkpoint at a partial slot. Observed for real at slot 327066037 of
+    // 475287653.
+    //
+    // This marker closes that window. The source refuses a store carrying it.
+    if let Err(e) = std::fs::write(args.store.join(IN_PROGRESS), "loading\n") {
+        eprintln!("error: cannot write the in-progress marker: {e}");
+        return ExitCode::FAILURE;
     }
 
     let loader = Loader::new().flush_every(args.flush_every);
@@ -327,6 +344,16 @@ fn main() -> ExitCode {
         );
     }
 
+    // Only now is the store complete, so only now does the marker come off.
+    if let Err(e) = std::fs::remove_file(args.store.join(IN_PROGRESS)) {
+        eprintln!(
+            "error: the load succeeded but the in-progress marker could not be \
+             removed ({e}). The source will keep refusing this store until \
+             {:?} is deleted.",
+            args.store.join(IN_PROGRESS)
+        );
+        return ExitCode::FAILURE;
+    }
     println!("\ndone. The source will now accept SERVE and AUTHORITATIVE for this store.");
     ExitCode::SUCCESS
 }

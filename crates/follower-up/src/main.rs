@@ -18,6 +18,14 @@
 //!
 //! It does **not** fetch a snapshot. Downloading one is Agave's job and it
 //! does it well; this refuses with instructions instead of reimplementing it.
+//!
+//! It also does not override the environment. The seam variables default to
+//! authoritative mode here, but anything already set -- by systemd's
+//! `EnvironmentFile`, say -- wins, so `state-store.env` remains the one place
+//! an operator picks a state.
+
+/// Shared with store-bootstrap: a store carrying this file is mid-load.
+const IN_PROGRESS: &str = ".bootstrap-in-progress";
 
 use {
     follower_config::Document,
@@ -138,7 +146,31 @@ fn main() -> ExitCode {
         }
     };
 
-    let store_path = doc.shadow.store_path.clone();
+    // AGAVE_STATE_STORE_PATH wins over the config's shadow.store_path, for the
+    // same reason the other variables do: the environment is where an operator
+    // picks the seam's settings, and state-store.env documents it as the one
+    // place to edit.
+    //
+    // This is not hypothetical. On the first real box the two disagreed --
+    // the config said shadow-store, left over from the Geyser-plugin era,
+    // while the env file and the running bootstrap used state-store. Reading
+    // the config alone would have prepared a store nothing would ever open.
+    let store_path = match std::env::var("AGAVE_STATE_STORE_PATH") {
+        Ok(p) if !p.is_empty() => {
+            let p = PathBuf::from(p);
+            if p != doc.shadow.store_path {
+                say(
+                    "store",
+                    &format!(
+                        "using {p:?} from AGAVE_STATE_STORE_PATH; the config says {:?}",
+                        doc.shadow.store_path
+                    ),
+                );
+            }
+            p
+        }
+        _ => doc.shadow.store_path.clone(),
+    };
     let active = env_usize("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", doc.shadow.active_accounts);
     let capacity = env_usize("AGAVE_STATE_STORE_RECORD_CAPACITY", doc.shadow.record_capacity);
 
@@ -154,9 +186,20 @@ fn main() -> ExitCode {
         },
     ) {
         Ok(store) => match store.checkpoint() {
-            Ok(Some(c)) => {
+            Ok(Some(c)) if !store_path.join(IN_PROGRESS).exists() => {
                 say("store", &format!("already bootstrapped to slot {}", c.slot));
                 true
+            }
+            Ok(Some(c)) => {
+                say(
+                    "store",
+                    &format!(
+                        "checkpoint at slot {} but {IN_PROGRESS} is present: a load was \
+                         interrupted, so this store is incomplete. Starting over.",
+                        c.slot
+                    ),
+                );
+                false
             }
             Ok(None) => false,
             Err(e) => {
@@ -281,6 +324,15 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        // See store-bootstrap: a flush persists the checkpoint, so the store
+        // looks bootstrapped from the first flush onwards. The marker is what
+        // stops anything opening it mid-load and treating a partial slot as
+        // complete state.
+        if let Err(e) = std::fs::write(store_path.join(IN_PROGRESS), "loading\n") {
+            eprintln!("error: cannot write the in-progress marker: {e}");
+            return ExitCode::FAILURE;
+        }
+
         let flush_every = env_usize("AGAVE_STATE_STORE_FLUSH_EVERY", 1_000_000).min(capacity / 2);
         let report = Loader::new().flush_every(flush_every).load(&mut store, &work);
         let report = match report {
@@ -293,6 +345,7 @@ fn main() -> ExitCode {
                 drop(store);
                 let _ = std::fs::remove_file(store_path.join("mdbx.dat"));
                 let _ = std::fs::remove_file(store_path.join("mdbx.lck"));
+                let _ = std::fs::remove_file(store_path.join(IN_PROGRESS));
                 eprintln!("note: removed the partially loaded store at {store_path:?}");
                 return ExitCode::FAILURE;
             }
@@ -317,10 +370,18 @@ fn main() -> ExitCode {
             drop(store);
             let _ = std::fs::remove_file(store_path.join("mdbx.dat"));
             let _ = std::fs::remove_file(store_path.join("mdbx.lck"));
+            let _ = std::fs::remove_file(store_path.join(IN_PROGRESS));
             eprintln!("note: removed the store, since its contents are wrong.");
             return ExitCode::FAILURE;
         }
         say("bootstrap", "hash matches the archive filename");
+        if let Err(e) = std::fs::remove_file(store_path.join(IN_PROGRESS)) {
+            eprintln!(
+                "error: the load succeeded but the in-progress marker could not be \
+                 removed ({e}); the source will keep refusing this store."
+            );
+            return ExitCode::FAILURE;
+        }
 
         // ---- phase 5: hand the unpacked snapshot to Agave --------------
         // Agave would otherwise decompress the same 127 GB again. What it
@@ -347,22 +408,46 @@ fn main() -> ExitCode {
         v.extend(doc.validator_args());
         v
     };
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+
+    // Fill in the seam variables, but never override one that is already set.
+    //
+    // systemd's EnvironmentFile is how the operator chooses a state, and
+    // state-store.env documents that as the one place to edit. A tool that
+    // silently forced AUTHORITATIVE would make that file a lie -- somebody
+    // who had deliberately commented a line out would get it anyway. So the
+    // defaults here apply only where the environment is silent, and the
+    // effective mode is printed either way.
+    let mut defaults = vec![
+        ("AGAVE_STATE_STORE_PATH", store_path.display().to_string()),
+        ("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", active.to_string()),
+        ("AGAVE_STATE_STORE_RECORD_CAPACITY", capacity.to_string()),
+        ("AGAVE_STATE_STORE_SERVE", "1".to_string()),
+        ("AGAVE_STATE_STORE_AUTHORITATIVE", "1".to_string()),
+        ("AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS", "1".to_string()),
+    ];
+    for (k, v) in defaults.drain(..) {
+        match std::env::var(k) {
+            Ok(existing) => say("env", &format!("{k}={existing} (from the environment)")),
+            Err(_) => {
+                say("env", &format!("{k}={v} (default)"));
+                cmd.env(k, v);
+            }
+        }
+    }
+
+    // Printed after the env decisions, so `--no-exec` is a usable preview of
+    // the mode the node would come up in -- which is the main reason to have
+    // it. It used to return before any of this was worked out.
     say("run", &format!("exec {}", argv[0]));
     if no_exec {
         say("run", "--no-exec given, stopping here");
         return ExitCode::SUCCESS;
     }
 
-    use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .env("AGAVE_STATE_STORE_PATH", &store_path)
-        .env("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", active.to_string())
-        .env("AGAVE_STATE_STORE_RECORD_CAPACITY", capacity.to_string())
-        .env("AGAVE_STATE_STORE_SERVE", "1")
-        .env("AGAVE_STATE_STORE_AUTHORITATIVE", "1")
-        .env("AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS", "1")
-        .exec();
+    let err = cmd.exec();
     eprintln!("error: could not exec {}: {err}", argv[0]);
     ExitCode::FAILURE
 }

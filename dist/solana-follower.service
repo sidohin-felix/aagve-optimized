@@ -30,7 +30,15 @@ LimitNPROC=1000000
 # run.sh refuses to start if the kernel is not tuned (net.core.rmem_max and
 # friends), failing loudly here rather than letting Agave die on an
 # "OS network limit test failed" that explains nothing. See INSTALL.md.
-ExecStart=/data/solana/run.sh
+# follower-up, not run.sh, because authoritative mode needs the store
+# bootstrapped before the validator starts and that cannot be expressed as a
+# flag. It is idempotent and each phase says why it is skipping, so a restart
+# re-runs it and does only what is left; once the store is bootstrapped it goes
+# straight to exec. It execs the validator in place, so systemd still tracks
+# one process and ExecStop below still applies.
+#
+# For a node that is NOT using the store, run.sh is still the right ExecStart.
+ExecStart=/data/solana/bin/follower-up /data/solana/config.json
 
 # Ask the validator to shut down through its admin socket rather than taking
 # SIGTERM mid-write: it flushes the accounts write cache on the way out, and

@@ -66,5 +66,11 @@
     "follower_no_serve_repair": true,
     "gossip_validators": [],
     "extra_args": []
+  },
+  "shadow": {
+    "store_path": "/data/solana/state-store",
+    "active_accounts": 8388608,
+    "record_capacity": 16777216,
+    "snapshot_archives_dir": "/data/solana/snapshots/remote"
   }
 }
