@@ -1,0 +1,85 @@
+{
+  "libpath": "/data/solana/lib/libzmq_transfers.so",
+
+  "plugin": {
+    "endpoint": "tcp://127.0.0.1:5556",
+    "wire_format": "msgpack",
+    "mints": [
+      "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+      "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+    ],
+    "publish_sol": true,
+    "publish_failed": false,
+    "decode_instructions": true,
+    "collect_memos": true,
+    "skip_fee_only_sol": true,
+    "publish_unconfirmed": false,
+    "queue_capacity": 65536,
+    "sndhwm": 100000,
+    "max_pending_banks": 512,
+    "max_pending_messages_per_bank": 200000,
+    "stats_every_slots": 1000
+  },
+
+  "subscriber": {
+    "endpoint": null,
+    "wire_format": null,
+    "mints": [],
+    "sol": false,
+    "slots": true,
+    "all": true,
+    "limit": null,
+    "quiet": false
+  },
+
+  "validator": {
+    "binary": "/data/solana/bin/agave-validator",
+
+    "identity": "/data/solana/identity.json",
+
+    "ledger": "/data/solana/ledger",
+    "accounts": "/data/solana/accounts",
+    "snapshots": "/data/solana/snapshots",
+    "log": "/data/solana/log/validator.log",
+
+    "entrypoints": [
+      "entrypoint.mainnet-beta.solana.com:8001",
+      "entrypoint2.mainnet-beta.solana.com:8001",
+      "entrypoint3.mainnet-beta.solana.com:8001",
+      "entrypoint4.mainnet-beta.solana.com:8001",
+      "entrypoint5.mainnet-beta.solana.com:8001"
+    ],
+    "expected_genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    "known_validators": [],
+    "only_known_rpc": false,
+
+    "dynamic_port_range": "8000-8030",
+    "wal_recovery_mode": "skip_any_corrupted_record",
+
+    "no_voting": true,
+    "private_rpc": true,
+    "rpc_bind_address": "127.0.0.1",
+    "rpc_port": 8899,
+
+    "accounts_index_limit": "25GB",
+    "accounts_db_write_cache_limit": "2GB",
+
+    "no_incremental_snapshots": true,
+    "snapshot_interval_slots": 50000,
+    "maximum_full_snapshots_to_retain": 1,
+    "limit_blockstore_size": 100000000,
+
+    "log_messages_bytes_limit": 1024,
+    "replay_transactions_threads": 8,
+    "tpu_sigverify_threads": 1,
+
+    "no_xdp": true,
+    "no_port_check": false,
+
+    "follower": true,
+    "follower_no_serve_repair": true,
+
+    "gossip_validators": [],
+    "extra_args": []
+  }
+}

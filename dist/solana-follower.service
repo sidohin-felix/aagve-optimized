@@ -1,5 +1,5 @@
 [Unit]
-Description=Solana verifying follower with ZMQ transfer stream
+Description=Solana verifying follower, accounts served from state-store
 Documentation=file:/data/solana/INSTALL.md
 After=network-online.target
 Wants=network-online.target
@@ -11,6 +11,14 @@ Group=solana
 
 WorkingDirectory=/data/solana
 Environment=FOLLOWER_CONFIG=/data/solana/config.json
+
+# Which of the three state-store states the node runs in. Everything about the
+# seam is set here and nowhere else, so changing state is editing one file and
+# restarting -- not editing a command line.
+#
+# `-` means a missing file is not a startup failure: without it the node simply
+# runs as a stock follower, which is the correct fallback.
+EnvironmentFile=-/data/solana/state-store.env
 
 # The single most common reason an Agave node dies minutes after starting. The
 # default is 1024, and Agave opens a file per account storage file, so it
@@ -52,6 +60,10 @@ PrivateTmp=true
 ProtectSystem=full
 ProtectHome=true
 ReadWritePaths=/data/solana
+
+# MDBX maps its database file. ProtectSystem=full already leaves /data writable,
+# but the memory map needs the mount to allow it, so keep /data/solana off a
+# noexec/nodev mount if you move it.
 
 [Install]
 WantedBy=multi-user.target

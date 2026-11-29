@@ -467,5 +467,15 @@ mod duplicate_tests {
             !c.to_args(Path::new(".")).contains(&"--full-rpc-api".to_string()),
             "the store cannot back a full RPC API: no indexed getProgramAccounts"
         );
+        // run.sh execs argv[0] directly and only resolves a `./`-prefixed
+        // path against the bundle. The default is the bare name
+        // "agave-validator", which is neither -- a config that leaves this
+        // field out ships a bundle whose systemd unit dies on
+        // "validator binary not found". That is exactly what happened.
+        assert!(
+            c.binary.starts_with('/') || c.binary.starts_with("./"),
+            "binary must be absolute or ./-relative for run.sh to exec it, got {:?}",
+            c.binary
+        );
     }
 }

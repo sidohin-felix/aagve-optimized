@@ -1,20 +1,31 @@
-# Solana follower — portable Linux bundle
+# Solana follower — host setup
 
-A non-voting Agave follower that verifies mainnet and streams finalized SOL,
-SPL Token and Token-2022 transfers over ZMQ, storing none of them.
+A non-voting Agave follower that verifies mainnet. **This file covers the host:
+kernel tuning, file descriptors and hardware.** Both of the first two are
+mandatory — Agave refuses to start without the tuning and dies minutes in
+without the descriptors.
+
+For what to upload and how to run it, read `DEPLOY.md`. For what the thing
+does and does not prove, read `README.md`.
 
 ## What is in here
 
 | Path | What it is |
 | --- | --- |
-| `bin/agave-validator` | Agave `27e36ed` **patched** with `--follower`. Release build. |
-| `lib/libzmq_transfers.so` | The Geyser plugin. libzmq is linked statically — no libzmq package needed. |
-| `bin/zmq-xfer-sub` | Subscriber for the stream. Prints JSON lines, reports gaps. |
-| `bin/follower-args` | Turns `config.json` into the `agave-validator` command line. |
-| `bin/mdbx-bench` | Measures MDBX page structure and write amplification. |
+| `bin/agave-validator` | Agave 5.0.0-alpha.1 **patched** with `--follower` and the state-store seam. Release build. |
+| `lib/libshadow_store.so` | The Geyser plugin: the same store, reached without patching Agave. Exports `_create_plugin`. MDBX is linked statically — no libmdbx package needed. |
+| `bin/follower-args` | Turns `config.json` into the `agave-validator` command line. `run.sh` execs what it prints, so no flag list lives in a script. |
 | `config.json` | **The** config. Every tool reads it; none takes flags. |
-| `patches/` | The four-commit `--follower` series, to rebuild Agave yourself. |
-| `docs/` | Design notes, measurements, and what the patch does and does not prove. |
+| `state-store.env` | Which of the three seam states the node runs in. The only file to edit to change state. |
+| `solana-follower.service` | The systemd unit. Descriptor limits and a clean shutdown through the admin socket. |
+| `run.sh` | What the unit execs. Refuses to start on an untuned kernel. |
+| `DEPLOY.md` | Upload, install, start, and what to watch. |
+| `MANIFEST.txt` | Checksums, provenance, and which switches are set. |
+
+An earlier bundle shipped a ZMQ transfer-stream plugin
+(`lib/libzmq_transfers.so`, `bin/zmq-xfer-sub`) and the four-commit
+`--follower` patch series. That is a different track and is not in this
+bundle; the `.zip` in `dist/` still has it.
 
 ## Requirements
 

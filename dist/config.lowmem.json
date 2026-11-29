@@ -1,6 +1,7 @@
 {
   "libpath": "/data/solana/lib/libshadow_store.so",
   "validator": {
+    "binary": "/data/solana/bin/agave-validator",
     "identity": "/data/solana/identity.json",
     "ledger": "/data/solana/ledger",
     "accounts": "/data/solana/accounts",

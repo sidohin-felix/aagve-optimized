@@ -11,9 +11,21 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/lib"
 
 cp "$HOME/agave/target/release/agave-validator" "$OUT/bin/"
+# run.sh execs whatever follower-args prints, so a bundle without it is not
+# deployable -- an earlier bundle shipped with only the validator and the
+# plugin, and the systemd unit could not have started it.
+cp "$HOME/shadow-run/target/release/follower-args" "$OUT/bin/"
 cp "$HOME/shadow-run/target/release/libshadow_store.so" "$OUT/lib/"
-cp "$HOME/shadow-run/dist-staging/LOWMEM.md" "$OUT/README.md"
-cp "$HOME/shadow-run/dist-staging/config.lowmem.json" "$OUT/config.json"
+
+STAGE="$HOME/shadow-run/dist-staging"
+cp "$STAGE/LOWMEM.md"           "$OUT/README.md"
+cp "$STAGE/config.lowmem.json"  "$OUT/config.json"
+cp "$STAGE/DEPLOY.md"           "$OUT/DEPLOY.md"
+cp "$STAGE/INSTALL.md"          "$OUT/INSTALL.md"
+cp "$STAGE/state-store.env"     "$OUT/state-store.env"
+cp "$STAGE/run.sh"              "$OUT/run.sh"
+cp "$STAGE/solana-follower.service" "$OUT/solana-follower.service"
+chmod +x "$OUT/run.sh" "$OUT/bin/follower-args"
 
 BIN="$OUT/bin/agave-validator"
 SO="$OUT/lib/libshadow_store.so"
@@ -59,6 +71,14 @@ FOLLOWER_FLAGS=$("$BIN" --help 2>&1 | grep -c -- '--follower' || true)
   echo "  shared libraries needed:"
   ldd "$SO" | grep -oE '^\s+lib[a-z_.0-9-]+' | tr -d ' ' | sort -u | sed 's/^/    /'
   echo "    (MDBX is compiled in statically -- the host needs no libmdbx)"
+  echo
+  echo "follower-args"
+  echo "  size:   $(stat -c%s "$OUT/bin/follower-args") bytes"
+  echo "  sha256: $(sha256sum "$OUT/bin/follower-args" | cut -d' ' -f1)"
+  # It reads config.json and prints argv. Running it here means the manifest
+  # records the exact command line this bundle will actually exec.
+  echo "  argv it produces from the bundled config.json:"
+  ( cd "$OUT" && ./bin/follower-args config.json 2>&1 | sed 's/^/    /' )
   echo
   echo "minimum host libraries"
   echo "  The highest symbol version each file needs. That maximum is what"
