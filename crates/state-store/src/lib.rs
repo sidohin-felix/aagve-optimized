@@ -97,6 +97,17 @@ const META_LT_HASH: &[u8] = b"accounts_lt_hash";
 const META_CAPITALIZATION: &[u8] = b"capitalization";
 const META_DATA_LEN: &[u8] = b"accounts_data_len";
 const META_LIVE_ACCOUNTS: &[u8] = b"live_accounts";
+/// Owners the store's owner index actually covers, for every record in it.
+///
+/// Kept because the fast path's precondition is a property of the *store*, not
+/// of whoever opened it. It used to ask `self.config.indexed_owners` -- the
+/// current opener's intention -- which says nothing about whether the index was
+/// ever populated. `store-bootstrap` opened with `StoreConfig::default()`, so
+/// `bulk_load` established the totals and built no index at all; the seam then
+/// opened claiming stake and vote, its own config satisfied the check, and the
+/// fast path was one step from answering with empty owner lists. Agave builds
+/// the stakes cache from those lists.
+const META_INDEXED_OWNERS: &[u8] = b"indexed_owners";
 
 /// Bumped when the on-disk layout changes in a way an older build would
 /// misread. Checked on open.
@@ -849,6 +860,9 @@ impl StateStore {
         // committed without the writes it describes would be worse than no
         // total at all, because it would be believed.
         Self::apply_totals(&txn, &meta, &totals)?;
+        // And for the same reason as in `bulk_load`: a flush that maintained
+        // no owner's index must not leave the store claiming coverage.
+        Self::narrow_owner_claim(&txn, &meta, &self.config.indexed_owners)?;
         txn.commit()?;
 
         Ok(BatchOutcome {
@@ -945,16 +959,24 @@ impl StateStore {
         &self,
         owners: &[Pubkey],
     ) -> Result<Option<BootstrapInfo>, StoreError> {
+        let txn = self.db.begin_ro_txn()?;
+        let meta = txn.open_table(Some(TABLE_META))?;
+
         // Owner lists can only come from the index, so an owner that is asked
         // about but not indexed means the fast path cannot answer. Returning a
         // partial list would be worse than scanning: Agave builds the stakes
         // cache from it.
-        if owners.iter().any(|o| !self.indexed_owners().contains(o)) {
+        //
+        // Asked of the STORE, not of `self.config.indexed_owners`. The config
+        // is what this opener intends to maintain from now on, which says
+        // nothing about the records already in the store -- and a store
+        // bootstrapped by a tool that configured no owners has established
+        // totals and an empty index, which the opener's own config cannot
+        // detect.
+        let covered = Self::read_owner_claim(&txn, &meta)?;
+        if owners.iter().any(|o| !covered.contains(o)) {
             return Ok(None);
         }
-
-        let txn = self.db.begin_ro_txn()?;
-        let meta = txn.open_table(Some(TABLE_META))?;
         let (Some(capitalization), Some(accounts_data_len), Some(live_accounts)) = (
             Self::read_total(&txn, &meta, META_CAPITALIZATION)?,
             Self::read_total(&txn, &meta, META_DATA_LEN)?,
@@ -1057,6 +1079,12 @@ impl StateStore {
         ] {
             txn.put(&meta, key, value.to_le_bytes(), WriteFlags::UPSERT)?;
         }
+        // The scan just built the index for every configured owner over the
+        // whole store, so this is the one place the claim is set outright
+        // rather than narrowed.
+        let owners = self.config.indexed_owners.clone();
+        Self::narrow_owner_claim(&txn, &meta, &[])?;
+        Self::narrow_owner_claim(&txn, &meta, &owners)?;
         txn.commit()?;
         Ok(())
     }
@@ -1316,6 +1344,9 @@ impl StateStore {
                 WriteFlags::UPSERT,
             )?;
             Self::apply_totals(&txn, &meta, &totals)?;
+            // Establishing the totals without this would leave the store
+            // looking bootstrapped while its owner index is empty.
+            Self::narrow_owner_claim(&txn, &meta, &self.config.indexed_owners)?;
         }
         txn.commit()?;
         self.lt_hash = new_total;
@@ -1340,6 +1371,67 @@ impl StateStore {
     /// Owners whose accounts this store keeps an index for.
     fn indexed_owners(&self) -> &[Pubkey] {
         &self.config.indexed_owners
+    }
+
+    /// Owners the store claims its owner index covers.
+    ///
+    /// Absent means "covers nothing", which is the right answer for a store
+    /// written before this existed: its index may be empty or partial and
+    /// nothing recorded which.
+    fn read_owner_claim<K: libmdbx::TransactionKind>(
+        txn: &libmdbx::Transaction<'_, K, NoWriteMap>,
+        meta: &libmdbx::Table<'_>,
+    ) -> Result<Vec<Pubkey>, StoreError> {
+        let Some(bytes) = txn.get::<Vec<u8>>(meta, META_INDEXED_OWNERS)? else {
+            return Ok(Vec::new());
+        };
+        Ok(bytes
+            .chunks_exact(32)
+            .map(|c| {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(c);
+                k
+            })
+            .collect())
+    }
+
+    /// Narrow the claim to what this write actually maintained.
+    ///
+    /// Intersection, not replacement: a store is only covered for an owner if
+    /// *every* write into it maintained that owner's index. One `bulk_load`
+    /// with no owners configured is enough to make the whole store uncovered,
+    /// and saying so is the point -- the alternative is a confident empty list.
+    fn narrow_owner_claim(
+        txn: &libmdbx::Transaction<'_, libmdbx::RW, NoWriteMap>,
+        meta: &libmdbx::Table<'_>,
+        maintained: &[Pubkey],
+    ) -> Result<(), StoreError> {
+        if maintained.is_empty() {
+            let _ = txn.del(meta, META_INDEXED_OWNERS, None)?;
+            return Ok(());
+        }
+        let existing = Self::read_owner_claim(txn, meta)?;
+        let kept: Vec<Pubkey> = if txn
+            .get::<Vec<u8>>(meta, META_INDEXED_OWNERS)?
+            .is_none()
+        {
+            maintained.to_vec()
+        } else {
+            existing
+                .into_iter()
+                .filter(|o| maintained.contains(o))
+                .collect()
+        };
+        if kept.is_empty() {
+            let _ = txn.del(meta, META_INDEXED_OWNERS, None)?;
+            return Ok(());
+        }
+        let mut flat = Vec::with_capacity(kept.len() * 32);
+        for o in &kept {
+            flat.extend_from_slice(o);
+        }
+        txn.put(meta, META_INDEXED_OWNERS, flat, WriteFlags::UPSERT)?;
+        Ok(())
     }
 
     /// Read a running total, treating absent as unknown rather than zero.

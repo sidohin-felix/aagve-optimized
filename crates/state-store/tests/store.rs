@@ -1369,3 +1369,97 @@ fn a_store_with_no_owner_index_at_all_is_still_answered_correctly() {
     );
     assert_eq!(fast, store.scan_for_bootstrap(&[stake]).expect("scan"));
 }
+
+/// A store bootstrapped with no owners configured must not claim coverage.
+///
+/// This is the shape `store-bootstrap` actually produced: it opened with
+/// `StoreConfig::default()`, so `bulk_load` established the totals and built no
+/// owner index. The fast path's precondition used to be
+/// `self.config.indexed_owners` -- the *opener's* intention -- so the seam,
+/// opening with stake and vote configured, satisfied it against its own config
+/// and was one step from answering with empty owner lists. Agave builds the
+/// stakes cache from those lists, so the quick wrong answer would have been
+/// far worse than the slow right one.
+///
+/// The observable cost of the old behaviour was 37 minutes of scan on the first
+/// start after every bootstrap. The hazard was that it might instead have been
+/// fast and wrong.
+#[test]
+fn a_store_bulk_loaded_without_owners_refuses_the_fast_path() {
+    let dir = TempStore::new("no-owner-claim");
+    let owner = [7u8; 32];
+    let keys: Vec<Pubkey> = (0..16u8).map(|i| [i; 32]).collect();
+
+    // Loaded by a tool that configured no indexed owners.
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(vec![])).unwrap();
+        let records = keys.iter().map(|k| AccountRecord {
+            key: *k,
+            lamports: 1_000,
+            owner,
+            executable: false,
+            rent_epoch: u64::MAX,
+            data: Box::new([]),
+            slot: 10,
+        });
+        store.bulk_load(10, records).unwrap();
+    }
+
+    // Reopened by something that intends to maintain that owner and asks about
+    // it. Its own config is satisfied; the store's coverage is not.
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(vec![owner])).unwrap();
+        let info = store.bootstrap_info(&[owner]).unwrap();
+        let listed = info.pubkeys_by_owner.get(&owner).expect("owner present");
+        assert_eq!(
+            listed.len(),
+            keys.len(),
+            "the answer must be the complete list, which means it had to scan \
+             rather than trust an index that was never built"
+        );
+    }
+
+    // And having scanned, it has built the index and may now answer quickly --
+    // with the same answer.
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(vec![owner])).unwrap();
+        let fast = store.bootstrap_info(&[owner]).unwrap();
+        assert_eq!(
+            fast.pubkeys_by_owner.get(&owner).map(|v| v.len()),
+            Some(keys.len()),
+            "the second start must be fast and still complete"
+        );
+    }
+}
+
+/// A bulk load that maintains the owners does claim coverage, so the first
+/// start after it is fast -- which is the whole point of the fix.
+#[test]
+fn a_store_bulk_loaded_with_owners_claims_coverage() {
+    let dir = TempStore::new("owner-claim");
+    let owner = [9u8; 32];
+    let keys: Vec<Pubkey> = (0..8u8).map(|i| [i + 100; 32]).collect();
+
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(vec![owner])).unwrap();
+        let records = keys.iter().map(|k| AccountRecord {
+            key: *k,
+            lamports: 500,
+            owner,
+            executable: false,
+            rent_epoch: u64::MAX,
+            data: Box::new([]),
+            slot: 11,
+        });
+        store.bulk_load(11, records).unwrap();
+    }
+
+    let mut store = StateStore::open(dir.path(), with_owners(vec![owner])).unwrap();
+    let info = store.bootstrap_info(&[owner]).unwrap();
+    assert_eq!(
+        info.pubkeys_by_owner.get(&owner).map(|v| v.len()),
+        Some(keys.len()),
+        "a load that built the index must leave it usable"
+    );
+    assert_eq!(info.live_accounts, keys.len() as u64);
+}

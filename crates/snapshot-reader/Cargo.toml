@@ -11,6 +11,9 @@ accounts-lt-hash = { workspace = true }
 state-store = { workspace = true }
 memmap2 = "0.9"
 thiserror.workspace = true
+# For `store-bootstrap --indexed-owners`: program ids are base58 everywhere a
+# human writes one, and hardcoding 32 raw bytes instead would be unreviewable.
+bs58.workspace = true
 
 [[bin]]
 name = "store-bootstrap"

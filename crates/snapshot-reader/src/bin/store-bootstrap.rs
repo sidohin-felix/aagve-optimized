@@ -47,6 +47,28 @@ struct Args {
     work: Option<PathBuf>,
     expect_hash: Option<String>,
     flush_every: usize,
+    indexed_owners: Vec<[u8; 32]>,
+}
+
+/// Agave's `INDEX_OWNERS_OF_INTEREST`: the owners `generate_index` asks a store
+/// to list accounts for, because the stakes cache is built from those lists.
+/// A store that does not cover them cannot answer startup's question and has to
+/// be rescanned in full.
+const DEFAULT_INDEXED_OWNERS: [&str; 2] = [
+    "Stake11111111111111111111111111111111111111",
+    "Vote111111111111111111111111111111111111111",
+];
+
+fn parse_owners(spec: &str) -> Result<Vec<[u8; 32]>, String> {
+    let mut out = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let mut key = [0u8; 32];
+        match bs58::decode(part).onto(&mut key) {
+            Ok(32) => out.push(key),
+            _ => return Err(format!("--indexed-owners: {part} is not a 32-byte base58 key")),
+        }
+    }
+    Ok(out)
 }
 
 fn usage() -> &'static str {
@@ -75,6 +97,13 @@ store-bootstrap --snapshot <dir> --store <dir> [options]
   --streaming               Load in slot order without sorting in memory.
                             Bounded RAM, but the insert rate DECAYS as the
                             B-tree grows. Prefer --bucketed.
+  --indexed-owners <csv>    Base58 owner ids whose accounts the store keeps an
+                            index for. Default: the stake and vote programs,
+                            which is what Agave's index generation asks for.
+                            A store bootstrapped without them establishes its
+                            totals but builds no index, and the first validator
+                            start then rescans every record -- 37 minutes on a
+                            mainnet store, measured.
   --expect-hash <checksum>  Fail unless the resulting lattice hash equals this.
                             A snapshot archive's filename carries it:
                             snapshot-<slot>-<CHECKSUM>.tar.zst
@@ -90,6 +119,7 @@ fn parse() -> Result<Args, String> {
     let mut bucketed = false;
     let mut buckets = snapshot_reader::bucketed::DEFAULT_BUCKETS;
     let mut work = None;
+    let mut indexed_owners: Option<Vec<[u8; 32]>> = None;
     let mut expect_hash = None;
     let mut flush_every = 1_000_000usize;
 
@@ -125,6 +155,9 @@ fn parse() -> Result<Args, String> {
             "--work" => work = Some(PathBuf::from(value("--work")?)),
             "--streaming" => streaming = true,
             "--expect-hash" => expect_hash = Some(value("--expect-hash")?),
+            "--indexed-owners" => {
+                indexed_owners = Some(parse_owners(&value("--indexed-owners")?)?)
+            }
             "-h" | "--help" => return Err("help".to_string()),
             other => return Err(format!("unexpected argument {other}")),
         }
@@ -133,6 +166,11 @@ fn parse() -> Result<Args, String> {
         snapshot: snapshot.ok_or("--snapshot is required")?,
         store: store.ok_or("--store is required")?,
         record_capacity: record_capacity.unwrap_or(active_accounts.saturating_mul(2)),
+        indexed_owners: match indexed_owners {
+            Some(owners) => owners,
+            None => parse_owners(&DEFAULT_INDEXED_OWNERS.join(","))
+                .expect("the built-in owner ids are valid base58"),
+        },
         active_accounts,
         streaming,
         bucketed,
@@ -192,6 +230,18 @@ fn main() -> ExitCode {
         StoreConfig {
             active_accounts: args.active_accounts,
             record_capacity: args.record_capacity,
+            // Not `default()`. With no owners configured, `bulk_load`
+            // establishes the store's totals and builds no owner index, and
+            // the store then looks bootstrapped while being unable to answer
+            // the one question startup asks it. The first validator start
+            // after such a bootstrap scanned all 1.24 billion records --
+            // 37 minutes, measured, on every single bootstrap -- to rebuild
+            // what this load could have built as it went.
+            //
+            // These are Agave's INDEX_OWNERS_OF_INTEREST, which is what
+            // `generate_index` asks for, so they are what the store has to
+            // cover.
+            indexed_owners: args.indexed_owners.clone(),
             ..StoreConfig::default()
         },
     ) {

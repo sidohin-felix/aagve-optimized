@@ -2116,6 +2116,7 @@ name = "snapshot-reader"
 version = "0.1.0"
 dependencies = [
  "accounts-lt-hash",
+ "bs58",
  "colored-index",
  "memmap2",
  "solana-sdk-ids",
