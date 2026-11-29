@@ -294,3 +294,81 @@ fn every_plausible_accounts_layout_is_found() {
     std::fs::write(t5.path().join("not-a-storage-file"), b"x").unwrap();
     assert!(storage_files(t5.path()).is_err());
 }
+
+/// A streaming load must survive more records than the slab can hold at once.
+///
+/// This is the mainnet failure in miniature: the loader flushed every
+/// `flush_every` records but never evicted, so residency grew until
+/// `SlabFull`. On the real snapshot it died after 2.5 GB of a 181 GB load.
+/// Here the slab is deliberately far smaller than the record count.
+#[test]
+fn a_streaming_load_outlives_a_slab_smaller_than_the_data() {
+    use {
+        snapshot_reader::Loader,
+        state_store::{StateStore, StoreConfig},
+    };
+
+    // The shared `record` helper keys off a single byte, so it can only make
+    // 256 distinct accounts. This one spreads a u64 over the whole key.
+    fn key_of(n: u64) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[0..8].copy_from_slice(&n.to_le_bytes());
+        k[8..16].copy_from_slice(&n.rotate_left(17).to_le_bytes());
+        k
+    }
+    fn wide_record(n: u64, lamports: u64) -> Vec<u8> {
+        let mut out = vec![0u8; STORE_META_OVERHEAD];
+        out[0..8].copy_from_slice(&7u64.to_le_bytes());
+        out[8..16].copy_from_slice(&0u64.to_le_bytes()); // no data
+        out[16..48].copy_from_slice(&key_of(n));
+        out[48..56].copy_from_slice(&lamports.to_le_bytes());
+        out[56..64].copy_from_slice(&u64::MAX.to_le_bytes()); // rent_epoch
+        out[96] = 0;
+        out.resize(aligned(out.len()), 0);
+        out
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = dir.path().join("accounts");
+    std::fs::create_dir_all(&accounts).unwrap();
+
+    let per_file = 400u64;
+    let files = 5u64;
+    for f in 0..files {
+        let mut bytes = Vec::new();
+        for i in 0..per_file {
+            let n = f * per_file + i;
+            bytes.extend_from_slice(&wide_record(n, 1_000 + n));
+        }
+        std::fs::write(accounts.join(format!("{}.0", f + 1)), &bytes).unwrap();
+    }
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(
+        store_dir.path(),
+        StoreConfig {
+            // Room for far fewer than the 2000 records about to arrive.
+            active_accounts: 256,
+            record_capacity: 512,
+            ..StoreConfig::default()
+        },
+    )
+    .expect("opens");
+
+    let report = Loader::new()
+        .flush_every(100)
+        .load(&mut store, dir.path())
+        .expect("a load larger than the slab must not fail");
+
+    assert_eq!(report.records as u64, files * per_file);
+    assert!(report.flushes > 1, "it should have flushed repeatedly");
+    assert!(
+        store.resident() <= 512,
+        "residency must stay inside the slab, got {}",
+        store.resident()
+    );
+    // And the data is really there, not merely un-crashed.
+    assert!(store.checkpoint().unwrap().is_some());
+    assert_eq!(store.get(&key_of(7)).unwrap().unwrap().lamports, 1_007);
+    assert_eq!(store.get(&key_of(1_999)).unwrap().unwrap().lamports, 2_999);
+}

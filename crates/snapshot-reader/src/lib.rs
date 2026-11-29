@@ -182,7 +182,9 @@ pub struct LoadReport {
 /// Loads a snapshot's accounts into a [`StateStore`].
 ///
 /// Streams: files are read in ascending slot order and records are written
-/// straight through, with a flush every `flush_every` records to bound RAM.
+/// straight through, with a flush every `flush_every` records, after which the
+/// RAM tier is aged, evicted and reclaimed so residency stays bounded. The
+/// flush alone does not bound it: a clean record still holds its slab slot.
 /// Nothing accumulates per-account state, so this works at mainnet scale.
 pub struct Loader {
     flush_every: usize,
@@ -262,6 +264,19 @@ impl Loader {
 
                 if since_flush >= self.flush_every {
                     store.flush(file.slot)?;
+                    // Flushing bounds *dirty* data, not residency: a flushed
+                    // record is clean but still occupies its slab slot. The
+                    // comment above used to claim the flush bounded RAM; it
+                    // does not, and a mainnet-sized load died with SlabFull
+                    // after 2.5 GB because nothing was ever evicted.
+                    //
+                    // A bootstrap writes and never reads, so residency buys
+                    // nothing here. `age` clears the referenced bits so CLOCK
+                    // will give the slots up, `evict` retires them, and
+                    // `maintain` reclaims -- retire alone does not free, by
+                    // design, because a reader may still hold the slot.
+                    store.age();
+                    store.evict(usize::MAX);
                     store.maintain();
                     report.flushes += 1;
                     since_flush = 0;

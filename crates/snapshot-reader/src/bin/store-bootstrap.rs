@@ -43,6 +43,7 @@ struct Args {
     record_capacity: usize,
     streaming: bool,
     expect_hash: Option<String>,
+    flush_every: usize,
 }
 
 fn usage() -> &'static str {
@@ -54,6 +55,11 @@ store-bootstrap --snapshot <dir> --store <dir> [options]
   --store <dir>             Where the MDBX store lives. Created if absent.
   --active-accounts <n>     RAM tier size. Default 8388608.
   --record-capacity <n>     Record slab size. Default 2x active-accounts.
+  --flush-every <n>         Records between flushes. Each flush also ages,
+                            evicts and reclaims the RAM tier, and those are
+                            full table sweeps -- so a larger batch means far
+                            fewer sweeps over a long load. Must stay inside
+                            --record-capacity. Default 1000000.
   --streaming               Load in slot order without sorting in memory.
                             Slower per record but bounded RAM; use for a
                             mainnet snapshot that will not fit.
@@ -70,6 +76,7 @@ fn parse() -> Result<Args, String> {
     let mut record_capacity = None;
     let mut streaming = false;
     let mut expect_hash = None;
+    let mut flush_every = 1_000_000usize;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -89,6 +96,11 @@ fn parse() -> Result<Args, String> {
                         .map_err(|e| format!("--record-capacity: {e}"))?,
                 )
             }
+            "--flush-every" => {
+                flush_every = value("--flush-every")?
+                    .parse()
+                    .map_err(|e| format!("--flush-every: {e}"))?
+            }
             "--streaming" => streaming = true,
             "--expect-hash" => expect_hash = Some(value("--expect-hash")?),
             "-h" | "--help" => return Err("help".to_string()),
@@ -102,7 +114,23 @@ fn parse() -> Result<Args, String> {
         active_accounts,
         streaming,
         expect_hash,
+        flush_every,
     })
+}
+
+
+/// Remove a store's files, leaving the directory itself.
+///
+/// Only called on a store this run created, and only when leaving it would be
+/// worse than removing it.
+fn wipe(dir: &std::path::Path) -> std::io::Result<()> {
+    for name in ["mdbx.dat", "mdbx.lck"] {
+        let p = dir.join(name);
+        if p.exists() {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -170,8 +198,21 @@ fn main() -> ExitCode {
         args.record_capacity,
         if args.streaming { "streaming" } else { "sorted" },
     );
+    println!("  flushing every {} records", args.flush_every);
 
-    let loader = Loader::new();
+    // A flush cannot hold more records than the slab, or the load fails with
+    // SlabFull before the first flush ever runs -- which is the shape of the
+    // bug this flag exists because of.
+    if args.flush_every >= args.record_capacity {
+        eprintln!(
+            "error: --flush-every ({}) must be smaller than --record-capacity ({}), \
+             or the RAM tier fills before the first flush.",
+            args.flush_every, args.record_capacity
+        );
+        return ExitCode::from(2);
+    }
+
+    let loader = Loader::new().flush_every(args.flush_every);
     let start = Instant::now();
     let report = if args.streaming {
         loader.load(&mut store, &args.snapshot)
@@ -182,6 +223,32 @@ fn main() -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("error: loading failed: {e}");
+            // A partial load is the dangerous outcome, not the visible one.
+            // The loader flushes periodically, and a flush persists the
+            // checkpoint -- so a load that dies halfway leaves a store that
+            // HAS a checkpoint while holding only part of the state. The
+            // source accepts any checkpointed store as bootstrapped, so that
+            // store would be served from, and be authoritative, over state
+            // that was never complete. Nothing downstream could tell.
+            //
+            // We know we created this store, because the run refused to start
+            // against one that already had a checkpoint. So removing it is
+            // sound, and leaving it is not.
+            drop(store);
+            match wipe(&args.store) {
+                Ok(()) => eprintln!(
+                    "note: removed the partially loaded store at {:?}. A half-loaded \
+                     store still carries a checkpoint from the last flush, which would \
+                     have been accepted as bootstrapped and served as complete state.",
+                    args.store
+                ),
+                Err(err) => eprintln!(
+                    "WARNING: could not remove the partially loaded store at {:?} \
+                     ({err}). DELETE IT BY HAND before starting a validator against \
+                     it: it carries a checkpoint and would be treated as complete.",
+                    args.store
+                ),
+            }
             // Worth naming, because the bare OS error sends you looking for a
             // permissions or path problem. A running validator creates and
             // deletes storage files continuously as it flushes, shrinks and
@@ -237,9 +304,19 @@ fn main() -> ExitCode {
         if &checksum != expected {
             eprintln!(
                 "error: lattice hash mismatch.\n  expected {expected}\n  got      {checksum}\n\
-                 The store does not hold the state that snapshot describes. Do not run \
-                 authoritative against it."
+                 The store does not hold the state that snapshot describes."
             );
+            // Same reasoning as a failed load: it has a checkpoint, so it
+            // would be accepted as complete. "Do not run authoritative
+            // against it" was advice; removing it is enforcement.
+            drop(store);
+            match wipe(&args.store) {
+                Ok(()) => eprintln!("note: removed the store, since its contents are wrong."),
+                Err(err) => eprintln!(
+                    "WARNING: could not remove {:?} ({err}). DELETE IT BY HAND.",
+                    args.store
+                ),
+            }
             return ExitCode::FAILURE;
         }
         println!("  hash matches --expect-hash");
