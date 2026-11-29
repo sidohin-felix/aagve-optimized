@@ -1,0 +1,413 @@
+//! One command that brings a follower up in authoritative mode.
+//!
+//! The procedure this replaces was six manual steps, and every one of them had
+//! a way to go wrong that cost an hour to discover: pointing the loader at
+//! `accounts/` instead of `accounts/run/`, bootstrapping from a half-rebuilt
+//! accounts directory, bootstrapping while the validator was still running,
+//! leaving a partially loaded store that looked complete, letting Agave
+//! decompress 127 GB a second time, and forgetting that snapshot generation
+//! cannot work once the append-vecs stop holding state.
+//!
+//! ```bash
+//! follower-up /data/solana/config.json
+//! ```
+//!
+//! Every phase is idempotent and says why it is skipping, so this is also the
+//! right thing to put in a systemd `ExecStart`: a restart re-runs it and it
+//! does only what is left.
+//!
+//! It does **not** fetch a snapshot. Downloading one is Agave's job and it
+//! does it well; this refuses with instructions instead of reimplementing it.
+
+use {
+    follower_config::Document,
+    snapshot_reader::Loader,
+    state_store::{StateStore, StoreConfig},
+    std::{
+        path::{Path, PathBuf},
+        process::ExitCode,
+        time::Instant,
+    },
+};
+
+fn say(phase: &str, msg: &str) {
+    println!("follower-up [{phase}] {msg}");
+}
+
+/// A snapshot archive, as its filename describes itself.
+struct Archive {
+    path: PathBuf,
+    slot: u64,
+    checksum: String,
+}
+
+/// `snapshot-<slot>-<checksum>.tar.zst`
+fn parse_archive(path: &Path) -> Option<Archive> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("snapshot-")?;
+    let stem = rest.strip_suffix(".tar.zst")?;
+    let (slot, checksum) = stem.split_once('-')?;
+    Some(Archive {
+        path: path.to_path_buf(),
+        slot: slot.parse().ok()?,
+        checksum: checksum.to_string(),
+    })
+}
+
+/// The newest full snapshot archive under `dir`, by slot.
+fn newest_archive(dir: &Path) -> Option<Archive> {
+    let mut best: Option<Archive> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if let Some(a) = parse_archive(&entry.path())
+            && best.as_ref().is_none_or(|b| a.slot > b.slot)
+        {
+            best = Some(a);
+        }
+    }
+    best
+}
+
+fn env_usize(name: &str, fallback: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(fallback)
+}
+
+
+/// Wrap a command in `nice`/`ionice` where they exist, plain otherwise.
+///
+/// This box may also be running other chains, so yielding CPU and I/O is the
+/// courteous default -- but neither tool is guaranteed to be installed, and
+/// failing to extract because `ionice` is missing would be absurd.
+fn niced(program: &str) -> std::process::Command {
+    let have = |p: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {p} >/dev/null 2>&1")])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    match (have("nice"), have("ionice")) {
+        (true, true) => {
+            let mut c = std::process::Command::new("nice");
+            c.args(["-n", "19", "ionice", "-c", "3", program]);
+            c
+        }
+        (true, false) => {
+            let mut c = std::process::Command::new("nice");
+            c.args(["-n", "19", program]);
+            c
+        }
+        _ => std::process::Command::new(program),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path: Option<String> = None;
+    let mut no_exec = false;
+    let mut no_place = false;
+    for a in &args {
+        match a.as_str() {
+            "--no-exec" => no_exec = true,
+            "--no-place" => no_place = true,
+            "-h" | "--help" => {
+                println!(
+                    "follower-up [config.json] [--no-exec] [--no-place]\n\n\
+                     Brings the store up and then execs the validator.\n\
+                     --no-exec   do the preparation and stop\n\
+                     --no-place  do not move the extracted snapshot into the accounts\n\
+                     \x20           directory (Agave will then decompress it itself)"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other if !other.starts_with('-') => config_path = Some(other.to_string()),
+            other => {
+                eprintln!("unexpected argument {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let doc = match Document::load_default(config_path.as_deref()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let store_path = doc.shadow.store_path.clone();
+    let active = env_usize("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", doc.shadow.active_accounts);
+    let capacity = env_usize("AGAVE_STATE_STORE_RECORD_CAPACITY", doc.shadow.record_capacity);
+
+    // ---- phase 1: is the store already usable? -------------------------
+    // A store with a checkpoint is bootstrapped, and store-bootstrap refuses
+    // to load into one, so this is the fork in the road.
+    let bootstrapped = match StateStore::open(
+        &store_path,
+        StoreConfig {
+            active_accounts: active,
+            record_capacity: capacity,
+            ..StoreConfig::default()
+        },
+    ) {
+        Ok(store) => match store.checkpoint() {
+            Ok(Some(c)) => {
+                say("store", &format!("already bootstrapped to slot {}", c.slot));
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("error: cannot read the store's checkpoint: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(e) => {
+            eprintln!("error: cannot open the store at {store_path:?}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !bootstrapped {
+        // ---- phase 2: find an archive ----------------------------------
+        let archives_dir = doc
+            .shadow
+            .snapshot_archives_dir
+            .clone()
+            .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
+            .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
+        let Some(archives_dir) = archives_dir else {
+            eprintln!(
+                "error: no snapshot archive directory known. Set shadow.snapshot_archives_dir \
+                 or validator.snapshots in the config."
+            );
+            return ExitCode::FAILURE;
+        };
+        let Some(archive) = newest_archive(&archives_dir) else {
+            eprintln!(
+                "error: no snapshot-<slot>-<checksum>.tar.zst in {archives_dir:?}.\n\
+                 note: this tool does not download one. Start the validator WITHOUT \
+                 authoritative mode, let it fetch a snapshot, stop it, and run this again. \
+                 Downloading is Agave's job and it already does it well."
+            );
+            return ExitCode::FAILURE;
+        };
+        say(
+            "archive",
+            &format!("slot {} checksum {}", archive.slot, archive.checksum),
+        );
+
+        // ---- phase 3: extract, unless already extracted ----------------
+        let work = store_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("follower-up-extracted");
+        let marker = work.join(".extracted-ok");
+        if marker.exists() && std::fs::read_to_string(&marker).unwrap_or_default().trim() == archive.checksum {
+            say("extract", "already extracted for this archive, skipping");
+        } else {
+            if work.exists() {
+                say("extract", "clearing a previous, unfinished extraction");
+                if let Err(e) = std::fs::remove_dir_all(&work) {
+                    eprintln!("error: cannot clear {work:?}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Err(e) = std::fs::create_dir_all(&work) {
+                eprintln!("error: cannot create {work:?}: {e}");
+                return ExitCode::FAILURE;
+            }
+            say("extract", &format!("{:?} -> {:?}", archive.path, work));
+            let t = Instant::now();
+            // nice/ionice so a box that is also running other chains keeps
+            // them responsive. Decompression is single-threaded regardless.
+            //
+            // Both are optional: ionice does not exist on macOS, and a hard
+            // dependency on it turned the whole tool into exit 127 there.
+            // Politeness is not worth failing over.
+            let mut cmd = niced("tar");
+            let status = cmd
+                .arg("--use-compress-program=unzstd")
+                .arg("-xf")
+                .arg(&archive.path)
+                .arg("-C")
+                .arg(&work)
+                .status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    eprintln!("error: tar exited with {s}");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!("error: could not run tar: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            // Solana's snapshot archives carry restrictive modes, and tar
+            // preserves them, so the extracted append-vecs can be unreadable
+            // even by the user that just wrote them. This only went unnoticed
+            // on the first live run because that ran as root.
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+rwX"])
+                .arg(&work)
+                .status();
+
+            // The marker is written only after tar succeeds, so an interrupted
+            // extraction is never mistaken for a finished one.
+            let _ = std::fs::write(&marker, &archive.checksum);
+            say(
+                "extract",
+                &format!("done in {:.0}s", t.elapsed().as_secs_f64()),
+            );
+        }
+
+        // ---- phase 4: bootstrap the store ------------------------------
+        say("bootstrap", "loading the snapshot into the store");
+        let t = Instant::now();
+        let mut store = match StateStore::open(
+            &store_path,
+            StoreConfig {
+                active_accounts: active,
+                record_capacity: capacity,
+                ..StoreConfig::default()
+            },
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot reopen the store: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let flush_every = env_usize("AGAVE_STATE_STORE_FLUSH_EVERY", 1_000_000).min(capacity / 2);
+        let report = Loader::new().flush_every(flush_every).load(&mut store, &work);
+        let report = match report {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: bootstrap failed: {e}");
+                // A flush persists the checkpoint, so a partial load leaves a
+                // store that looks complete. Removing it is the only safe
+                // outcome; see store-bootstrap for the same reasoning.
+                drop(store);
+                let _ = std::fs::remove_file(store_path.join("mdbx.dat"));
+                let _ = std::fs::remove_file(store_path.join("mdbx.lck"));
+                eprintln!("note: removed the partially loaded store at {store_path:?}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let got = store.lt_hash_checksum().to_string();
+        say(
+            "bootstrap",
+            &format!(
+                "{} records from {} files in {:.0}s, hash {}",
+                report.records,
+                report.files,
+                t.elapsed().as_secs_f64(),
+                got
+            ),
+        );
+        if got != archive.checksum {
+            eprintln!(
+                "error: hash mismatch.\n  the archive says {}\n  the store produced {got}\n\
+                 The store does not hold the state that snapshot describes.",
+                archive.checksum
+            );
+            drop(store);
+            let _ = std::fs::remove_file(store_path.join("mdbx.dat"));
+            let _ = std::fs::remove_file(store_path.join("mdbx.lck"));
+            eprintln!("note: removed the store, since its contents are wrong.");
+            return ExitCode::FAILURE;
+        }
+        say("bootstrap", "hash matches the archive filename");
+
+        // ---- phase 5: hand the unpacked snapshot to Agave --------------
+        // Agave would otherwise decompress the same 127 GB again. What it
+        // produces is exactly what we already have, so move it into place --
+        // a rename within one filesystem, not a copy.
+        if !no_place {
+            if let (Some(accounts), Some(snapshots)) =
+                (doc.validator.accounts.as_ref(), doc.validator.snapshots.as_ref())
+            {
+                match place(&work, Path::new(accounts), Path::new(snapshots), archive.slot) {
+                    Ok(n) => say("place", &format!("moved {n} storage files into {accounts}")),
+                    Err(e) => say(
+                        "place",
+                        &format!("skipped ({e}); Agave will unpack the archive itself"),
+                    ),
+                }
+            }
+        }
+    }
+
+    // ---- phase 6: exec the validator, authoritative ---------------------
+    let argv = {
+        let mut v = vec![doc.validator.binary.clone()];
+        v.extend(doc.validator_args());
+        v
+    };
+    say("run", &format!("exec {}", argv[0]));
+    if no_exec {
+        say("run", "--no-exec given, stopping here");
+        return ExitCode::SUCCESS;
+    }
+
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("AGAVE_STATE_STORE_PATH", &store_path)
+        .env("AGAVE_STATE_STORE_ACTIVE_ACCOUNTS", active.to_string())
+        .env("AGAVE_STATE_STORE_RECORD_CAPACITY", capacity.to_string())
+        .env("AGAVE_STATE_STORE_SERVE", "1")
+        .env("AGAVE_STATE_STORE_AUTHORITATIVE", "1")
+        .env("AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS", "1")
+        .exec();
+    eprintln!("error: could not exec {}: {err}", argv[0]);
+    ExitCode::FAILURE
+}
+
+/// Move an extracted snapshot into the layout a running Agave uses.
+///
+/// Returns how many storage files were moved. Refuses rather than merging if
+/// the accounts directory already holds storage files, because mixing two
+/// snapshots' append-vecs produces a state that never existed.
+fn place(work: &Path, accounts: &Path, snapshots: &Path, slot: u64) -> Result<usize, String> {
+    let run = accounts.join("run");
+    std::fs::create_dir_all(&run).map_err(|e| format!("cannot create {run:?}: {e}"))?;
+    let existing = std::fs::read_dir(&run)
+        .map_err(|e| format!("cannot read {run:?}: {e}"))?
+        .flatten()
+        .count();
+    if existing > 0 {
+        return Err(format!("{run:?} already holds {existing} files"));
+    }
+
+    let src = work.join("accounts");
+    let mut moved = 0usize;
+    for entry in std::fs::read_dir(&src)
+        .map_err(|e| format!("cannot read {src:?}: {e}"))?
+        .flatten()
+    {
+        let to = run.join(entry.file_name());
+        if std::fs::rename(entry.path(), &to).is_ok() {
+            moved += 1;
+        }
+    }
+
+    // The bank manifest, without which Agave cannot rebuild a bank from this.
+    let bank_src = work.join("snapshots").join(slot.to_string());
+    if bank_src.is_dir() {
+        let bank_dst = snapshots.join(slot.to_string());
+        let _ = std::fs::create_dir_all(snapshots);
+        let _ = std::fs::rename(&bank_src, &bank_dst);
+    }
+    for extra in ["status_cache", "version"] {
+        let from = work.join("snapshots").join(extra);
+        let from = if from.exists() { from } else { work.join(extra) };
+        if from.exists() {
+            let _ = std::fs::rename(&from, snapshots.join(extra));
+        }
+    }
+    Ok(moved)
+}

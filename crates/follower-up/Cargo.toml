@@ -1,0 +1,15 @@
+[package]
+name = "follower-up"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+publish = false
+
+[[bin]]
+name = "follower-up"
+path = "src/main.rs"
+
+[dependencies]
+follower-config = { workspace = true }
+snapshot-reader = { workspace = true }
+state-store = { workspace = true }

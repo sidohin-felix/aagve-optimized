@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/follower-config",
+    "crates/follower-up",
     "crates/zmq-transfers",
     "crates/zmq-subscriber",
     "crates/colored-index",
@@ -21,6 +22,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 follower-config = { path = "crates/follower-config" }
+follower-up = { path = "crates/follower-up" }
 colored-index = { path = "crates/colored-index" }
 state-store = { path = "crates/state-store" }
 accounts-lt-hash = { path = "crates/accounts-lt-hash" }

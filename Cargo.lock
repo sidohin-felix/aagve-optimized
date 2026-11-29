@@ -1057,6 +1057,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "follower-up"
+version = "0.1.0"
+dependencies = [
+ "follower-config",
+ "snapshot-reader",
+ "state-store",
+]
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

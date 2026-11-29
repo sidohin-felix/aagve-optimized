@@ -19,6 +19,10 @@ cp "$HOME/shadow-run/target/release/follower-args" "$OUT/bin/"
 # puts state into the store, and the docs used to point at the `scan` example,
 # which measures a snapshot and leaves no store behind.
 cp "$HOME/shadow-run/target/release/store-bootstrap" "$OUT/bin/"
+# The whole authoritative-mode procedure as one idempotent command. This is
+# what the systemd unit should exec; store-bootstrap remains for doing a step
+# by hand.
+cp "$HOME/shadow-run/target/release/follower-up" "$OUT/bin/"
 cp "$HOME/shadow-run/target/release/libshadow_store.so" "$OUT/lib/"
 
 STAGE="$HOME/shadow-run/dist-staging"
@@ -29,7 +33,7 @@ cp "$STAGE/INSTALL.md"          "$OUT/INSTALL.md"
 cp "$STAGE/state-store.env"     "$OUT/state-store.env"
 cp "$STAGE/run.sh"              "$OUT/run.sh"
 cp "$STAGE/solana-follower.service" "$OUT/solana-follower.service"
-chmod +x "$OUT/run.sh" "$OUT/bin/follower-args" "$OUT/bin/store-bootstrap"
+chmod +x "$OUT/run.sh" "$OUT/bin/follower-args" "$OUT/bin/store-bootstrap" "$OUT/bin/follower-up"
 
 BIN="$OUT/bin/agave-validator"
 SO="$OUT/lib/libshadow_store.so"
@@ -90,6 +94,14 @@ FOLLOWER_FLAGS=$("$BIN" --help 2>&1 | grep -c -- '--follower' || true)
   echo "  Loads an extracted snapshot into the store. REQUIRED before"
   echo "  authoritative mode: the source refuses to serve or be the durable"
   echo "  tier from a store with no checkpoint."
+  echo
+  echo "follower-up"
+  echo "  size:   $(stat -c%s "$OUT/bin/follower-up") bytes"
+  echo "  sha256: $(sha256sum "$OUT/bin/follower-up" | cut -d' ' -f1)"
+  echo "  The whole authoritative-mode procedure, idempotent: find the"
+  echo "  archive, extract it, bootstrap the store, verify its hash against"
+  echo "  the archive filename, hand the unpacked snapshot to Agave so it does"
+  echo "  not decompress it again, then exec the validator with the seam on."
   echo
   echo "minimum host libraries"
   echo "  The highest symbol version each file needs. That maximum is what"

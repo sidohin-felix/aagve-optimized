@@ -127,6 +127,25 @@ pub struct ValidatorConfig {
     #[serde(default = "default_true")]
     pub no_incremental_snapshots: bool,
 
+    /// `--no-snapshots`: disable **all** snapshot generation.
+    ///
+    /// Required in the store's authoritative mode, where there is no other
+    /// honest setting: taking a snapshot reads accounts out of the append-vecs,
+    /// and in that mode no append-vec holds current state. The node would
+    /// either fail or write a snapshot of nothing, on every interval.
+    ///
+    /// Agave declares this flag `conflicts_with_all` of
+    /// `no_incremental_snapshots`, `snapshot_interval_slots` and
+    /// `full_snapshot_interval_slots`, so setting it alongside any of them
+    /// makes clap reject the whole command line. That is checked here instead,
+    /// where the error can say which field to remove.
+    ///
+    /// Note what it costs: with generation off, a restart has no local
+    /// snapshot to rebuild a bank from, so it falls back to whatever snapshot
+    /// is still on disk and replays forward from there.
+    #[serde(default)]
+    pub no_snapshots: bool,
+
     /// Full-snapshot interval, in slots. Named `snapshot_interval_slots`
     /// because that is the flag Agave reads when incrementals are disabled.
     pub snapshot_interval_slots: Option<u64>,
@@ -219,6 +238,33 @@ impl ValidatorConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.no_snapshots {
+            // Only `snapshot_interval_slots` is reported as a contradiction,
+            // and the asymmetry is deliberate. It is an Option, so `Some`
+            // means somebody wrote it in the config -- asking for both is a
+            // real conflict worth refusing. `no_incremental_snapshots`
+            // DEFAULTS to true, so its being set says nothing about intent;
+            // rejecting that would refuse every config that merely turns
+            // snapshots off. It is suppressed in `to_args` instead, which is
+            // not hiding a contradiction because there was none to hide.
+            let mut conflicting = Vec::new();
+            if self.snapshot_interval_slots.is_some() {
+                conflicting.push("snapshot_interval_slots");
+            }
+            if !conflicting.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "no_snapshots disables all snapshot generation, and Agave declares \
+                     --no-snapshots as conflicting with {}. Remove {} from the config \
+                     rather than leaving a setting that cannot take effect.",
+                    conflicting
+                        .iter()
+                        .map(|c| format!("--{}", c.replace('_', "-")))
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                    conflicting.join(" and "),
+                )));
+            }
+        }
         let dupes = self.duplicate_flags();
         if !dupes.is_empty() {
             return Err(ConfigError::Invalid(format!(
@@ -345,7 +391,9 @@ impl ValidatorConfig {
         );
         opt(
             "--snapshot-interval-slots",
-            self.snapshot_interval_slots.map(|v| v.to_string()),
+            self.snapshot_interval_slots
+                .filter(|_| !self.no_snapshots)
+                .map(|v| v.to_string()),
         );
         opt(
             "--maximum-full-snapshots-to-retain",
@@ -378,7 +426,11 @@ impl ValidatorConfig {
             (self.no_voting, "--no-voting"),
             (self.private_rpc, "--private-rpc"),
             (self.only_known_rpc, "--only-known-rpc"),
-            (self.no_incremental_snapshots, "--no-incremental-snapshots"),
+            (self.no_snapshots, "--no-snapshots"),
+            (
+                self.no_incremental_snapshots && !self.no_snapshots,
+                "--no-incremental-snapshots",
+            ),
             (self.follower, "--follower"),
             (self.follower_no_serve_repair, "--follower-no-serve-repair"),
         ]
@@ -486,5 +538,73 @@ mod duplicate_tests {
             "binary must be absolute or ./-relative for run.sh to exec it, got {:?}",
             c.binary
         );
+    }
+}
+
+#[cfg(test)]
+mod no_snapshots_tests {
+    use super::*;
+
+    #[test]
+    fn it_emits_the_flag_and_suppresses_nothing_else_when_alone() {
+        let c = ValidatorConfig {
+            no_snapshots: true,
+            ..ValidatorConfig::default()
+        };
+        c.validate().expect("valid on its own");
+        let args = c.to_args(Path::new("."));
+        assert!(args.contains(&"--no-snapshots".to_string()));
+        assert!(!args.contains(&"--snapshot-interval-slots".to_string()));
+    }
+
+    #[test]
+    fn an_explicit_interval_alongside_no_snapshots_is_refused() {
+        // Agave's clap declares --no-snapshots conflicts_with_all of these, so
+        // the whole command line would be refused at startup. Catching it here
+        // means the error can name the field to remove.
+        let c = ValidatorConfig {
+            no_snapshots: true,
+            snapshot_interval_slots: Some(50_000),
+            ..ValidatorConfig::default()
+        };
+        let err = c.validate().expect_err("must be rejected");
+        assert!(
+            format!("{err}").contains("snapshot_interval_slots"),
+            "the error should name the offending field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn the_defaulted_flag_is_suppressed_rather_than_refused() {
+        // no_incremental_snapshots defaults to true, so its value says nothing
+        // about what anyone asked for. Refusing it would refuse every config
+        // that merely turns snapshots off.
+        let c = ValidatorConfig {
+            no_snapshots: true,
+            no_incremental_snapshots: true,
+            ..ValidatorConfig::default()
+        };
+        c.validate().expect("a defaulted flag is not a contradiction");
+        let args = c.to_args(Path::new("."));
+        assert!(args.contains(&"--no-snapshots".to_string()));
+        assert!(
+            !args.contains(&"--no-incremental-snapshots".to_string()),
+            "it must not be emitted: Agave would reject the pair"
+        );
+    }
+
+    #[test]
+    fn without_it_the_interval_flags_still_work() {
+        let c = ValidatorConfig {
+            no_snapshots: false,
+            no_incremental_snapshots: true,
+            snapshot_interval_slots: Some(50_000),
+            ..ValidatorConfig::default()
+        };
+        c.validate().expect("valid");
+        let args = c.to_args(Path::new("."));
+        assert!(args.contains(&"--no-incremental-snapshots".to_string()));
+        assert!(args.contains(&"50000".to_string()));
+        assert!(!args.contains(&"--no-snapshots".to_string()));
     }
 }
