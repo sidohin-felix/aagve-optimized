@@ -1,0 +1,28 @@
+Deployed set — blockchain3 (/data/solana), 2026-11-29 14:27 UTC
+
+repo commit:  568a8b5
+agave fork:   9e1f06f8  (patch series 0005-0011)
+build tree:   verified byte-identical to the repo before compiling --
+              76 .rs/.toml files plus Cargo.lock, compared by sha256
+
+  agave-validator   cc550ffe62fc22cadf3f74bc482b450e362757047968b5d4be469116ed6e4d4f
+  follower-up       7f591b25abb5d7fd629727c67ef56eb190f269546cde8809e54742218e36978f
+  store-bootstrap   60907d4b463a96f3df20bfc9022e7313fa600220d15e49be5eb8473aa40aae71
+  follower-args     b6da62c8f56f59a55e557e6bf8c276014719ebbe138a92bb4bb16b367fca2483
+
+lib/libzmq_transfers.so is unchanged from the ZMQ bundle: the seam lives in the
+validator binary, so the transfer stream and the store both run. libshadow_store.so
+is deliberately NOT installed -- it is the alternative route for an unpatched
+Agave, and pointing both at one MDBX path would be two writers.
+
+Why this file exists: the binaries had been deployed one at a time as each was
+built, and an audit found the build host's state-store missing the MDBX geometry
+change entirely -- so every binary on this box lacked it, including one I had
+just said carried it. Piecemeal deployment is how a set drifts out of agreement
+with itself. All four above came from one verified tree in one pass.
+
+systemd:
+  solana.service          ExecStart=follower-up config.json   (the whole flow,
+                          one process; systemd is the only supervisor)
+  solana-fastboot.timer   every 5 min; ExecCondition skips it while the node is
+                          down, so a firing then is a no-op not a failure
