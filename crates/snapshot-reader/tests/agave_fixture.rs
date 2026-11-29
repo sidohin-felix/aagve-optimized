@@ -120,7 +120,7 @@ fn the_reader_reproduces_every_account_agave_wrote() {
 
         // And through the store's record type, which is what a load writes.
         assert_eq!(
-            record_lt_hash(&got.to_record()).checksum().0,
+            record_lt_hash(&got.to_record(files[0].slot)).checksum().0,
             want.lt_checksum
         );
     }

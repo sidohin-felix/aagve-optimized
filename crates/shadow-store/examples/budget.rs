@@ -55,6 +55,9 @@ fn main() {
     );
     println!("one index entry            = 8 B");
     println!(
+        "  (the record carries the slot it was last written at, which is what \n            lets the store answer Agave's (account, slot) read)"
+    );
+    println!(
         "assumed mean account data  = {mean_data} B  \
          (NOT measured on mainnet -- see docs/snapshot-bootstrap.md)\n"
     );

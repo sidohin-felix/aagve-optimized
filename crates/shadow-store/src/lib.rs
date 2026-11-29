@@ -87,6 +87,7 @@ fn to_record(
     executable: bool,
     rent_epoch: u64,
     data: &[u8],
+    slot: u64,
 ) -> Result<AccountRecord, GeyserPluginError> {
     let key: Pubkey = pubkey
         .try_into()
@@ -105,6 +106,7 @@ fn to_record(
         executable,
         rent_epoch,
         data: data.to_vec().into_boxed_slice(),
+        slot,
     })
 }
 
@@ -112,7 +114,10 @@ fn to_record(
 ///
 /// Matched exhaustively on purpose: a new `ReplicaAccountInfoVersions` variant
 /// should be a compile error here rather than an account silently skipped.
-fn record_from(account: ReplicaAccountInfoVersions) -> Result<AccountRecord, GeyserPluginError> {
+fn record_from(
+    account: ReplicaAccountInfoVersions,
+    slot: u64,
+) -> Result<AccountRecord, GeyserPluginError> {
     match account {
         ReplicaAccountInfoVersions::V0_0_1(a) => to_record(
             a.pubkey,
@@ -121,6 +126,7 @@ fn record_from(account: ReplicaAccountInfoVersions) -> Result<AccountRecord, Gey
             a.executable,
             a.rent_epoch,
             a.data,
+            slot,
         ),
         ReplicaAccountInfoVersions::V0_0_2(a) => to_record(
             a.pubkey,
@@ -129,6 +135,7 @@ fn record_from(account: ReplicaAccountInfoVersions) -> Result<AccountRecord, Gey
             a.executable,
             a.rent_epoch,
             a.data,
+            slot,
         ),
         ReplicaAccountInfoVersions::V0_0_3(a) => to_record(
             a.pubkey,
@@ -137,6 +144,7 @@ fn record_from(account: ReplicaAccountInfoVersions) -> Result<AccountRecord, Gey
             a.executable,
             a.rent_epoch,
             a.data,
+            slot,
         ),
         ReplicaAccountInfoVersions::V0_0_4(a) => to_record(
             a.pubkey,
@@ -145,6 +153,7 @@ fn record_from(account: ReplicaAccountInfoVersions) -> Result<AccountRecord, Gey
             a.executable,
             a.rent_epoch,
             a.data,
+            slot,
         ),
         // V5 dropped `rent_epoch` altogether, which is consistent with it
         // always being u64::MAX now and its setter being deprecated. The
@@ -157,6 +166,7 @@ fn record_from(account: ReplicaAccountInfoVersions) -> Result<AccountRecord, Gey
             a.executable,
             u64::MAX,
             a.data,
+            slot,
         ),
     }
 }
@@ -661,7 +671,7 @@ impl GeyserPlugin for ShadowStorePlugin {
         if !self.config.enabled || !self.config.bootstrap_from_snapshot {
             return Ok(());
         }
-        self.put(record_from(account)?)?;
+        self.put(record_from(account, slot)?)?;
         let n = self.counters.from_snapshot.fetch_add(1, Ordering::Relaxed) + 1;
         // A snapshot restore has no slot boundary to flush on, so it flushes
         // on count instead. Without this the whole snapshot would sit in the
@@ -693,7 +703,7 @@ impl GeyserPlugin for ShadowStorePlugin {
         if !self.config.enabled || !self.is_trustworthy() {
             return Ok(());
         }
-        let record = record_from(account)?;
+        let record = record_from(account, slot)?;
         let limit = self.config.max_buffered_records;
         let full = {
             let mut pending =

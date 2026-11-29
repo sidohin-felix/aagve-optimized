@@ -219,7 +219,7 @@ impl Loader {
                 // A dead account is written too: `put` with zero lamports is
                 // how a deletion reaches the store, and it must override an
                 // earlier live write of the same pubkey.
-                store.put(account.to_record())?;
+                store.put(account.to_record(file.slot))?;
                 since_flush += 1;
 
                 if since_flush >= self.flush_every {
@@ -281,7 +281,7 @@ impl Loader {
                 if account.is_dead() {
                     report.dead += 1;
                 }
-                all.push((account.pubkey, file.slot, account.to_record()));
+                all.push((account.pubkey, file.slot, account.to_record(file.slot)));
             }
         }
 

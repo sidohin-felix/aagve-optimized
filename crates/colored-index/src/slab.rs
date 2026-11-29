@@ -262,6 +262,16 @@ pub struct AccountRecord {
     pub executable: bool,
     pub rent_epoch: u64,
     pub data: Box<[u8]>,
+    /// The slot this account was last written at.
+    ///
+    /// Carried because Agave's read path returns `(AccountSharedData, Slot)`
+    /// and its callers use that slot — address-lookup-table deactivation
+    /// checks, for one. A store that cannot say *when* an account was last
+    /// written can verify Agave's answers but cannot replace them.
+    ///
+    /// Not part of the accounts lattice hash: Agave does not hash it, so
+    /// adding it changes no hash this repo computes.
+    pub slot: u64,
 }
 
 impl Keyed for AccountRecord {
@@ -274,6 +284,9 @@ impl AccountRecord {
     /// A record with no data, for tests and for accounts that hold only
     /// lamports — which, measured over mainnet, is most of the accounts a
     /// transaction touches.
+    /// `slot` is 0: this is a helper for tests and for accounts that hold only
+    /// lamports, where the write slot is not what is under test. Production
+    /// paths set it from the write that produced the record.
     pub fn empty(key: Pubkey, lamports: u64) -> Self {
         Self {
             key,
@@ -282,6 +295,15 @@ impl AccountRecord {
             executable: false,
             rent_epoch: u64::MAX,
             data: Box::new([]),
+            slot: 0,
+        }
+    }
+
+    /// The same, at a known slot.
+    pub fn empty_at(key: Pubkey, lamports: u64, slot: u64) -> Self {
+        Self {
+            slot,
+            ..Self::empty(key, lamports)
         }
     }
 

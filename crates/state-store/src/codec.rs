@@ -10,11 +10,11 @@ use colored_index::{AccountRecord, Pubkey};
 
 /// Bumped whenever the layout changes. A store written by a different version
 /// is refused rather than misparsed.
-pub const RECORD_VERSION: u8 = 1;
+pub const RECORD_VERSION: u8 = 2;
 
 /// Fixed part: version(1) + lamports(8) + owner(32) + executable(1) +
 /// rent_epoch(8). Account data follows.
-pub const FIXED_LEN: usize = 1 + 8 + 32 + 1 + 8;
+pub const FIXED_LEN: usize = 1 + 8 + 32 + 1 + 8 + 8;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CodecError {
@@ -36,6 +36,7 @@ pub fn encode(record: &AccountRecord, out: &mut Vec<u8>) {
     out.extend_from_slice(&record.owner);
     out.push(u8::from(record.executable));
     out.extend_from_slice(&record.rent_epoch.to_le_bytes());
+    out.extend_from_slice(&record.slot.to_le_bytes());
     out.extend_from_slice(&record.data);
 }
 
@@ -53,6 +54,7 @@ pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
     owner.copy_from_slice(&bytes[9..41]);
     let executable = bytes[41] != 0;
     let rent_epoch = u64::from_le_bytes(bytes[42..50].try_into().expect("8 bytes"));
+    let slot = u64::from_le_bytes(bytes[50..58].try_into().expect("8 bytes"));
     let data = bytes[FIXED_LEN..].to_vec().into_boxed_slice();
     Ok(AccountRecord {
         key,
@@ -61,6 +63,7 @@ pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
         executable,
         rent_epoch,
         data,
+        slot,
     })
 }
 

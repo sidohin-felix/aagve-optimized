@@ -100,8 +100,9 @@ pub fn to_shared_data(record: &AccountRecord) -> AccountSharedData {
 }
 
 /// Turn what the SVM produced back into a stored record.
-pub fn from_shared_data(key: &Pubkey, account: &AccountSharedData) -> AccountRecord {
+pub fn from_shared_data(key: &Pubkey, account: &AccountSharedData, slot: u64) -> AccountRecord {
     AccountRecord {
+        slot,
         key: key.to_bytes(),
         lamports: account.lamports(),
         owner: account.owner().to_bytes(),
@@ -196,8 +197,13 @@ impl<'a> StoreAccounts<'a> {
     /// Refuses to write anything if any load failed, because then the
     /// execution that produced these results ran against a world that may not
     /// have been the real one.
+    /// `slot` is the slot these transactions executed at, and is recorded on
+    /// every account the batch writes. Agave's read path returns the slot an
+    /// account was last written at, so a store that intends to serve reads has
+    /// to know it.
     pub fn commit(
         &self,
+        slot: u64,
         results: &[TransactionProcessingResult],
     ) -> Result<CommitReport, CommitError> {
         if !self.results_are_trustworthy() {
@@ -223,14 +229,14 @@ impl<'a> StoreAccounts<'a> {
                             // dirty records for no reason, and the flush cost
                             // is per dirty record.
                             if loaded.touched_flags.get(i).copied().unwrap_or(false) {
-                                self.store.put(from_shared_data(key, account))?;
+                                self.store.put(from_shared_data(key, account, slot))?;
                                 report.accounts_written += 1;
                             }
                         }
                         report.committed += 1;
                     } else {
                         report.accounts_written +=
-                            self.write_rollback(loaded.rollback_accounts.iter())?;
+                            self.write_rollback(slot, loaded.rollback_accounts.iter())?;
                         report.rolled_back += 1;
                     }
                 }
@@ -238,7 +244,8 @@ impl<'a> StoreAccounts<'a> {
                     let FeesOnlyTransaction {
                         rollback_accounts, ..
                     } = fees_only.as_ref();
-                    report.accounts_written += self.write_rollback(rollback_accounts.iter())?;
+                    report.accounts_written +=
+                        self.write_rollback(slot, rollback_accounts.iter())?;
                     report.rolled_back += 1;
                 }
                 // Processed but cannot modify state, so there is nothing to
@@ -251,11 +258,12 @@ impl<'a> StoreAccounts<'a> {
 
     fn write_rollback<'r>(
         &self,
+        slot: u64,
         accounts: impl Iterator<Item = &'r (Pubkey, AccountSharedData)>,
     ) -> Result<usize, CommitError> {
         let mut n = 0;
         for (key, account) in accounts {
-            self.store.put(from_shared_data(key, account))?;
+            self.store.put(from_shared_data(key, account, slot))?;
             n += 1;
         }
         Ok(n)

@@ -132,6 +132,46 @@ What this repo already has maps onto route 2 directly:
 So nothing substantial is thrown away by choosing route 2, and the `svm-runtime`
 work is what proved the store can serve the SVM at all.
 
+## Where the store actually goes: tier three
+
+`AccountsDb::load` is not one lookup, it is three tiers, and knowing which one
+`state-store` replaces settles most of the design:
+
+| tier | what it is | fork-aware? |
+| --- | --- | --- |
+| 1 | `accounts_cache.load_latest(pubkey, ancestors)` — the write cache, holding unrooted slots | **yes**, walks `ancestors` |
+| 2 | `read_only_accounts_cache.load(pubkey, ..)` — newest-in-storage, hot reads | by an ancestor check |
+| 3 | `accounts_index.get_with_and_then(..)` → `get_account_accessor` → storage | no, it is the durable state |
+
+**`state-store` replaces tier three, and only tier three.** That has three
+consequences worth stating plainly, because each removes a problem that looked
+hard:
+
+* **Forks are not our problem.** Tier 1 keeps holding unrooted slots and
+  answering per-fork, which is exactly what the shadow store cannot do — it
+  holds the rooted frontier by design. Replay of unrooted slots reads its own
+  writes out of the write cache, above us.
+* **Tier 3 is the only read-path consumer of Agave's in-memory accounts
+  index.** That index is where the 100+ GB at mainnet scale lives, so
+  displacing tier 3 is precisely where the RAM win comes from — not from
+  anything in tiers 1 and 2.
+* **Tier 3 is what returns the slot.** It answers `(account, slot)`, the slot
+  coming from the index's slot list, and callers use it — address-lookup-table
+  deactivation among them.
+
+That last point is why `AccountRecord` now carries `slot`, the slot an account
+was last written at, distinct from the store's global checkpoint slot. It costs
+eight bytes per record (104 B → 112 B) and a codec version bump, which refuses
+a store written by the previous build rather than misreading its records. It is
+deliberately **not** part of the accounts lattice hash, because Agave does not
+hash it — so adding it changed no hash, which the real-snapshot test confirms.
+
+The read seam already in the fork (`patches/route2-read-seam`) hooks
+`AccountsDb::load`, the whole path. That is the right place to *verify* against
+all three tiers. It is the wrong place to *serve* from, because serving there
+would answer unrooted reads from rooted state. Serving belongs at tier 3, below
+both caches.
+
 ## First milestone, if route 2 is taken
 
 Narrow and falsifiable: **a forked `agave-validator` that replays mainnet

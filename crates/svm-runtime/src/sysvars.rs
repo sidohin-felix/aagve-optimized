@@ -26,7 +26,7 @@ use state_store::{StateStore, StoreError};
 /// The sysvars installed by [`install`].
 pub const INSTALLED: usize = 3;
 
-fn write(store: &StateStore, id: Pubkey, bytes: Vec<u8>) -> Result<(), StoreError> {
+fn write(store: &StateStore, id: Pubkey, bytes: Vec<u8>, slot: u64) -> Result<(), StoreError> {
     let mut account = AccountSharedData::default();
     account.set_owner(solana_sdk_ids::sysvar::id());
     // Sysvars are rent-exempt on mainnet. The value does not affect execution
@@ -34,7 +34,7 @@ fn write(store: &StateStore, id: Pubkey, bytes: Vec<u8>) -> Result<(), StoreErro
     // deletes it on flush, so it must not be zero.
     account.set_lamports(1);
     account.set_data_from_slice(&bytes);
-    store.put(from_shared_data(&id, &account))
+    store.put(from_shared_data(&id, &account, slot))
 }
 
 /// Write `Clock`, `Rent` and `EpochSchedule` into the store.
@@ -66,16 +66,19 @@ pub fn install(
         store,
         solana_sdk_ids::sysvar::clock::id(),
         encode("clock", &clock),
+        slot,
     )?;
     write(
         store,
         solana_sdk_ids::sysvar::rent::id(),
         encode("rent", &Rent::default()),
+        slot,
     )?;
     write(
         store,
         solana_sdk_ids::sysvar::epoch_schedule::id(),
         encode("epoch schedule", &EpochSchedule::default()),
+        slot,
     )?;
     Ok(())
 }

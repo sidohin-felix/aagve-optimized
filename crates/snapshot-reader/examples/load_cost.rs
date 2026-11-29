@@ -73,6 +73,7 @@ fn data_len(n: u64) -> usize {
 fn record(n: u64) -> AccountRecord {
     let len = data_len(n);
     AccountRecord {
+        slot: 0,
         key: key(n),
         lamports: 1_000_000 + n,
         owner: [0x11; 32],

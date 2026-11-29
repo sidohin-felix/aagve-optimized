@@ -789,3 +789,108 @@ fn bulk_load_records_the_checkpoint_it_loaded() {
     assert_eq!(store.checkpoint().unwrap().map(|c| c.slot), Some(4_242));
     assert_eq!(*store.lt_hash(), store.recompute_lt_hash().expect("rescan"));
 }
+
+/// The slot an account was last written at has to survive the codec, the
+/// flush and a reopen.
+///
+/// It exists because Agave's read path returns `(AccountSharedData, Slot)` and
+/// its callers use that slot — address-lookup-table deactivation checks among
+/// them. A store that loses it can verify Agave's answers but cannot replace
+/// them, which is the whole point of carrying it.
+#[test]
+fn the_write_slot_survives_the_codec_and_a_reopen() {
+    let dir = TempStore::new("write-slot");
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        for n in 0..40u64 {
+            let mut rec = record(n, 1_000 + n);
+            rec.slot = 500 + n;
+            store.put(rec).expect("put");
+        }
+        // Read back from RAM first.
+        let hot = store.get(&key(7)).expect("read").expect("present");
+        assert_eq!(hot.slot, 507, "the RAM tier must carry it");
+        store.flush(900).expect("flush");
+    }
+    let store = StateStore::open(dir.path(), small()).expect("reopens");
+    for n in 0..40u64 {
+        let rec = store.get_uncached(&key(n)).expect("read").expect("present");
+        assert_eq!(
+            rec.slot,
+            500 + n,
+            "account {n}'s write slot did not survive MDBX"
+        );
+    }
+    // Not the checkpoint slot, which is a different thing entirely.
+    assert_eq!(store.checkpoint().unwrap().map(|c| c.slot), Some(900));
+}
+
+/// Rewriting an account moves its slot forward, and the hash does not move:
+/// Agave does not hash the slot, so neither does this.
+#[test]
+fn rewriting_moves_the_slot_without_moving_the_hash() {
+    let dir = TempStore::new("slot-vs-hash");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    let mut rec = record(1, 777);
+    rec.slot = 10;
+    store.put(rec.clone()).expect("put");
+    store.flush(10).expect("flush");
+    let hash_at_10 = store.lt_hash().clone();
+    assert_eq!(store.get(&key(1)).unwrap().unwrap().slot, 10);
+
+    rec.slot = 20;
+    store.put(rec).expect("put again");
+    let report = store.flush(20).expect("flush");
+    assert_eq!(
+        store.get(&key(1)).unwrap().unwrap().slot,
+        20,
+        "slot advanced"
+    );
+    assert_eq!(
+        report.lt_hash_changes, 0,
+        "the slot is not hashed, so the hash must not have moved"
+    );
+    assert_eq!(*store.lt_hash(), hash_at_10);
+}
+
+/// A store written by the previous codec must be refused, not misread. The
+/// slot added eight bytes to every record, so a v1 value decoded as v2 would
+/// read its data as part of the header.
+#[test]
+fn a_store_from_the_previous_codec_is_refused() {
+    use libmdbx::{Database, DatabaseOptions, NoWriteMap, WriteFlags};
+    let dir = TempStore::new("old-codec");
+    {
+        let mut store = StateStore::open(dir.path(), small()).expect("opens");
+        store.put(record(1, 100)).expect("put");
+        store.flush(1).expect("flush");
+    }
+    {
+        let db: Database<NoWriteMap> = Database::open_with_options(
+            dir.path(),
+            DatabaseOptions {
+                max_tables: Some(4),
+                ..Default::default()
+            },
+        )
+        .expect("reopen raw");
+        let txn = db.begin_rw_txn().expect("rw");
+        let meta = txn.open_table(Some("meta")).expect("meta");
+        txn.put(
+            &meta,
+            b"schema_version",
+            1u64.to_le_bytes(),
+            WriteFlags::UPSERT,
+        )
+        .expect("downgrade");
+        txn.commit().expect("commit");
+    }
+    let Err(err) = StateStore::open(dir.path(), small()) else {
+        panic!("a store from the previous schema must not open");
+    };
+    assert!(
+        matches!(err, StoreError::Schema { found: 1 }),
+        "unexpected error: {err}"
+    );
+}

@@ -82,8 +82,13 @@ pub struct StoredAccount<'a> {
 
 impl StoredAccount<'_> {
     /// Copy into the store's record type.
-    pub fn to_record(&self) -> AccountRecord {
+    ///
+    /// `slot` is the storage file's slot, taken from its name. The record
+    /// itself does not carry it: an AppendVec holds the accounts written in
+    /// one slot and names that slot on the file, so the reader supplies it.
+    pub fn to_record(&self, slot: u64) -> AccountRecord {
         AccountRecord {
+            slot,
             key: self.pubkey,
             lamports: self.lamports,
             owner: self.owner,

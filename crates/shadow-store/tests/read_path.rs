@@ -26,6 +26,7 @@ fn open(dir: &std::path::Path) -> StateStore {
 
 fn record(n: u8, lamports: u64, data: &[u8]) -> AccountRecord {
     AccountRecord {
+        slot: 0,
         key: key(n),
         lamports,
         owner: [7u8; 32],

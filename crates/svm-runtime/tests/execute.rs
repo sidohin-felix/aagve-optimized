@@ -81,7 +81,9 @@ fn fund(store: &StateStore, key: &Pubkey, lamports: u64) -> AccountSharedData {
     account.set_owner(solana_sdk_ids::system_program::id());
     // rent_epoch is not set: it is always u64::MAX now and the setter is
     // deprecated for saying so.
-    store.put(from_shared_data(key, &account)).expect("fund");
+    store
+        .put(from_shared_data(key, &account, SLOT))
+        .expect("fund");
     account
 }
 
@@ -112,6 +114,7 @@ fn processor(
         .put(from_shared_data(
             &solana_sdk_ids::system_program::id(),
             &account,
+            SLOT,
         ))
         .expect("write the system program account");
 
@@ -233,7 +236,9 @@ fn a_transfer_executes_against_the_store_and_the_result_lands_back_in_it() {
         Some(sender_start)
     );
 
-    let report = accounts.commit(&output.processing_results).expect("commit");
+    let report = accounts
+        .commit(SLOT, &output.processing_results)
+        .expect("commit");
     assert_eq!(report.committed, 1);
     assert_eq!(report.rolled_back, 0);
     assert_eq!(report.dropped, 0);
@@ -317,7 +322,9 @@ fn a_failing_transfer_rolls_back_but_still_charges_the_fee() {
         "an overdrawn transfer must fail"
     );
 
-    let report = accounts.commit(&output.processing_results).expect("commit");
+    let report = accounts
+        .commit(SLOT, &output.processing_results)
+        .expect("commit");
     assert_eq!(report.rolled_back, 1);
     assert_eq!(report.committed, 0);
 
@@ -428,7 +435,7 @@ fn a_store_error_is_counted_and_not_mistaken_for_a_missing_account() {
     assert_eq!(accounts.load_errors(), 1, "a real miss is not an error");
     assert_eq!(accounts.misses(), 1);
 
-    match accounts.commit(&[]) {
+    match accounts.commit(SLOT, &[]) {
         Err(svm_runtime::CommitError::UntrustedLoads { failed }) => assert_eq!(failed, 1),
         other => panic!("commit must refuse after a failed load, got {other:?}"),
     }
@@ -494,7 +501,9 @@ fn an_executed_transaction_leaves_a_verifiable_state_hash() {
     assert!(output.processing_results[0].was_processed_with_successful_result());
     assert_eq!(accounts.load_errors(), 0);
 
-    let report = accounts.commit(&output.processing_results).expect("commit");
+    let report = accounts
+        .commit(SLOT, &output.processing_results)
+        .expect("commit");
     assert_eq!(report.committed, 1);
 
     let flushed = store.flush(SLOT).expect("flush");

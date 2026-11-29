@@ -222,11 +222,15 @@ fn many_records_round_trip_in_order() {
 fn a_record_converts_to_a_store_record_without_losing_anything() {
     let bytes = record(0x11, 999, 0x22, 1, 7, &[1, 2, 3, 4, 5]);
     let account = AppendVecReader::new(&bytes).next().unwrap().expect("valid");
-    let rec = account.to_record();
+    let rec = account.to_record(777);
     assert_eq!(rec.key, account.pubkey);
     assert_eq!(rec.lamports, account.lamports);
     assert_eq!(rec.owner, account.owner);
     assert_eq!(rec.executable, account.executable);
     assert_eq!(rec.rent_epoch, account.rent_epoch);
     assert_eq!(&*rec.data, account.data);
+    assert_eq!(
+        rec.slot, 777,
+        "the slot comes from the caller, not the record"
+    );
 }

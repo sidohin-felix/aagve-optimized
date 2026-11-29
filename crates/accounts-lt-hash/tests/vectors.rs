@@ -47,6 +47,7 @@ fn the_account_hash_matches_agaves_known_answer() {
 
     // And through the record path the store actually uses.
     let record = AccountRecord {
+        slot: 0,
         key: pubkey,
         lamports,
         owner,
@@ -63,6 +64,7 @@ fn the_account_hash_matches_agaves_known_answer() {
 #[test]
 fn rent_epoch_is_not_part_of_the_hash() {
     let base = AccountRecord {
+        slot: 0,
         key: bytes_from(0x19),
         lamports: 42,
         owner: bytes_from(0x49),
@@ -82,6 +84,7 @@ fn rent_epoch_is_not_part_of_the_hash() {
 #[test]
 fn every_hashed_field_changes_the_hash() {
     let base = AccountRecord {
+        slot: 0,
         key: bytes_from(0x19),
         lamports: 42,
         owner: bytes_from(0x49),
@@ -117,6 +120,7 @@ fn a_zero_lamport_account_hashes_to_the_identity() {
     // Not "a hash of an empty account" -- the identity itself, so that a dead
     // account contributes nothing and deletion is just mixing the old hash out.
     let dead = AccountRecord {
+        slot: 0,
         key: bytes_from(0x19),
         lamports: 0,
         owner: bytes_from(0x49),
@@ -141,6 +145,7 @@ fn a_zero_lamport_account_hashes_to_the_identity() {
 fn the_total_is_order_independent_and_invertible() {
     let records: Vec<AccountRecord> = (0..200u64)
         .map(|i| AccountRecord {
+            slot: i,
             key: {
                 let mut k = [0u8; 32];
                 k[..8].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());

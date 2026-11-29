@@ -78,7 +78,7 @@ const META_LT_HASH: &[u8] = b"accounts_lt_hash";
 
 /// Bumped when the on-disk layout changes in a way an older build would
 /// misread. Checked on open.
-pub const SCHEMA_VERSION: u64 = 1;
+pub const SCHEMA_VERSION: u64 = 2;
 
 /// How the store is sized and tuned.
 #[derive(Clone, Debug)]
