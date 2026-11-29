@@ -1,0 +1,53 @@
+built: Sun Nov 29 09:06:15 AM UTC 2026
+host: Ubuntu 24.04.3 LTS
+
+provenance
+  agave fork:  e2f5c06 accounts-db: install a store source, and let it be the durable tier
+  this repo:   9a905f5
+  build tree:  ~/shadow-run, verified identical to the repo's crates/
+               and vendor/ by per-file sha256 before building
+
+agave-validator
+  size:   77679096 bytes
+  sha256: 5ffb61ed76dc8a1293343e30d6afd8244c54ea5fede79c833a2c3509fe833fcc
+  seam env vars present: 7
+    AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS
+    AGAVE_STATE_STORE_ACTIVE_ACCOUNTS
+    AGAVE_STATE_STORE_AUTHORITATIVE
+    AGAVE_STATE_STORE_PATH
+    AGAVE_STATE_STORE_RECORD_CAPACITY
+    AGAVE_STATE_STORE_REPORT_EVERY
+    AGAVE_STATE_STORE_SERVE
+  --follower flags in --help: 4
+
+libshadow_store.so
+  size:   1717296 bytes
+  sha256: 6c15e7de11e8bc9ada370dcd15c2b89aa50128ddf6bd74eabcfa424f5f823925
+  entrypoint: _create_plugin present
+  shared libraries needed:
+    	libc.so.6
+    	libgcc_s.so.1
+    (MDBX is compiled in statically -- the host needs no libmdbx)
+
+minimum host libraries
+  The highest symbol version each file needs. That maximum is what
+  decides whether a host can run it; the full list is noise, and the
+  previous manifest printed a partial list twice over.
+  agave-validator:
+    GLIBC_2.38
+    GLIBCXX_3.4.30
+    CXXABI_1.3.11
+  libshadow_store.so:
+    GLIBC_2.38
+  => needs glibc >= 2.38, i.e. Ubuntu 23.10 or newer.
+     Built on 24.04; it will NOT run on 22.04 (glibc 2.35).
+     dist/build-2204.sh exists for that case.
+
+state of the switches as shipped
+  AGAVE_STATE_STORE_PATH                  unset  -> seam inactive
+  AGAVE_STATE_STORE_SERVE                 unset  -> index answers reads
+  AGAVE_STATE_STORE_AUTHORITATIVE         unset  -> append-vec + index still written
+  AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS unset
+
+NOT RUN. No state of this seam has executed against a validator.
+diverged is unmeasured. See README.md, 'Running it'.

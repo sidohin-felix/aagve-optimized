@@ -12,6 +12,11 @@ eventual claim.
 - The **tier-three seam**: `state-store` wired into `accounts-db`'s durable
   read and write path, verifying itself. Off unless
   `AGAVE_STATE_STORE_PATH` is set.
+- The **authoritative switch**: `AGAVE_STATE_STORE_AUTHORITATIVE=1` makes the
+  store the durable tier outright — no append-vec written, no index entry made.
+  This is the one that frees the memory, it is **off**, and it refuses to turn
+  on without two further variables. See "Running it" below. Nothing in this
+  bundle has run against a validator in any of the three states.
 
 ## Where the memory actually goes
 
