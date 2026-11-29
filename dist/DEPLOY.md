@@ -185,6 +185,29 @@ overwrite records replay had advanced past, which corrupts silently.
 Then start again. The log should say `store is bootstrapped to slot N` and
 `serving=true authoritative=true`.
 
+## Upgrading an existing store
+
+One upgrade costs a single slow start, and it is worth knowing before it
+surprises you.
+
+The store now records which owners its index actually covers
+(`META_INDEXED_OWNERS`), because the fast path's precondition is a property of
+the store rather than of whoever opened it. A store bootstrapped before that
+change has no such record, so the first start after upgrading cannot take the
+fast path and rescans every record instead -- about 37 minutes on a mainnet
+store. That scan writes the record, and every start after it is fast again.
+
+Nothing is wrong during that start. The log says which path was taken:
+
+```
+state-store source: supplying index generation from the store -- ... live accounts
+```
+
+Appearing within a second or two means the fast path; appearing half an hour
+after `Building accounts index...` means the scan. A store bootstrapped by a
+current `store-bootstrap` builds the index during the load and never pays it,
+because `--indexed-owners` now defaults to the stake and vote programs.
+
 ## Changing state
 
 Edit `/data/solana/state-store.env`, then:
