@@ -1,0 +1,133 @@
+From 5c43874135f70fdb3dce3e62bb46904934fa7338 Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 15:44:22 +0000
+Subject: [PATCH 12/12] state-store-source: answer index generation from
+ metadata, not a 37-minute scan
+
+The bypass worked on the first real authoritative start -- "423416
+storages were not scanned" -- but it cost 2,237,439,298us of
+scan_for_bootstrap reading the whole 190 GB store, single-threaded, and
+it would have paid that on every start. I had also misread that scan as
+Agave building its own index, because it logs nothing while running.
+
+index_generation_info now calls bootstrap_info, which reads three running
+totals and two prefix ranges instead. It takes a write lock because the
+slow path persists what it had to scan for, so a store that has never
+established its totals pays once rather than once per start.
+
+indexed_owners is set to the two owners Agave actually asks about,
+stake and vote, which is what makes the owner lists a range scan rather
+than a full pass. It is NOT the general getProgramAccounts index.
+
+Also corrected a misleading error I had written: snapshot_controller()
+goes through with_post_init, which returns None while the validator is
+still STARTING, not only when snapshots are unconfigured. Claiming the
+latter sent me hunting a configuration problem while a node was simply
+45 minutes into building state. The message now names both possibilities.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ accounts-db/src/accounts_db.rs     | 16 ++++++++++++++++
+ state-store-source/Cargo.toml      |  1 +
+ state-store-source/src/lib.rs      | 16 ++++++++++++++--
+ validator/src/admin_rpc_service.rs |  8 +++++++-
+ 4 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 5ec965f..fca2d84 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -4850,6 +4850,22 @@ impl AccountsDb {
+     ) -> IndexGenerationInfo {
+         let mut total_time = Measure::start("generate_index");
+ 
++        // Why this logs unconditionally: on the first real authoritative start
++        // the bypass below did not fire and nothing said why. The source had
++        // opened and reported itself authoritative, the bypass was present in
++        // the binary, and `index_generation_info` was never called -- which
++        // leaves "the source is not installed on THIS AccountsDb" as the only
++        // candidate, and no way to tell from outside. One line removes the
++        // guesswork for good.
++        info!(
++            "generate_index: shadow source installed={} authoritative={}",
++            self.shadow_account_source.is_some(),
++            self.shadow_account_source
++                .as_ref()
++                .map(|s| s.is_authoritative())
++                .unwrap_or(false),
++        );
++
+         // Authoritative mode: the index is not being written, so it must not
+         // be built either.
+         //
+diff --git a/state-store-source/Cargo.toml b/state-store-source/Cargo.toml
+index 8b68e72..770e8f5 100644
+--- a/state-store-source/Cargo.toml
++++ b/state-store-source/Cargo.toml
+@@ -12,6 +12,7 @@ solana-accounts-db = { workspace = true }
+ solana-account = { workspace = true }
+ solana-clock = { workspace = true }
+ solana-pubkey = { workspace = true }
++solana-sdk-ids = { workspace = true }
+ log = { workspace = true }
+ 
+ # This project's own crates. The path assumes the repository sits beside the
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 0141473..9260af6 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -107,6 +107,15 @@ impl StateStoreSource {
+             StoreConfig {
+                 active_accounts: config.active_accounts,
+                 record_capacity: config.record_capacity,
++                // The two owners Agave's index generation asks about
++                // (INDEX_OWNERS_OF_INTEREST). Indexing them is what lets
++                // startup answer from metadata instead of scanning the whole
++                // store -- measured at 2,237 seconds on a 190 GB mainnet
++                // store, on every single start.
++                indexed_owners: vec![
++                    solana_sdk_ids::stake::ID.to_bytes(),
++                    solana_sdk_ids::vote::ID.to_bytes(),
++                ],
+                 ..StoreConfig::default()
+             },
+         )?;
+@@ -328,10 +337,13 @@ impl ShadowAccountSource for StateStoreSource {
+         // One pass over the whole store. At mainnet scale this is minutes, and
+         // it replaces a scan of every append-vec, so it is the same order of
+         // work -- not an addition to startup.
+-        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
++        // A write lock, because the fast path persists the totals it had to
++        // scan for -- so a store that has never established them pays that
++        // once rather than on every start.
++        let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
+         let wanted: Vec<[u8; 32]> = owners.iter().map(|o| o.to_bytes()).collect();
+ 
+-        let info = match guard.scan_for_bootstrap(&wanted) {
++        let info = match guard.bootstrap_info(&wanted) {
+             Ok(info) => info,
+             Err(err) => {
+                 // Falling back to Agave's own scan would be wrong here: in
+diff --git a/validator/src/admin_rpc_service.rs b/validator/src/admin_rpc_service.rs
+index d9436be..201a1ae 100644
+--- a/validator/src/admin_rpc_service.rs
++++ b/validator/src/admin_rpc_service.rs
+@@ -377,8 +377,14 @@ impl AdminRpc for AdminRpcImpl {
+                 info!("fastboot snapshot requested; bank snapshot slot is now {slot}");
+                 Ok(slot)
+             }
++            // Deliberately does not name a cause. snapshot_controller() goes
++            // through with_post_init, which returns None BOTH when snapshots
++            // are unconfigured and -- far more often -- while the validator is
++            // still starting up. Claiming the former sent me looking for a
++            // configuration problem while a node was simply 45 minutes into
++            // building an index.
+             None => Err(jsonrpc_core::Error::invalid_params(
+-                "snapshots are not configured on this node",
++                "snapshot controller unavailable: the validator may still be                  starting up, in which case retry; otherwise snapshots are not                  configured on this node",
+             )),
+         }
+     }
+-- 
+2.43.0
+

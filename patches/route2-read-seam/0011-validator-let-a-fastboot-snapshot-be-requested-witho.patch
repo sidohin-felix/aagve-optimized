@@ -1,7 +1,7 @@
 From 9e1f06f894b413a8e35681c0008b3c0ee25c11fb Mon Sep 17 00:00:00 2001
 From: Felix Sidokhine <sidohin.felix@gmail.com>
 Date: Sun, 29 Nov 2026 13:33:23 +0000
-Subject: [PATCH 11/11] validator: let a fastboot snapshot be requested without
+Subject: [PATCH 11/12] validator: let a fastboot snapshot be requested without
  exiting
 
 request_fastboot_snapshot had exactly one caller, the exit path. So a

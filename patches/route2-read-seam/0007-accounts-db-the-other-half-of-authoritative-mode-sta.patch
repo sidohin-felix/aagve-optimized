@@ -1,7 +1,7 @@
 From 806be8ca044ed9c3bb147d558e2b1c9916af5790 Mon Sep 17 00:00:00 2001
 From: Felix Sidokhine <sidohin.felix@gmail.com>
 Date: Sun, 29 Nov 2026 09:59:22 +0000
-Subject: [PATCH 07/11] accounts-db: the other half of authoritative mode --
+Subject: [PATCH 07/12] accounts-db: the other half of authoritative mode --
  startup
 
 Stopping the write path from making index entries saves no memory on a

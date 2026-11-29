@@ -1,6 +1,6 @@
 # The read seam
 
-Seven patches against Agave (applying on top of `../tier2-follower`), putting an
+Eight patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
 
@@ -13,6 +13,7 @@ it be the only thing there.
 | `0009` | report the seam state that is in effect, not the one that was requested |
 | `0010` | a bootstrap in flight is not a bootstrapped store |
 | `0011` | let a fastboot snapshot be requested without exiting, so an unclean shutdown is survivable |
+| `0012` | answer index generation from metadata instead of a 37-minute scan of the store |
 
 ## Why tier three
 

@@ -12,6 +12,7 @@ solana-accounts-db = { workspace = true }
 solana-account = { workspace = true }
 solana-clock = { workspace = true }
 solana-pubkey = { workspace = true }
+solana-sdk-ids = { workspace = true }
 log = { workspace = true }
 
 # This project's own crates. The path assumes the repository sits beside the

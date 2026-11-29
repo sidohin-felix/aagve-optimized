@@ -1,15 +1,15 @@
 Deployed set — blockchain3 (/data/solana), 2026-11-29 14:27 UTC
 
 repo commit:  568a8b5
-agave fork:   9e1f06f8  (patch series 0005-0011)
+agave fork:   5c43874   (patch series 0005-0012)
 build tree:   verified byte-identical to the repo before compiling --
               76 .rs/.toml files plus Cargo.lock, compared by sha256
 
-  agave-validator   cc550ffe62fc22cadf3f74bc482b450e362757047968b5d4be469116ed6e4d4f
-  follower-up       7f591b25abb5d7fd629727c67ef56eb190f269546cde8809e54742218e36978f
+  agave-validator   05e9dae53db347a586da8b6f64ba60310f8315f5e245dfe9235cc390df36ddcf
+  follower-up       9a105876999815a0bbede4b8a1dec149e87619d3e7330f205fc005d04f2e0edd
   store-bootstrap   60907d4b463a96f3df20bfc9022e7313fa600220d15e49be5eb8473aa40aae71
   follower-args     0ebd2e00c8579a9d3c57fe63a59749c3ace2ca28973a35dd8659b33ed54240b9
-  follower-up       9a105876999815a0bbede4b8a1dec149e87619d3e7330f205fc005d04f2e0edd
+  zmq-xfer-sub      a49d8abb4e146251ebdc37f6653012db92a5c82b4c7cddb35f773045f70f0839
   libzmq_transfers  4f8c3857a8ad42dcab580cda30d18abaca69cd5db88d4ec74d2e9f2ec24bf743
 
 lib/libzmq_transfers.so HAD to be rebuilt, and assuming otherwise cost a failed
@@ -41,3 +41,14 @@ systemd:
   both directives in v230 and ignores them in [Service], where I first put
   them, which would have left the bound silently absent. Verified in effect:
   `systemctl show solana -p StartLimitBurst` reports 5.
+
+third thing that reads config.json
+  bin/zmq-xfer-sub had to be rebuilt as well. The plugin taught this lesson and
+  the subscriber repeated it: anything that parses config.json through
+  follower-config has deny_unknown_fields, so an older build rejects a field it
+  has never heard of. All three are now from the same tree.
+
+capture
+  bin/xsub-capture writes the transfer stream to log/zmq-stream.log, live and
+  capped at 100 MB. Running detached; a ZMQ SUB socket reconnects on its own,
+  so it survives the validator restarting.

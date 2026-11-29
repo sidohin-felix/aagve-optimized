@@ -107,6 +107,15 @@ impl StateStoreSource {
             StoreConfig {
                 active_accounts: config.active_accounts,
                 record_capacity: config.record_capacity,
+                // The two owners Agave's index generation asks about
+                // (INDEX_OWNERS_OF_INTEREST). Indexing them is what lets
+                // startup answer from metadata instead of scanning the whole
+                // store -- measured at 2,237 seconds on a 190 GB mainnet
+                // store, on every single start.
+                indexed_owners: vec![
+                    solana_sdk_ids::stake::ID.to_bytes(),
+                    solana_sdk_ids::vote::ID.to_bytes(),
+                ],
                 ..StoreConfig::default()
             },
         )?;
@@ -328,10 +337,13 @@ impl ShadowAccountSource for StateStoreSource {
         // One pass over the whole store. At mainnet scale this is minutes, and
         // it replaces a scan of every append-vec, so it is the same order of
         // work -- not an addition to startup.
-        let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
+        // A write lock, because the fast path persists the totals it had to
+        // scan for -- so a store that has never established them pays that
+        // once rather than on every start.
+        let mut guard = self.store.write().unwrap_or_else(|e| e.into_inner());
         let wanted: Vec<[u8; 32]> = owners.iter().map(|o| o.to_bytes()).collect();
 
-        let info = match guard.scan_for_bootstrap(&wanted) {
+        let info = match guard.bootstrap_info(&wanted) {
             Ok(info) => info,
             Err(err) => {
                 // Falling back to Agave's own scan would be wrong here: in
