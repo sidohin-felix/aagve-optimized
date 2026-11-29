@@ -115,3 +115,57 @@ slot: then every read is against state the store actually holds, and a non-zero
 `diverged` count means something real. Closing the gap means taking over the
 *write* path too, so `store_accounts` reaches this store instead of the
 append-vecs — and that is what finally makes Agave's index removable.
+
+## The build blocker: two bindgens, one clang-sys
+
+Linking this project's crates into the fork currently **breaks the RocksDB
+build**, and the diagnosis took three wrong turns worth recording.
+
+The symptom is `librocksdb-sys`'s build script panicking:
+
+```text
+thread 'main' panicked at clang-sys/src/lib.rs:
+a `libclang` shared library is not loaded on this thread
+```
+
+RocksDB has nothing to do with the accounts store — it is Agave's
+**blockstore**, holding the ledger. `accounts-db` references it zero times. It
+is in the graph because any `agave-validator` binary links the `ledger` crate,
+and it will stay there regardless of what replaces the accounts store.
+
+What was ruled out, in order:
+
+* **A missing libclang.** It is present (`libclang-18.so.18`), and setting
+  `LIBCLANG_PATH` changes nothing either way.
+* **A parallel-build race in clang-sys's lazy loading.** Building
+  `librocksdb-sys` alone with `-j1` fails identically.
+* **An ancient `clang-sys`.** The lock pinned 1.2.2, from 2021. Moving it to
+  1.9.1 changes the line number in the panic and nothing else.
+
+What it actually is: `state-store` → `libmdbx` → `mdbx-sys` brings
+**`bindgen 0.73.2`** into a graph that already contains RocksDB's
+**`bindgen 0.72.1`**. Both are build-dependencies, so Cargo unifies their
+features, and they want different things from `clang-sys` — one its static
+linking, the other its `runtime` dynamic loading. With both features on,
+`clang-sys` takes the runtime path, which expects a thread-local library that
+nothing has loaded. Hence the panic, and hence why it only appears once our
+crates are in the graph: `FRESH_WITHOUT_OURS_RC=0`, a clean fresh build with
+them removed.
+
+So MDBX's own build dependency is what breaks RocksDB's build. Ironic, and
+entirely on this side rather than the environment's.
+
+An earlier A/B that seemed to clear our crates was worthless and should not be
+repeated: removing them reverted `librocksdb-sys` to a build-script hash whose
+artifact was already cached, so it "succeeded" in 0.44 s without building
+anything. Any future test of this has to force a fresh build, which is what
+`CARGO_TARGET_DIR` into a scratch directory is for.
+
+**Next thing to try**, in order of preference: a `mdbx-sys` feature that uses
+pre-generated bindings instead of running `bindgen` at all, which removes the
+second bindgen from the graph; a newer `libmdbx` whose `mdbx-sys` agrees with
+RocksDB's bindgen; or vendoring the MDBX bindings in this repo. Fighting the
+`clang-sys` version is the one approach already known not to work.
+
+Until it is resolved, **no validator binary containing the read seam exists**,
+so the seam compiles and has never run.
