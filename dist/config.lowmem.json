@@ -1,0 +1,40 @@
+{
+  "libpath": "/data/solana/lib/libshadow_store.so",
+  "validator": {
+    "identity": "/data/solana/identity.json",
+    "ledger": "/data/solana/ledger",
+    "accounts": "/data/solana/accounts",
+    "snapshots": "/data/solana/snapshots",
+    "log": "/data/solana/logs/validator.log",
+    "entrypoints": [
+      "entrypoint.mainnet-beta.solana.com:8001",
+      "entrypoint2.mainnet-beta.solana.com:8001",
+      "entrypoint3.mainnet-beta.solana.com:8001"
+    ],
+    "expected_genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+    "known_validators": [],
+    "only_known_rpc": false,
+    "dynamic_port_range": "8000-8030",
+    "limit_blockstore_size": 100000000,
+    "wal_recovery_mode": "skip_any_corrupted_record",
+    "no_xdp": true,
+    "follower": true,
+    "follower_no_serve_repair": true,
+    "extra_args": [
+      "--accounts-db-write-cache-limit",
+      "2GB",
+      "--rpc-bind-address",
+      "127.0.0.1",
+      "--full-rpc-api"
+    ]
+  },
+  "shadow": {
+    "store_path": "/data/solana/state-store",
+    "active_accounts": 33554432,
+    "record_capacity": 67108864,
+    "snapshot_archives_dir": "/data/solana/snapshots",
+    "report_path": "/data/solana/logs/shadow-report.txt",
+    "report_every_slots": 100,
+    "abort_on_mismatch": false
+  }
+}
