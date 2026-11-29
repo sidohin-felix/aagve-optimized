@@ -67,6 +67,17 @@ use std::{
 const TABLE_ACCOUNTS: &str = "accounts";
 /// Table holding fixed-key bookkeeping, currently just the checkpoint.
 const TABLE_META: &str = "meta";
+
+/// `owner ‖ pubkey -> ()`, for a small, configured set of owners only.
+///
+/// Agave asks index generation for the accounts owned by the stake and vote
+/// programs, and nothing else. Keeping those two lists is bounded -- a few
+/// million keys -- and makes them a prefix range scan instead of a full pass.
+///
+/// This is NOT the general `getProgramAccounts` index. That would mean an
+/// entry per account rather than per account of two specific owners, and it
+/// stays deliberately unbuilt.
+const TABLE_OWNER_INDEX: &str = "owner_index";
 /// Key in `meta` for the checkpoint slot.
 const META_CHECKPOINT_SLOT: &[u8] = b"checkpoint_slot";
 /// Key in `meta` for the store's schema version.
@@ -76,8 +87,27 @@ const META_SCHEMA: &[u8] = b"schema_version";
 /// consistent with a hash it has not fully written.
 const META_LT_HASH: &[u8] = b"accounts_lt_hash";
 
+/// Running totals, so startup does not have to scan the whole store to learn
+/// them. Before these existed, supplying Agave's index generation meant a full
+/// pass over 190 GB -- measured at 2,237 seconds on mainnet, every start.
+///
+/// All three are maintained by the same write that maintains the lattice hash,
+/// which already reads the old record to compute its delta. The extra cost is
+/// arithmetic on numbers that read is already paying for.
+const META_CAPITALIZATION: &[u8] = b"capitalization";
+const META_DATA_LEN: &[u8] = b"accounts_data_len";
+const META_LIVE_ACCOUNTS: &[u8] = b"live_accounts";
+
 /// Bumped when the on-disk layout changes in a way an older build would
 /// misread. Checked on open.
+/// Deliberately NOT bumped for the running totals and the owner index.
+///
+/// A mismatch is a hard error, so bumping it would have forced a 190 GB store
+/// to be rebuilt -- 74 minutes -- for additions that are backward compatible
+/// in both directions. An older binary ignores a table and meta keys it does
+/// not know; a newer one treats their absence as "not yet established" and
+/// settles it with one scan that then persists. Bump this when the meaning of
+/// existing bytes changes, not when bytes are added.
 pub const SCHEMA_VERSION: u64 = 2;
 
 /// How the store is sized and tuned.
@@ -107,6 +137,13 @@ pub struct StoreConfig {
     /// Give space back when at least this many bytes are free at the end of
     /// the file. Unset, MDBX never shrinks.
     pub shrink_threshold_bytes: isize,
+    /// Owners whose accounts are tracked in [`TABLE_OWNER_INDEX`].
+    ///
+    /// Empty by default: the index costs a put and a delete per write for each
+    /// matching account, so it is only worth keeping for owners somebody
+    /// actually asks about. Agave's index generation asks about exactly two,
+    /// the stake and vote programs.
+    pub indexed_owners: Vec<Pubkey>,
 }
 
 impl Default for StoreConfig {
@@ -123,6 +160,7 @@ impl Default for StoreConfig {
             // step on purpose, so a store hovering near a boundary does not
             // grow and shrink repeatedly.
             shrink_threshold_bytes: 4 << 30,
+            indexed_owners: Vec::new(),
             // 2 TiB of address space; mainnet state measured ~690 B/account on
             // disk, so this is room for well over a billion accounts.
             max_size_bytes: 2 * 1024 * 1024 * 1024 * 1024,
@@ -274,7 +312,7 @@ pub struct StateStore {
 /// computed from this store.
 ///
 /// The field names match Agave's so the correspondence is checkable by eye.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BootstrapInfo {
     /// The accounts lattice hash over every live account.
     pub lt_hash: LtHash,
@@ -332,6 +370,28 @@ impl SpaceReport {
     }
 }
 
+/// What a write found already stored under a key.
+#[derive(Clone, Debug)]
+struct StoredSummary {
+    lt_hash: LtHash,
+    lamports: u64,
+    data_len: u64,
+    /// `None` when nothing was stored.
+    owner: Option<Pubkey>,
+}
+
+/// The running totals that let startup skip a full scan.
+///
+/// Signed deltas because a write can remove more than it adds -- a closed
+/// account subtracts its lamports and its data. An i128 so the intermediate
+/// cannot wrap even if every account in the batch is being deleted.
+#[derive(Clone, Copy, Debug, Default)]
+struct Totals {
+    capitalization: i128,
+    data_len: i128,
+    live_accounts: i128,
+}
+
 impl StateStore {
     /// Open or create the store.
     pub fn open(path: impl AsRef<Path>, config: StoreConfig) -> Result<Self, StoreError> {
@@ -346,7 +406,7 @@ impl StateStore {
 
         let options = DatabaseOptions {
             page_size: Some(PageSize::Set(config.page_size)),
-            max_tables: Some(4),
+            max_tables: Some(8),
             mode: Mode::ReadWrite(ReadWriteOptions {
                 // Durability comes from the checkpoint plus replay, not from
                 // each commit. See the module docs.
@@ -372,6 +432,10 @@ impl StateStore {
             let txn = db.begin_rw_txn()?;
             let accounts = txn.create_table(Some(TABLE_ACCOUNTS), Default::default())?;
             let meta = txn.create_table(Some(TABLE_META), Default::default())?;
+            // Created unconditionally even when no owners are indexed: an
+            // absent table would make every later open_table fail, and a
+            // store whose config gains an owner later must not need a rebuild.
+            let _owner_index = txn.create_table(Some(TABLE_OWNER_INDEX), Default::default())?;
             let _ = accounts;
             match txn.get::<Vec<u8>>(&meta, META_SCHEMA)? {
                 None => {
@@ -381,6 +445,14 @@ impl StateStore {
                         SCHEMA_VERSION.to_le_bytes(),
                         WriteFlags::UPSERT,
                     )?;
+                    // A new store's totals are known exactly: it is empty.
+                    // Seeding them is what lets every later write maintain
+                    // them, instead of a scan having to establish a base
+                    // first. An EXISTING store is left alone -- absent totals
+                    // there mean "unknown", which is the truth.
+                    for key in [META_CAPITALIZATION, META_DATA_LEN, META_LIVE_ACCOUNTS] {
+                        txn.put(&meta, key, 0u64.to_le_bytes(), WriteFlags::UPSERT)?;
+                    }
                 }
                 Some(bytes) => {
                     let found = u64::from_le_bytes(
@@ -679,12 +751,14 @@ impl StateStore {
         let txn = self.db.begin_rw_txn()?;
         let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
         let meta = txn.open_table(Some(TABLE_META))?;
+        let owner_index = txn.open_table(Some(TABLE_OWNER_INDEX))?;
 
         let mut buf = Vec::with_capacity(codec::FIXED_LEN + 256);
         let mut written = 0usize;
         let mut deleted = 0usize;
         let mut value_bytes = 0usize;
         let mut delta = Delta::new();
+        let mut totals = Totals::default();
         let mut closed: Vec<(Pubkey, u64)> = Vec::new();
 
         for (key, arena_slot) in batch {
@@ -698,8 +772,38 @@ impl StateStore {
             // A key that is absent hashes to the identity, which is also what a
             // zero-lamport account hashes to, so creation needs no special
             // case.
-            let before = Self::stored_lt_hash(&txn, &accounts, key)?;
-            delta.change(&before, &record_lt_hash(rec));
+            let before = Self::stored_summary(&txn, &accounts, key)?;
+            delta.change(&before.lt_hash, &record_lt_hash(rec));
+
+            // The totals move by the difference, so creation, update and
+            // deletion are the same arithmetic. `before` is zeroed when
+            // nothing was stored, which makes creation fall out for free.
+            totals.capitalization += i128::from(rec.lamports) - i128::from(before.lamports);
+            totals.data_len += i128::from(rec.data.len() as u64) - i128::from(before.data_len);
+            let was_live = before.owner.is_some() && before.lamports != 0;
+            let is_live = rec.lamports != 0;
+            totals.live_accounts += i128::from(is_live) - i128::from(was_live);
+
+            // The owner index tracks only configured owners, and an account
+            // can change owner, so the stale entry has to go whether or not
+            // the new owner is tracked.
+            if !self.indexed_owners().is_empty() {
+                // Nested rather than a let-chain: this crate is on an
+                // older edition than the fork and they are not allowed here.
+                if let Some(old_owner) = before.owner {
+                    if old_owner != rec.owner && self.indexed_owners().contains(&old_owner) {
+                        let _ = txn.del(&owner_index, Self::owner_key(&old_owner, key), None)?;
+                    }
+                }
+                if is_live && self.indexed_owners().contains(&rec.owner) {
+                    txn.put(
+                        &owner_index,
+                        Self::owner_key(&rec.owner, key),
+                        [],
+                        WriteFlags::UPSERT,
+                    )?;
+                }
+            }
 
             if rec.lamports == 0 {
                 // A closed account. Deleting is what keeps the store from
@@ -708,6 +812,12 @@ impl StateStore {
                 // above has already removed it from the total.
                 if txn.del(&accounts, key, None)? {
                     deleted += 1;
+                }
+                // A closed account owns nothing, so its index entry goes too.
+                if !self.indexed_owners().is_empty()
+                    && self.indexed_owners().contains(&rec.owner)
+                {
+                    let _ = txn.del(&owner_index, Self::owner_key(&rec.owner, key), None)?;
                 }
                 closed.push((*key, *arena_slot));
                 continue;
@@ -735,6 +845,10 @@ impl StateStore {
             accounts_lt_hash::encode(&new_total),
             WriteFlags::UPSERT,
         )?;
+        // Same transaction as the records and the hash: a total that could be
+        // committed without the writes it describes would be worse than no
+        // total at all, because it would be believed.
+        Self::apply_totals(&txn, &meta, &totals)?;
         txn.commit()?;
 
         Ok(BatchOutcome {
@@ -802,6 +916,149 @@ impl StateStore {
             total.mix_in(&record_lt_hash(&codec::decode(key, &value)?));
         }
         Ok(total)
+    }
+
+    /// Everything Agave's index generation computes, **without scanning** when
+    /// the store already knows it.
+    ///
+    /// This is what startup should call. The full scan it replaces was
+    /// measured at **2,237 seconds** on a 190 GB mainnet store -- paid on
+    /// every single start, single-threaded, for numbers that are three running
+    /// sums and two bounded key ranges.
+    ///
+    /// Falls back to [`StateStore::scan_for_bootstrap`] when the totals are
+    /// absent, which is the case for any store written before they existed,
+    /// and **persists the result** so the fallback happens at most once per
+    /// store rather than once per start.
+    pub fn bootstrap_info(&mut self, owners: &[Pubkey]) -> Result<BootstrapInfo, StoreError> {
+        if let Some(info) = self.bootstrap_info_from_metadata(owners)? {
+            return Ok(info);
+        }
+        let info = self.scan_for_bootstrap(owners)?;
+        self.persist_totals(&info)?;
+        Ok(info)
+    }
+
+    /// The fast path: three totals and two prefix scans, or `None` if the
+    /// totals have never been established.
+    fn bootstrap_info_from_metadata(
+        &self,
+        owners: &[Pubkey],
+    ) -> Result<Option<BootstrapInfo>, StoreError> {
+        // Owner lists can only come from the index, so an owner that is asked
+        // about but not indexed means the fast path cannot answer. Returning a
+        // partial list would be worse than scanning: Agave builds the stakes
+        // cache from it.
+        if owners.iter().any(|o| !self.indexed_owners().contains(o)) {
+            return Ok(None);
+        }
+
+        let txn = self.db.begin_ro_txn()?;
+        let meta = txn.open_table(Some(TABLE_META))?;
+        let (Some(capitalization), Some(accounts_data_len), Some(live_accounts)) = (
+            Self::read_total(&txn, &meta, META_CAPITALIZATION)?,
+            Self::read_total(&txn, &meta, META_DATA_LEN)?,
+            Self::read_total(&txn, &meta, META_LIVE_ACCOUNTS)?,
+        ) else {
+            return Ok(None);
+        };
+
+        let owner_index = txn.open_table(Some(TABLE_OWNER_INDEX))?;
+        let mut pubkeys_by_owner: std::collections::HashMap<Pubkey, Vec<Pubkey>> =
+            owners.iter().map(|o| (*o, Vec::new())).collect();
+        for owner in owners {
+            let mut cursor = txn.cursor(&owner_index)?;
+            let start = Self::owner_key(owner, &[0u8; 32]);
+            let mut list = Vec::new();
+            // MDBX iterates in key order and the key is `owner ‖ pubkey`, so
+            // one owner's accounts are contiguous and already sorted -- which
+            // is what Agave documents the list as being.
+            for row in cursor.iter_from::<Vec<u8>, Vec<u8>>(&start[..]) {
+                let (k, _) = row?;
+                if k.len() != 64 || &k[..32] != &owner[..] {
+                    break;
+                }
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&k[32..]);
+                list.push(pk);
+            }
+            pubkeys_by_owner.insert(*owner, list);
+        }
+
+        Ok(Some(BootstrapInfo {
+            lt_hash: self.lt_hash.clone(),
+            accounts_data_len,
+            capitalization,
+            pubkeys_by_owner,
+            live_accounts,
+            // Not tracked incrementally: a zero-lamport record is deleted on
+            // flush, so the count is only meaningful for a store loaded
+            // straight from append-vecs. Reported as 0 rather than guessed.
+            zero_lamport_records: 0,
+        }))
+    }
+
+    /// Drop the running totals, to exercise the path a store written before
+    /// they existed takes. Test-only: there is no legitimate reason to make a
+    /// store forget something true about itself.
+    pub fn forget_totals_for_test(&mut self) -> Result<(), StoreError> {
+        self.forget_bootstrap_for_test(false)
+    }
+
+    /// As above, and optionally drop the owner index too -- which is what a
+    /// store bootstrapped before any of this existed actually looks like.
+    pub fn forget_bootstrap_for_test(&mut self, drop_owner_index: bool) -> Result<(), StoreError> {
+        let txn = self.db.begin_rw_txn()?;
+        let meta = txn.open_table(Some(TABLE_META))?;
+        for key in [META_CAPITALIZATION, META_DATA_LEN, META_LIVE_ACCOUNTS] {
+            let _ = txn.del(&meta, key, None)?;
+        }
+        if drop_owner_index {
+            let owner_index = txn.open_table(Some(TABLE_OWNER_INDEX))?;
+            txn.clear_table(&owner_index)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Record everything a scan established, so the scan is not repeated.
+    ///
+    /// The owner index is written here too, and that is not optional. Writing
+    /// only the totals would leave a store whose totals say "established"
+    /// while its owner index is empty -- and the fast path, trusting the
+    /// totals, would then answer with empty owner lists. A wrong answer
+    /// delivered quickly, on a list Agave builds the stakes cache from.
+    fn persist_totals(&mut self, info: &BootstrapInfo) -> Result<(), StoreError> {
+        let txn = self.db.begin_rw_txn()?;
+        let meta = txn.open_table(Some(TABLE_META))?;
+        let owner_index = txn.open_table(Some(TABLE_OWNER_INDEX))?;
+        for (owner, keys) in &info.pubkeys_by_owner {
+            if !self.config.indexed_owners.contains(owner) {
+                // Scanned on request but not tracked, so there is nothing to
+                // persist and nothing will later read it.
+                continue;
+            }
+            for key in keys {
+                txn.put(
+                    &owner_index,
+                    Self::owner_key(owner, key),
+                    [],
+                    WriteFlags::UPSERT,
+                )?;
+            }
+        }
+        // Written last, in the same transaction: the totals are what the fast
+        // path trusts, so they must not become visible before the index they
+        // imply exists.
+        for (key, value) in [
+            (META_CAPITALIZATION, info.capitalization),
+            (META_DATA_LEN, info.accounts_data_len),
+            (META_LIVE_ACCOUNTS, info.live_accounts),
+        ] {
+            txn.put(&meta, key, value.to_le_bytes(), WriteFlags::UPSERT)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Everything Agave's index generation computes, derived from this store
@@ -963,6 +1220,7 @@ impl StateStore {
     ) -> Result<BulkLoadReport, StoreError> {
         let txn = self.db.begin_rw_txn()?;
         let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
+        let owner_index = txn.open_table(Some(TABLE_OWNER_INDEX))?;
         let mut buf = Vec::with_capacity(codec::FIXED_LEN + 256);
         let mut loaded = 0usize;
         let mut out_of_order = 0usize;
@@ -970,6 +1228,7 @@ impl StateStore {
         let mut last: Option<Pubkey> = None;
 
         let mut delta = Delta::new();
+        let mut totals = Totals::default();
         for rec in records {
             let append = match last {
                 Some(prev) if rec.key <= prev => {
@@ -990,22 +1249,53 @@ impl StateStore {
             // table, so nothing was stored under it and the old hash is the
             // identity. Only the fallback paths can be overwriting something,
             // and only those pay for a read to find out.
-            let mut before = LtHash::identity();
+            let mut before = StoredSummary {
+                lt_hash: LtHash::identity(),
+                lamports: 0,
+                data_len: 0,
+                owner: None,
+            };
             if append {
                 match txn.put(&accounts, rec.key, &buf, WriteFlags::APPEND) {
                     Ok(()) => {}
                     Err(libmdbx::Error::KeyMismatch) => {
                         out_of_order += 1;
-                        before = Self::stored_lt_hash(&txn, &accounts, &rec.key)?;
+                        before = Self::stored_summary(&txn, &accounts, &rec.key)?;
                         txn.put(&accounts, rec.key, &buf, WriteFlags::UPSERT)?;
                     }
                     Err(e) => return Err(e.into()),
                 }
             } else {
-                before = Self::stored_lt_hash(&txn, &accounts, &rec.key)?;
+                before = Self::stored_summary(&txn, &accounts, &rec.key)?;
                 txn.put(&accounts, rec.key, &buf, WriteFlags::UPSERT)?;
             }
-            delta.change(&before, &record_lt_hash(&rec));
+            delta.change(&before.lt_hash, &record_lt_hash(&rec));
+
+            // The same arithmetic as the flush path, so a store bootstrapped
+            // here needs no scan to learn its totals. Without this a fresh
+            // 190 GB bootstrap would still pay 2,237 seconds on its first
+            // start, which is most of the point of having them.
+            totals.capitalization += i128::from(rec.lamports) - i128::from(before.lamports);
+            totals.data_len += i128::from(rec.data.len() as u64) - i128::from(before.data_len);
+            let was_live = before.owner.is_some() && before.lamports != 0;
+            let is_live = rec.lamports != 0;
+            totals.live_accounts += i128::from(is_live) - i128::from(was_live);
+
+            if !self.config.indexed_owners.is_empty() {
+                if let Some(old_owner) = before.owner {
+                    if old_owner != rec.owner && self.config.indexed_owners.contains(&old_owner) {
+                        let _ = txn.del(&owner_index, Self::owner_key(&old_owner, &rec.key), None)?;
+                    }
+                }
+                if is_live && self.config.indexed_owners.contains(&rec.owner) {
+                    txn.put(
+                        &owner_index,
+                        Self::owner_key(&rec.owner, &rec.key),
+                        [],
+                        WriteFlags::UPSERT,
+                    )?;
+                }
+            }
             loaded += 1;
         }
         let new_total = delta.applied_to(&self.lt_hash);
@@ -1025,6 +1315,7 @@ impl StateStore {
                 slot.to_le_bytes(),
                 WriteFlags::UPSERT,
             )?;
+            Self::apply_totals(&txn, &meta, &totals)?;
         }
         txn.commit()?;
         self.lt_hash = new_total;
@@ -1038,14 +1329,104 @@ impl StateStore {
 
     /// The lattice hash of whatever is stored under `key`, or the identity if
     /// nothing is.
+    /// `owner ‖ pubkey`, so one owner's accounts form a contiguous range.
+    fn owner_key(owner: &Pubkey, key: &Pubkey) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(owner);
+        out[32..].copy_from_slice(key);
+        out
+    }
+
+    /// Owners whose accounts this store keeps an index for.
+    fn indexed_owners(&self) -> &[Pubkey] {
+        &self.config.indexed_owners
+    }
+
+    /// Read a running total, treating absent as unknown rather than zero.
+    ///
+    /// The distinction matters: a store written before these existed has no
+    /// totals, and zero would be a confident wrong answer.
+    fn read_total<K: libmdbx::TransactionKind>(
+        txn: &libmdbx::Transaction<'_, K, NoWriteMap>,
+        meta: &libmdbx::Table<'_>,
+        key: &[u8],
+    ) -> Result<Option<u64>, StoreError> {
+        match txn.get::<Vec<u8>>(meta, key)? {
+            Some(bytes) if bytes.len() == 8 => {
+                Ok(Some(u64::from_le_bytes(bytes[..8].try_into().unwrap())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Add a batch's deltas to the stored totals.
+    ///
+    /// Skipped entirely when the totals are absent, because applying a delta
+    /// to an unknown base would invent a number. A store in that state gets
+    /// its totals from the one scan in `bootstrap_info`, which then persists
+    /// them and makes every later start cheap.
+    fn apply_totals(
+        txn: &libmdbx::Transaction<'_, libmdbx::RW, NoWriteMap>,
+        meta: &libmdbx::Table<'_>,
+        delta: &Totals,
+    ) -> Result<(), StoreError> {
+        for (key, change) in [
+            (META_CAPITALIZATION, delta.capitalization),
+            (META_DATA_LEN, delta.data_len),
+            (META_LIVE_ACCOUNTS, delta.live_accounts),
+        ] {
+            let Some(current) = Self::read_total(txn, meta, key)? else {
+                continue;
+            };
+            let updated = i128::from(current) + change;
+            // A negative or overflowing total means the deltas and the data
+            // have diverged. Dropping the key is the honest response: the next
+            // bootstrap_info rescans and re-establishes the truth, where
+            // clamping would preserve a number that is already wrong.
+            if let Ok(v) = u64::try_from(updated) {
+                txn.put(meta, key, v.to_le_bytes(), WriteFlags::UPSERT)?;
+            } else {
+                let _ = txn.del(meta, key, None)?;
+            }
+        }
+        Ok(())
+    }
+
     fn stored_lt_hash<K: libmdbx::TransactionKind>(
         txn: &libmdbx::Transaction<'_, K, NoWriteMap>,
         accounts: &libmdbx::Table<'_>,
         key: &Pubkey,
     ) -> Result<LtHash, StoreError> {
+        Ok(Self::stored_summary(txn, accounts, key)?.lt_hash)
+    }
+
+    /// Everything a write needs to know about the record it is replacing, from
+    /// one read.
+    ///
+    /// The hash was already being read to compute its delta; lamports, data
+    /// length and owner come free from the same decode. Reading them
+    /// separately would triple the cost of the write path for no reason.
+    fn stored_summary<K: libmdbx::TransactionKind>(
+        txn: &libmdbx::Transaction<'_, K, NoWriteMap>,
+        accounts: &libmdbx::Table<'_>,
+        key: &Pubkey,
+    ) -> Result<StoredSummary, StoreError> {
         match txn.get::<Vec<u8>>(accounts, key)? {
-            Some(bytes) => Ok(record_lt_hash(&codec::decode(*key, &bytes)?)),
-            None => Ok(LtHash::identity()),
+            Some(bytes) => {
+                let rec = codec::decode(*key, &bytes)?;
+                Ok(StoredSummary {
+                    lt_hash: record_lt_hash(&rec),
+                    lamports: rec.lamports,
+                    data_len: rec.data.len() as u64,
+                    owner: Some(rec.owner),
+                })
+            }
+            None => Ok(StoredSummary {
+                lt_hash: LtHash::identity(),
+                lamports: 0,
+                data_len: 0,
+                owner: None,
+            }),
         }
     }
 

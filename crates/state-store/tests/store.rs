@@ -1159,3 +1159,213 @@ fn the_geometry_is_set_rather_than_left_to_a_heuristic() {
          at a boundary grows and shrinks repeatedly"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Incremental bootstrap info: the fast path must equal the scan it replaces
+// ---------------------------------------------------------------------------
+
+fn with_owners(owners: Vec<Pubkey>) -> StoreConfig {
+    StoreConfig {
+        active_accounts: 4096,
+        record_capacity: 8192,
+        indexed_owners: owners,
+        ..Default::default()
+    }
+}
+
+fn assert_same(a: &state_store::BootstrapInfo, b: &state_store::BootstrapInfo, what: &str) {
+    assert_eq!(a.capitalization, b.capitalization, "{what}: capitalization");
+    assert_eq!(a.accounts_data_len, b.accounts_data_len, "{what}: data_len");
+    assert_eq!(a.live_accounts, b.live_accounts, "{what}: live_accounts");
+    assert_eq!(&a.lt_hash, &b.lt_hash, "{what}: lattice hash");
+    let mut ka: Vec<_> = a.pubkeys_by_owner.keys().collect();
+    let mut kb: Vec<_> = b.pubkeys_by_owner.keys().collect();
+    ka.sort();
+    kb.sort();
+    assert_eq!(ka, kb, "{what}: owners");
+    for k in ka {
+        assert_eq!(
+            a.pubkeys_by_owner[k], b.pubkeys_by_owner[k],
+            "{what}: list for one owner"
+        );
+    }
+}
+
+#[test]
+fn the_fast_path_agrees_with_the_scan_after_writes() {
+    // The whole point is to stop scanning 190 GB on every start. That is only
+    // acceptable if the cheap answer is the same answer.
+    let stake = [7u8; 32];
+    let vote = [9u8; 32];
+    let dir = TempStore::new("fast-writes");
+    let mut store = StateStore::open(dir.path(), with_owners(vec![stake, vote])).expect("opens");
+
+    for n in 0..120u64 {
+        let mut r = record(n, 1_000 + n);
+        r.owner = match n % 3 {
+            0 => stake,
+            1 => vote,
+            _ => [3u8; 32],
+        };
+        store.put(r).unwrap();
+    }
+    store.flush(5).unwrap();
+
+    let fast = store.bootstrap_info(&[stake, vote]).expect("fast");
+    let slow = store.scan_for_bootstrap(&[stake, vote]).expect("scan");
+    assert_same(&fast, &slow, "after writes");
+    assert_eq!(fast.live_accounts, 120);
+    assert_eq!(fast.pubkeys_by_owner[&stake].len(), 40);
+    assert_eq!(fast.pubkeys_by_owner[&vote].len(), 40);
+}
+
+#[test]
+fn the_fast_path_agrees_after_deletions_and_owner_changes() {
+    // Deletions subtract and an owner change must move the account between
+    // lists. Getting either wrong would make the cheap answer drift from the
+    // truth silently, which is worse than being slow.
+    let stake = [7u8; 32];
+    let vote = [9u8; 32];
+    let dir = TempStore::new("fast-churn");
+    let mut store = StateStore::open(dir.path(), with_owners(vec![stake, vote])).expect("opens");
+
+    for n in 0..60u64 {
+        let mut r = record(n, 500 + n);
+        r.owner = if n % 2 == 0 { stake } else { vote };
+        store.put(r).unwrap();
+    }
+    store.flush(1).unwrap();
+
+    // Move ten stake accounts to vote.
+    for n in (0..20u64).step_by(2) {
+        let mut r = record(n, 500 + n);
+        r.owner = vote;
+        store.put(r).unwrap();
+    }
+    // And close ten vote accounts.
+    for n in (41..61u64).step_by(2) {
+        store.put(AccountRecord::empty(key(n), 0)).unwrap();
+    }
+    store.flush(2).unwrap();
+
+    let fast = store.bootstrap_info(&[stake, vote]).expect("fast");
+    let slow = store.scan_for_bootstrap(&[stake, vote]).expect("scan");
+    assert_same(&fast, &slow, "after churn");
+    assert!(
+        !fast.pubkeys_by_owner[&stake].contains(&key(0)),
+        "an account that changed owner must leave the old list"
+    );
+    assert!(fast.pubkeys_by_owner[&vote].contains(&key(0)));
+}
+
+#[test]
+fn the_fast_path_agrees_after_a_bulk_load() {
+    // A freshly bootstrapped store must not need a scan at all: that was the
+    // 2,237 seconds this exists to remove.
+    let stake = [7u8; 32];
+    let dir = TempStore::new("fast-bulk");
+    let mut store = StateStore::open(dir.path(), with_owners(vec![stake])).expect("opens");
+
+    let mut recs: Vec<_> = (0..200u64)
+        .map(|n| {
+            let mut r = record(n, 2_000 + n);
+            if n % 4 == 0 {
+                r.owner = stake;
+            }
+            r
+        })
+        .collect();
+    recs.sort_by_key(|r| r.key);
+    store.bulk_load(99, recs).unwrap();
+
+    let fast = store.bootstrap_info(&[stake]).expect("fast");
+    let slow = store.scan_for_bootstrap(&[stake]).expect("scan");
+    assert_same(&fast, &slow, "after bulk load");
+    assert_eq!(fast.pubkeys_by_owner[&stake].len(), 50);
+}
+
+#[test]
+fn an_owner_that_is_not_indexed_falls_back_to_scanning() {
+    // Returning an empty list for an un-indexed owner would be a wrong answer
+    // delivered quickly. Agave builds the stakes cache from these lists.
+    let stake = [7u8; 32];
+    let other = [11u8; 32];
+    let dir = TempStore::new("fast-unindexed");
+    let mut store = StateStore::open(dir.path(), with_owners(vec![stake])).expect("opens");
+    for n in 0..30u64 {
+        let mut r = record(n, 10 + n);
+        r.owner = if n % 2 == 0 { stake } else { other };
+        store.put(r).unwrap();
+    }
+    store.flush(1).unwrap();
+
+    let info = store.bootstrap_info(&[stake, other]).expect("info");
+    assert_eq!(
+        info.pubkeys_by_owner[&other].len(),
+        15,
+        "the un-indexed owner must still be answered correctly, by scanning"
+    );
+    assert_eq!(info.pubkeys_by_owner[&stake].len(), 15);
+}
+
+#[test]
+fn a_store_without_totals_establishes_them_once() {
+    // Any store written before the totals existed has none. It must scan, then
+    // persist, so the scan happens once per store rather than once per start.
+    let stake = [7u8; 32];
+    let dir = TempStore::new("fast-legacy");
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(vec![stake])).expect("opens");
+        for n in 0..40u64 {
+            let mut r = record(n, 100 + n);
+            r.owner = stake;
+            store.put(r).unwrap();
+        }
+        store.flush(3).unwrap();
+        // Simulate a legacy store by clearing the totals.
+        store.forget_totals_for_test().unwrap();
+        let info = store.bootstrap_info(&[stake]).expect("establishes");
+        assert_eq!(info.live_accounts, 40);
+    }
+    // Reopened: the totals are on disk now, so the fast path answers.
+    let mut store = StateStore::open(dir.path(), with_owners(vec![stake])).expect("reopens");
+    let fast = store.bootstrap_info(&[stake]).expect("fast");
+    assert_eq!(fast.live_accounts, 40);
+    assert_eq!(fast.pubkeys_by_owner[&stake].len(), 40);
+    assert_eq!(fast, store.scan_for_bootstrap(&[stake]).expect("scan"));
+}
+
+#[test]
+fn a_store_with_no_owner_index_at_all_is_still_answered_correctly() {
+    // The trap this guards: persisting only the totals would leave a store
+    // claiming "established" with an empty owner index, and the fast path,
+    // trusting the totals, would answer with empty lists. That is a wrong
+    // answer delivered quickly, on the lists Agave builds the stakes cache
+    // from -- the worst of both.
+    let stake = [7u8; 32];
+    let dir = TempStore::new("no-owner-index");
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(vec![stake])).expect("opens");
+        for n in 0..50u64 {
+            let mut r = record(n, 300 + n);
+            r.owner = stake;
+            store.put(r).unwrap();
+        }
+        store.flush(4).unwrap();
+        // Exactly the shape of a store bootstrapped before any of this: no
+        // totals AND no owner index.
+        store.forget_bootstrap_for_test(true).unwrap();
+
+        let info = store.bootstrap_info(&[stake]).expect("scans and persists");
+        assert_eq!(info.pubkeys_by_owner[&stake].len(), 50, "the scan sees them");
+    }
+    // Reopened, the fast path must give the same answer, not an empty list.
+    let mut store = StateStore::open(dir.path(), with_owners(vec![stake])).expect("reopens");
+    let fast = store.bootstrap_info(&[stake]).expect("fast");
+    assert_eq!(
+        fast.pubkeys_by_owner[&stake].len(),
+        50,
+        "the owner index must have been persisted alongside the totals"
+    );
+    assert_eq!(fast, store.scan_for_bootstrap(&[stake]).expect("scan"));
+}
