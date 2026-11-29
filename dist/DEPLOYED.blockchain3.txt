@@ -1,83 +1,70 @@
-Deployed set — blockchain3 (/data/solana), 2026-11-29 14:27 UTC
+Deployed set — blockchain3 (/data/solana), 2026-11-29 19:26 UTC
 
-repo commit:  568a8b5
-agave fork:   265d99e   (patch series 0005-0013)
-build tree:   verified byte-identical to the repo before compiling --
-              76 .rs/.toml files plus Cargo.lock, compared by sha256
+repo commit:  fb46c28
+agave fork:   6633248   (patch series 0005-0015)
+built from:   ~/shadow-run rsynced from this repo immediately before compiling,
+              and ~/agave with the patch series applied
 
-  agave-validator   30d75a1376170fcce1983b4fa8db61cf6d99bb549b517fa32730f746fd55402b
-  follower-up       9a105876999815a0bbede4b8a1dec149e87619d3e7330f205fc005d04f2e0edd
-  store-bootstrap   60907d4b463a96f3df20bfc9022e7313fa600220d15e49be5eb8473aa40aae71
-  follower-args     c8379ccde1dbbc1c9df8eca5f34ba83d304b84d59d19deb4f53eca500624f2cf
-  zmq-xfer-sub      a49d8abb4e146251ebdc37f6653012db92a5c82b4c7cddb35f773045f70f0839
-  libzmq_transfers  4f8c3857a8ad42dcab580cda30d18abaca69cd5db88d4ec74d2e9f2ec24bf743
+  agave-validator   2d55c1087bb3f22477537746f9a3a564e4e2bc9c73470b69ff119dd2fbe77602
+  follower-up       d0b4187e09e6d0dae976f5c12b6040ee5d7403918719f3190929074492d87385
+  store-bootstrap   be534aebf448dd76df9d8e7d1ad1224dc70331f71ac2c74e7a55565f5008856d
+  store-query       dde96e1dab87920a3cb662f2c54c0ff75aea97a9f44acd73c52fc65b8bdc0d8b
+  follower-args     8f57616217c7260dbc91458cff36fcb654def7f38d6d592fe3e4850c77213346
+  zmq-xfer-sub      25eef723a5a8fb1ead6b6635c6b4073fd1e129ce083bc8daa42b8f5b2d73ea4e
+  libzmq_transfers  1c72c113b5240ae2d6bc350235011ecdc25014a74f0799ed028193a2a70bbcdb
+  config.json       c15d55730864c7c0799e3a674f5eb35254a25adb06574ba4d40993279d7cf614
+
+What this set changes
+---------------------
+
+1. A closed account is no longer mistaken for an ephemeral one.
+   `is_ancestor_zero_lamport` was a third consumer of tier three that the read
+   seam did not cover, so with a serving store it answered "no such account"
+   for everything the store holds, and its caller dropped the zero-lamport
+   tombstone. Every account closed during replay kept its last live value.
+   Mainnet slot 475287656 diverged on it; with the fix that slot computes the
+   cluster's hash, BE6KaBELcusEWzyNUj5ak6kY2RYL4YHypTPmUrUTyTFb.
+   See docs/bank-hash-divergence-475287656.md.
+
+2. The node can be restarted. `--snapshots-on-request-only` replaces
+   `no_snapshots`, because the latter leaves Agave in SnapshotUsage::LoadOnly
+   and that gate refuses even a snapshot asked for over the admin socket -- so
+   the store advanced on every flush while the bank stayed where it started,
+   and the node could not start at all once they diverged. The store now
+   settles ONLY at a bank snapshot, via `settle_through`, so its checkpoint is
+   always a slot some bank describes. See docs/authoritative-restart.md.
+
+3. `follower-up` refuses an incoherent store/bank pair before the four-minute
+   bank rebuild, naming both slots, and warns one run earlier when a config
+   is heading for it.
+
+4. `load_filter` is applied on the shadow read path, and a bank hash mismatch
+   now writes its details file where the mismatch is first detected rather
+   than only on finality or bank pruning. The latter is why slot 475287741
+   produced no dump to diagnose.
+
+The whole set, not just the validator
+-------------------------------------
 
 lib/libzmq_transfers.so HAD to be rebuilt, and assuming otherwise cost a failed
-start. The seam lives in the validator binary, so the plugin looked like it
-could stay at the Nov 28 build -- but it parses the SAME config.json through the
-same follower-config crate, with deny_unknown_fields, so it rejected
-`no_snapshots` outright and the validator refused to start five times until
-StartLimitBurst stopped it. Anything that reads the config is part of the set. libshadow_store.so
-is deliberately NOT installed -- it is the alternative route for an unpatched
-Agave, and pointing both at one MDBX path would be two writers.
+start once already. The seam lives in the validator binary, so the plugin looks
+like it could stay behind -- but it parses the SAME config.json through the same
+follower-config crate, with deny_unknown_fields, so an older build rejects a
+newly added field outright and the validator refuses to start. Anything that
+reads the config is part of the set: follower-up, follower-args, zmq-xfer-sub
+and the plugin all do. Each was rebuilt here and each was checked against the
+new config before installing, and the config went in LAST so no old binary
+ever read the new field.
 
-Why this file exists: the binaries had been deployed one at a time as each was
-built, and an audit found the build host's state-store missing the MDBX geometry
-change entirely -- so every binary on this box lacked it, including one I had
-just said carried it. Piecemeal deployment is how a set drifts out of agreement
-with itself. All four above came from one verified tree in one pass.
+solana-fastboot.timer is now enabled. It has to be: in this mode nothing writes
+a bank on an interval, so without something asking every few minutes the store
+would settle only at shutdown. The 5-minute period bounds post-crash replay and
+bounds how long the RAM tier holds unsettled writes.
 
-deliberate divergence from dist/solana-follower.service:
-  User=root, not User=solana. There is no `solana` user on this box, so
-  installing the template unchanged would fail to start. The template keeps the
-  least-privilege default and now says so; this host overrides it.
+Still unverified
+----------------
 
-systemd:
-  solana.service          ExecStart=follower-up config.json   (the whole flow,
-                          one process; systemd is the only supervisor)
-  solana-fastboot.timer   every 5 min; ExecCondition skips it while the node is
-                          down, so a firing then is a no-op not a failure
-  StartLimitBurst=5 / StartLimitIntervalSec=3600, in [Unit] -- systemd moved
-  both directives in v230 and ignores them in [Service], where I first put
-  them, which would have left the bound silently absent. Verified in effect:
-  `systemctl show solana -p StartLimitBurst` reports 5.
-
-third thing that reads config.json
-  bin/zmq-xfer-sub had to be rebuilt as well. The plugin taught this lesson and
-  the subscriber repeated it: anything that parses config.json through
-  follower-config has deny_unknown_fields, so an older build rejects a field it
-  has never heard of. All three are now from the same tree.
-
-capture
-  bin/xsub-capture writes the transfer stream to log/zmq-stream.log, live and
-  capped at 100 MB. Running detached; a ZMQ SUB socket reconnects on its own,
-  so it survives the validator restarting.
-
-RPC on 127.0.0.1:8899 (--private-rpc), and what it can answer
-  Patch 0013 gives the RPC service's TPU-address lookup a fallback, so a
-  follower can serve RPC. Before it, rpc_service.rs refused to start without
-  the node's own TPU QUIC address and --follower removes that address on
-  purpose -- so a node could not report a balance for an account sitting in
-  its own store.
-
-  WORKS (point lookups, answered from the store):
-    getBalance, getAccountInfo, getMultipleAccounts, getBlockHeight, getSlot
-    a token balance -- derive the associated token account client-side from
-    owner+mint, then getAccountInfo/getTokenAccountBalance on that address
-
-  DOES NOT WORK in authoritative mode (needs the index we removed):
-    getProgramAccounts, getTokenAccountsByOwner, getLargestAccounts
-
-  sendTransaction forwards to the LEADERS' TPUs over an outbound socket, so it
-  works without this node having a TPU. The one gap: if gossip has discovered
-  no leaders, the fallback target is a loopback port nothing listens on and the
-  transaction is dropped locally -- chosen over sending it somewhere real by
-  accident. Watch for the warning naming that.
-
-verified on the running node
-  getAccountInfo on the USDC mint returned fully parsed SPL token data -- a
-  point lookup answered from MDBX by a validator with no accounts index.
-  getSlot returns 475287653, the store checkpoint.
-  getHealth returns "Node is unhealthy", which is correct: nothing has replayed
-  yet, so every answer is as of the bootstrap slot and nothing newer. Treat
-  getHealth as the gate before trusting a balance.
+Fastboot in authoritative mode has not run end to end. The packager's storage
+list is empty there, so the loop should be a no-op and the accounts should come
+from the store through the generate_index_from bypass. The test is a restart
+that does not rebuild the store.
