@@ -1,15 +1,15 @@
-built: Sun Nov 29 09:07:22 AM UTC 2026
+built: Sun Nov 29 09:41:30 AM UTC 2026
 host: Ubuntu 24.04.3 LTS
 
 provenance
   agave fork:  e2f5c06 accounts-db: install a store source, and let it be the durable tier
-  this repo:   0b65191
+  this repo:   0f80320
   build tree:  ~/shadow-run, verified identical to the repo's crates/
                and vendor/ by per-file sha256 before building
 
 agave-validator
   size:   77679096 bytes
-  sha256: 5ffb61ed76dc8a1293343e30d6afd8244c54ea5fede79c833a2c3509fe833fcc
+  sha256: a2c988e4208668ffeab5dfa488e53d5503756117b92b4703e10a725320da8603
   seam env vars present: 7
     AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS
     AGAVE_STATE_STORE_ACTIVE_ACCOUNTS
@@ -28,6 +28,50 @@ libshadow_store.so
     	libc.so.6
     	libgcc_s.so.1
     (MDBX is compiled in statically -- the host needs no libmdbx)
+
+follower-args
+  size:   753112 bytes
+  sha256: e0eb54d3a024480e78825d49f28611ea42740befe88a48aa89da64bad18d775a
+  argv it produces from the bundled config.json:
+    /data/solana/bin/agave-validator
+    --identity
+    /data/solana/identity.json
+    --ledger
+    /data/solana/ledger
+    --accounts
+    /data/solana/accounts
+    --snapshots
+    /data/solana/snapshots
+    --log
+    /data/solana/logs/validator.log
+    --expected-genesis-hash
+    5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d
+    --dynamic-port-range
+    8000-8030
+    --wal-recovery-mode
+    skip_any_corrupted_record
+    --limit-blockstore-size
+    100000000
+    --geyser-plugin-config
+    config.json
+    --no-xdp
+    --no-voting
+    --private-rpc
+    --no-incremental-snapshots
+    --follower
+    --follower-no-serve-repair
+    --entrypoint
+    entrypoint.mainnet-beta.solana.com:8001
+    --entrypoint
+    entrypoint2.mainnet-beta.solana.com:8001
+    --entrypoint
+    entrypoint3.mainnet-beta.solana.com:8001
+    --accounts-index-limit
+    25GB
+    --accounts-db-write-cache-limit
+    2GB
+    --rpc-bind-address
+    127.0.0.1
 
 minimum host libraries
   The highest symbol version each file needs. That maximum is what
