@@ -74,13 +74,44 @@ but the plugin has not applied it yet, or the reverse. `Diverged` is the only
 outcome that means something is wrong, and a zero count over a long run is what
 would justify turning `is_serving` on.
 
-## Not done
+## How a source is installed
 
-**Nothing installs a source yet.** The trait, the field, the setter and the
-hook exist and compile, and `solana-runtime` still checks clean. Wiring an
-implementation in needs the validator to construct one, which means the fork
-taking a dependency on this repo's crates — route 2's intended end state, and
-the next step.
+Three pieces, all in the fork:
 
-**Serving is untested.** `is_serving` returns false by default and nothing has
-returned true yet, so the serve path has compiled but never run.
+1. **`AccountsDbConfig::shadow_account_source`** — an
+   `Option<Arc<dyn ShadowAccountSource>>` on the config, which `AccountsDb::new`
+   installs. The config is already threaded from the command line down to the
+   constructor, and the setter needs `&mut self`, so by the time anything else
+   could reach the db it is behind an `Arc`. Carrying it on the config avoids
+   that entirely.
+2. **`state-store-source/`** — a small crate in the fork implementing
+   `ShadowAccountSource` over this project's `StateStore`, reusing
+   `shadow-store`'s `ReadVerifier` for the comparison. The glue has to live in
+   the fork because the trait is Agave's and the store is ours; a copy is kept
+   here under `fork-crate/`.
+3. **The validator** builds one in
+   `validator/src/commands/run/args/accounts_db_config.rs` from
+   `AGAVE_STATE_STORE_PATH`. An environment variable rather than a flag on
+   purpose: this is an experimental seam, and a flag would imply it is
+   supported.
+
+The crate takes this repo by relative path, assuming it sits beside the Agave
+checkout. Adjust it for your layout.
+
+## What it does and does not do yet
+
+**Reads only, verification only.** `is_serving()` returns false, so the
+validator's behaviour is unchanged and the store is never asked to answer. The
+serve path compiles and has never run.
+
+**No writes.** Nothing on this side populates the store; it reads one built
+elsewhere — by `snapshot-reader` from a snapshot, or by the `shadow-store`
+Geyser plugin in an earlier run. So the store does not follow the validator as
+it advances, and once replay passes the slot the store was built at,
+disagreements are expected rather than meaningful.
+
+That is why the first useful run halts the validator at the snapshot's own
+slot: then every read is against state the store actually holds, and a non-zero
+`diverged` count means something real. Closing the gap means taking over the
+*write* path too, so `store_accounts` reaches this store instead of the
+append-vecs — and that is what finally makes Agave's index removable.
