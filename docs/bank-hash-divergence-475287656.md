@@ -117,6 +117,7 @@ reachable in authoritative mode leaves:
 | `generate_index_from` | yes | covered by the seam |
 | `is_ancestor_zero_lamport` | yes | **was wrong; fixed** |
 | `store_in_read_cache_if_newest` | yes | read cache never populates — performance only |
+| `do_flush_slot_cache`'s zero-lamport skip | yes | **was wrong; fixed** — see below |
 | `handle_pubkeys_removed_from_cache`, `purge_secondary_indexes_for_dead_keys`, `write_through_pubkeys` | yes | index maintenance; harmless on an empty index with no secondary indexes |
 | `clean_accounts`, shrink, `purge_*`, `verify_index`, `print_index`, `contains` | no / debug | no storages to act on |
 
@@ -138,3 +139,50 @@ deliberately not bundled with this correctness fix.
   read and write of. A divergence names its slot, Agave's `bank_hash_details`
   names every account written there, and feeding that list back in turns "a hash
   differs" into "this account was served this value at this slot".
+
+## A fourth consumer, and how this audit missed it
+
+Slot 475287741 diverged for the same reason as 475287656, in a different place,
+and this table said that place was harmless.
+
+`do_flush_slot_cache` decides whether a zero-lamport account is worth writing:
+
+```rust
+if should_store
+    && account.is_zero_lamport()
+    && !self.accounts_index.get_and_then(key, |entry| (true, entry.is_some()))
+{
+    // A zero-lamport account with no index entry has no older rooted version
+    // in storage to shadow, so it can just be skipped
+    should_store = false;
+}
+```
+
+With an empty index `entry.is_some()` is always false, so the condition always
+held and **every tombstone was dropped at flush**. The older version it would
+have shadowed was never missing -- it was in the store, where the index cannot
+see it.
+
+The two divergences are the same misconception reached by different routes,
+which is why fixing one did not fix the other:
+
+| | slot 475287656 | slot 475287741 |
+| --- | --- | --- |
+| when the account was closed | before the snapshot | during replay, at slot 475287688 |
+| which consumer decided | `is_ancestor_zero_lamport` | `do_flush_slot_cache`'s skip |
+| what was lost | the tombstone was never stored | the tombstone was stored, then dropped on the way out |
+| what the runtime then saw | a Token-2022 account the cluster had closed | an ATA the cluster had closed, so an idempotent create became a no-op |
+
+**How the audit missed it.** I read `do_flush_slot_cache` at the line the grep
+pointed at -- line 3489, near the end -- found `write_through_pubkeys` and
+`purge_secondary_indexes_for_dead_keys`, and wrote down "index maintenance;
+harmless". The decision that matters is 60 lines earlier, at the top of the same
+function, and I never read it. Auditing a call site means reading the function,
+not the line.
+
+The instrumentation that settled it is worth keeping for the next one:
+`ShadowAccountSource::note_zero_lamport_decision` lets accounts-db report which
+branch it took for a key the source is tracing. It turned "the tombstone is
+missing and I have three theories" into one line of log saying the tombstone was
+correctly stored -- which moved the search downstream in a single run, after
+several runs of reasoning had failed to.
