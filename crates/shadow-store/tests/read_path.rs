@@ -202,3 +202,128 @@ fn a_closed_account_is_absent_on_both_sides() {
     );
     assert_eq!(v.stats().diverged, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Bounded RAM
+// ---------------------------------------------------------------------------
+
+/// A run that writes far more distinct accounts than the RAM tier can hold
+/// must stay bounded and stay correct, rather than ending as UNTRUSTED.
+///
+/// Before eviction was wired in, the tier held every distinct account ever
+/// written, so this test would have exhausted `record_capacity` and the
+/// plugin would have declared itself untrustworthy. That is the failure it
+/// exists to prevent.
+#[test]
+fn a_long_run_stays_within_the_ram_tier() {
+    use agave_geyser_plugin_interface::geyser_plugin_interface::{
+        GeyserPlugin, ReplicaAccountInfoV4, ReplicaAccountInfoVersions, SlotStatus,
+    };
+    use shadow_store::ShadowStorePlugin;
+
+    let store_dir = tempfile::tempdir().expect("tempdir");
+    // Deliberately tiny, so a few thousand accounts overrun it many times.
+    let cfg = ShadowConfig {
+        store_path: store_dir.path().to_path_buf(),
+        active_accounts: 2_048,
+        record_capacity: 4_096,
+        ..ShadowConfig::default()
+    };
+    let capacity = cfg.active_accounts;
+    let store = shadow_store::open_store(store_dir.path(), &cfg).expect("open");
+    let plugin = ShadowStorePlugin::with_store(cfg, store);
+
+    let owner = [7u8; 32];
+    let mut written = 0u64;
+    for slot in 1..=120u64 {
+        for i in 0..200u64 {
+            let n = slot * 1_000 + i;
+            let mut pubkey = [0u8; 32];
+            pubkey[..8].copy_from_slice(&n.to_le_bytes());
+            let data = [(n & 0xff) as u8; 48];
+            let info = ReplicaAccountInfoV4 {
+                pubkey: &pubkey,
+                lamports: 1_000 + n,
+                owner: &owner,
+                executable: false,
+                rent_epoch: u64::MAX,
+                data: &data,
+                write_version: n,
+                txn: None,
+                txn_index: None,
+            };
+            plugin
+                .update_account_for_bank(ReplicaAccountInfoVersions::V0_0_4(&info), slot, 1)
+                .expect("buffered");
+            written += 1;
+        }
+        plugin
+            .update_bank_status(slot, Some(slot - 1), &SlotStatus::Rooted, 1)
+            .expect("rooted");
+
+        let (resident, _slab) = plugin.residency().expect("a store");
+        assert!(
+            resident <= capacity,
+            "slot {slot}: {resident} resident exceeds the {capacity} the index              was sized for"
+        );
+    }
+
+    assert_eq!(written, 24_000, "far more than the tier holds");
+    assert!(
+        plugin.is_trustworthy(),
+        "a long run must not end as untrustworthy"
+    );
+    assert!(
+        plugin.evicted() > 0,
+        "eviction must actually have happened, or this proves nothing"
+    );
+
+    let (resident, slab) = plugin.residency().expect("a store");
+    assert!(
+        resident <= capacity,
+        "{resident} resident after the run, above the {capacity} the index was          sized for (slab holds {slab})"
+    );
+
+    // The index had to grow to keep inserts working; record by how much,
+    // because that is the cost of the clustering problem documented in
+    // docs/shadow-store.md.
+    let grown = plugin.index_grown();
+    let final_index = plugin.index_report().expect("a store");
+
+    // MDBX holds an exclusive lock, so the plugin's store must be closed
+    // before anything reopens the same path.
+    drop(plugin);
+
+    // And the state is still right: every account is readable from MDBX and
+    // the incrementally maintained hash still matches a full rescan.
+    let store = shadow_store::open_store(
+        store_dir.path(),
+        &ShadowConfig {
+            store_path: store_dir.path().to_path_buf(),
+            active_accounts: 2_048,
+            record_capacity: 4_096,
+            ..ShadowConfig::default()
+        },
+    )
+    .expect("reopen");
+    assert_eq!(
+        *store.lt_hash(),
+        store.recompute_lt_hash().expect("rescan"),
+        "eviction must not disturb the hash"
+    );
+    // A spot check that an evicted account is still served from disk.
+    let mut pubkey = [0u8; 32];
+    pubkey[..8].copy_from_slice(&1_000u64.to_le_bytes());
+    let found = store.get_uncached(&pubkey).expect("read").expect("present");
+    assert_eq!(found.lamports, 1_000 + 1_000);
+
+    // Not an assertion about what is acceptable -- a record of what happened.
+    // The index ending far larger than its live set is the open question, not
+    // a design target.
+    eprintln!(
+        "index grew {grown} times to {} slots for {} live ({:.1}% occupancy)",
+        final_index.slots,
+        final_index.live,
+        final_index.occupancy * 100.0
+    );
+}

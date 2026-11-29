@@ -55,7 +55,7 @@ use {
     },
     colored_index::{AccountRecord, Pubkey},
     follower_config::{Document, ShadowConfig},
-    state_store::{StateStore, StoreConfig},
+    state_store::{StateStore, StoreConfig, StoreError},
     std::{
         collections::VecDeque,
         fmt,
@@ -168,6 +168,8 @@ struct Counters {
     rooted_slots: AtomicU64,
     flush_failures: AtomicU64,
     put_failures: AtomicU64,
+    evicted: AtomicU64,
+    index_grown: AtomicU64,
 }
 
 /// The plugin.
@@ -309,8 +311,52 @@ impl ShadowStorePlugin {
             return Ok(0);
         };
         let n = batch.len();
+
+        // Taken once for the whole batch: `put` only needs `&self`, but a
+        // retry after growing needs `&mut`, and reacquiring per record would
+        // make the growth racy.
+        let store = self.store()?;
+        let mut guard = store
+            .write()
+            .map_err(|_| GeyserPluginError::AccountsUpdateError {
+                msg: "the shadow store lock is poisoned".to_string(),
+            })?;
+
         for record in batch {
-            self.put(record)?;
+            match guard.put(record.clone()) {
+                Ok(()) => {}
+                Err(StoreError::IndexFull(_)) => {
+                    // An open-addressed table refuses an insert when every
+                    // slot in the probe window is taken, which depends on
+                    // clustering rather than load alone -- so this arrives at
+                    // load factors that look fine. Growing rebuilds and
+                    // redistributes, which is the response that always works.
+                    // See docs/shadow-store.md for the unresolved question of
+                    // why repeated evict-and-compact cycles cluster at all.
+                    let slots = guard.grow_index();
+                    self.counters.index_grown.fetch_add(1, Ordering::Relaxed);
+                    log::warn!(
+                        "shadow-store: index full at {} resident; grew to {slots} slots",
+                        guard.resident()
+                    );
+                    if let Err(e) = guard.put(record) {
+                        drop(guard);
+                        self.counters.put_failures.fetch_add(1, Ordering::Relaxed);
+                        self.lose_track(&format!("put failed even after growing: {e}"));
+                        return Err(GeyserPluginError::AccountsUpdateError {
+                            msg: format!("shadow store put failed after growing: {e}"),
+                        });
+                    }
+                }
+                Err(e) => {
+                    drop(guard);
+                    self.counters.put_failures.fetch_add(1, Ordering::Relaxed);
+                    self.lose_track(&format!("put failed: {e}"));
+                    return Err(GeyserPluginError::AccountsUpdateError {
+                        msg: format!("shadow store put failed: {e}"),
+                    });
+                }
+            }
         }
         Ok(n)
     }
@@ -357,7 +403,73 @@ impl ShadowStorePlugin {
             .map_err(|e| GeyserPluginError::AccountsUpdateError {
                 msg: format!("shadow store flush failed at slot {slot}: {e}"),
             })?;
+        // Bound the RAM tier. A clean flushed record stays resident, so
+        // without this the tier holds every distinct account ever written and
+        // the run ends when `record_capacity` is reached. The flush above is
+        // what makes eviction safe: a dirty record is the only copy of a
+        // change, and `evict` refuses to drop one.
+        //
+        // Eviction comes *before* `maintain`, which is the opposite of the
+        // obvious order and the reason a first attempt failed with the index
+        // reporting `TableFull`. Evicting an entry from an open-addressed
+        // table leaves a tombstone, because blanking it would break the probe
+        // chains running through it. Those tombstones occupy slots until
+        // something compacts them, and `maintain` is what compacts. Evicting
+        // after it meant a slot's worth of tombstones survived until the next
+        // flush, and the inserts in between ran out of room.
+        // The basis is `active_accounts`, not `record_capacity`. That is what
+        // the colored index was sized for -- `ColoredIndex::with_capacity`
+        // targets 50% load on it -- while the slab is deliberately larger to
+        // leave headroom for retired records awaiting reclamation. Measuring
+        // the thresholds against the slab instead let residents reach 1.6x the
+        // index's design point at the default 2:1 ratio, and the index hit
+        // `TableFull` long before the slab filled. Inserts start failing
+        // somewhere above 60% load, which is why the index is built for half.
+        let capacity = guard.config().active_accounts;
+        let high = capacity.saturating_mul(usize::from(self.config.evict_above_percent)) / 100;
+        if capacity > 0 && guard.resident() > high {
+            let target =
+                capacity.saturating_mul(usize::from(self.config.evict_down_to_percent)) / 100;
+            let want = guard.resident().saturating_sub(target);
+            // CLOCK: clear the referenced bits first, or everything looks hot
+            // and nothing is evictable.
+            guard.age();
+            let freed = guard.evict(want);
+            self.counters
+                .evicted
+                .fetch_add(freed as u64, Ordering::Relaxed);
+            log::debug!(
+                "shadow-store: evicted {freed} of {want} wanted at slot {slot}, \
+                 {} resident of {capacity}",
+                guard.resident()
+            );
+            // Compact straight away. The sweep just turned `freed` live
+            // entries into tombstones, and an open-addressed table fails
+            // inserts on probe length rather than on free slots, so leaving
+            // them until some threshold trips means the next slot's writes hit
+            // `IndexFull` with the table two-thirds empty. That is exactly how
+            // a first attempt at this failed.
+            if freed > 0 {
+                let dropped = guard.compact_index();
+                log::debug!("shadow-store: compacted {dropped} tombstones after eviction");
+            }
+            if freed == 0 && guard.resident() >= capacity {
+                // Nothing could be freed and there is no room left, so the
+                // next write will fail. Say so now rather than at the failure.
+                drop(guard);
+                self.lose_track(&format!(
+                    "the RAM tier is full at {capacity} records and nothing was evictable"
+                ));
+                return Err(GeyserPluginError::AccountsUpdateError {
+                    msg: "shadow store RAM tier is full".to_string(),
+                });
+            }
+        }
+
+        // Last, so it compacts away any tombstones the eviction just made and
+        // grows the index if the active set outgrew it.
         guard.maintain();
+
         self.last_flushed.store(slot, Ordering::Relaxed);
         Ok(guard.lt_hash().clone())
     }
@@ -437,6 +549,30 @@ impl ShadowStorePlugin {
             return Err(GeyserPluginError::Custom(Box::new(report)));
         }
         Ok(())
+    }
+
+    /// How many times the index had to grow because an insert was refused.
+    pub fn index_grown(&self) -> u64 {
+        self.counters.index_grown.load(Ordering::Relaxed)
+    }
+
+    /// Records dropped from the RAM tier to keep it bounded.
+    pub fn evicted(&self) -> u64 {
+        self.counters.evicted.load(Ordering::Relaxed)
+    }
+
+    /// The index's slots, live entries, tombstones and occupancy.
+    pub fn index_report(&self) -> Option<state_store::IndexReport> {
+        let store = self.store.as_ref()?;
+        let guard = store.read().ok()?;
+        Some(guard.index_report())
+    }
+
+    /// Residents and capacity, for a caller checking the tier is bounded.
+    pub fn residency(&self) -> Option<(usize, usize)> {
+        let store = self.store.as_ref()?;
+        let guard = store.read().ok()?;
+        Some((guard.resident(), guard.config().record_capacity))
     }
 
     fn snapshot_count(&self) -> u64 {

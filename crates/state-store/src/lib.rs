@@ -211,6 +211,17 @@ pub enum StoreError {
     BadLtHash(String),
 }
 
+/// The index's internal state. See [`StateStore::index_report`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IndexReport {
+    pub slots: usize,
+    pub live: usize,
+    pub tombstones: usize,
+    /// `(live + tombstones) / slots` — the figure that governs probe length,
+    /// and therefore whether an insert succeeds.
+    pub occupancy: f64,
+}
+
 /// What a write batch produced, beyond the report the caller sees.
 struct BatchOutcome {
     report: FlushReport,
@@ -838,6 +849,62 @@ impl StateStore {
             Some(bytes) => Ok(record_lt_hash(&codec::decode(*key, &bytes)?)),
             None => Ok(LtHash::identity()),
         }
+    }
+
+    /// Double the index and rebuild it.
+    ///
+    /// For a caller that has hit [`StoreError::IndexFull`] and wants to carry
+    /// on rather than fail. An open-addressed table refuses an insert when
+    /// every slot in the probe window is taken, which depends on *clustering*
+    /// and not only on load — so `IndexFull` can arrive at a load factor that
+    /// looks comfortable. Growing rebuilds the table, which redistributes
+    /// everything and is the one response that always helps.
+    ///
+    /// Returns the new slot count.
+    pub fn grow_index(&mut self) -> usize {
+        self.index.grow(&self.records);
+        self.index.capacity()
+    }
+
+    /// What the index looks like inside: slots, live entries, tombstones and
+    /// the load factor.
+    ///
+    /// Exposed because the number that decides whether an insert succeeds is
+    /// **occupancy**, live plus tombstones, and neither
+    /// [`StateStore::resident`] nor the config shows it. An index with plenty
+    /// of free slots still refuses inserts once probe chains grow past
+    /// `max_probe`, and without this there is no way to see that coming.
+    pub fn index_report(&self) -> IndexReport {
+        let live = self.index.len();
+        let tombstones = self.index.tombstone_len();
+        let slots = self.index.capacity();
+        IndexReport {
+            slots,
+            live,
+            tombstones,
+            occupancy: if slots == 0 {
+                0.0
+            } else {
+                (live + tombstones) as f64 / slots as f64
+            },
+        }
+    }
+
+    /// Rebuild the index, dropping every tombstone.
+    ///
+    /// Eviction cannot blank an entry — open addressing needs the tombstone so
+    /// probe chains running through it still work — so a caller that evicts
+    /// has to compact afterwards or the table fills with them. That matters
+    /// more than the tombstone *count* suggests: what breaks is probe length,
+    /// not capacity. With `max_probe` at 64 an insert starts failing somewhere
+    /// above 60% *occupancy*, and occupancy counts tombstones, so a table with
+    /// plenty of free slots still reports [`StoreError::IndexFull`].
+    ///
+    /// [`StateStore::maintain`] only compacts past its own threshold, which is
+    /// the right policy for ordinary churn and the wrong one straight after an
+    /// eviction sweep. Returns the number of tombstones dropped.
+    pub fn compact_index(&mut self) -> usize {
+        self.index.compact(&self.records).tombstones_dropped
     }
 
     /// Free RAM by evicting clean, unpinned residents and reclaiming their

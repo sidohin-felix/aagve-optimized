@@ -195,13 +195,57 @@ cluster: 349 accounts, a few hundred writes per comparison. Nothing here has
 been exercised against mainnet's account population, and the RAM tier sizing,
 the pending-buffer limit and the flush cadence are all guesses until it has.
 
-**Evict.** This is the one that bounds a run. The plugin calls
-`StateStore::maintain`, which reclaims records displaced by an overwrite and
-grows the index — but a clean, flushed record stays resident. So the RAM tier
-holds every *distinct* account written since the plugin started, and
-`RecordSlab`'s capacity is fixed at construction and cannot grow. A run
-therefore ends, as an `UNTRUSTED` verdict rather than a crash, once
-`record_capacity` distinct accounts have been written.
+## Eviction bounds a run, at a cost that is not yet acceptable
+
+`maintain` reclaims records displaced by an overwrite, but a clean flushed
+record stays resident, so without eviction the RAM tier holds every *distinct*
+account written since start and a run ends — as an `UNTRUSTED` verdict, not a
+crash — once `record_capacity` is reached.
+
+Eviction is now wired in: past `evict_above_percent` of `active_accounts` the
+plugin clears the CLOCK referenced bits, evicts down to
+`evict_down_to_percent`, and compacts immediately, because evicting from an
+open-addressed table leaves tombstones and what breaks is probe length rather
+than free space. A 120-slot test writing 24,000 distinct accounts into a
+2,048-entry index now stays bounded, keeps its hash equal to a full rescan, and
+still serves evicted accounts from MDBX.
+
+Three things that cost real debugging, recorded because each would have been
+easy to get wrong again:
+
+* The thresholds are percentages of **`active_accounts`**, not
+  `record_capacity`. That is what the index was sized for — it targets 50% load
+  — while the slab is deliberately larger to hold retired records awaiting
+  reclamation. Measuring against the slab let residents reach 1.6x the index's
+  design point at the default 2:1 ratio.
+* **Compaction has to follow eviction immediately**, not wait for
+  `maintain`'s own threshold.
+* An insert is refused on **probe length**, not capacity. `IndexFull` arrives
+  with the table two-thirds empty.
+
+### The unresolved part
+
+Even with all of that, inserts kept being refused, so the plugin now grows the
+index whenever one is — growing rebuilds and redistributes, which always helps.
+It works, and the cost is bad: in that 120-slot run **the index grew three
+times, to 32,768 slots for 1,224 live entries — 3.7% occupancy**, against a
+design target of 50%.
+
+So under eviction churn the index is roughly an order of magnitude larger than
+"8 bytes per account" implies, and the memory budget in
+`examples/budget.rs` understates it by that much. On a constrained box that is
+the difference between comfortable and not.
+
+`colored-index/tests/eviction_clustering.rs` reproduces it and records what has
+been ruled out: a fresh table at the same load is fine, tombstones alone are
+fine, one cycle is fine, compaction drops nothing, and the keys hash well. It
+takes *repeated* evict-and-compact rounds. The leading suspicion is that CLOCK
+sweeps a contiguous region, so survivors correlate with position and
+`rebuild_into` processes them in old-slot order — unproven. The test is
+`#[ignore]`d rather than deleted so it starts passing when the defect is fixed.
+
+**Until that is understood, the index memory figure in this repo should not be
+trusted for a long-running node.**
 
 `cargo run --release --example budget -p shadow-store` prints the cost. An
 `AccountRecord` is 104 B and an index entry is 8 B, so at an assumed 165 B of

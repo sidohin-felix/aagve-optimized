@@ -27,6 +27,18 @@ fn default_true() -> bool {
 fn default_report_every_slots() -> u64 {
     100
 }
+fn default_evict_above_percent() -> u8 {
+    // A percentage of `active_accounts`, which is what the colored index was
+    // sized for: it targets 50% load, and inserts start failing somewhere
+    // above 60%. So the high-water mark has to leave room for a whole slot's
+    // writes to land before the next eviction, which is why this is not 90.
+    75
+}
+fn default_evict_down_to_percent() -> u8 {
+    // Far enough below the high-water mark that one O(capacity) CLOCK sweep
+    // buys many slots, rather than evicting a handful on every flush.
+    50
+}
 fn default_max_buffered_records() -> usize {
     // Writes wait for their slot to root, which lags processing by ~32 slots.
     // Mainnet writes about 1,086 accounts per slot, so the steady state is
@@ -84,6 +96,22 @@ pub struct ShadowConfig {
     #[serde(default = "default_report_every_slots")]
     pub report_every_slots: u64,
 
+    /// Start evicting once this percentage of `active_accounts` is resident.
+    ///
+    /// Measured against `active_accounts` rather than `record_capacity`
+    /// because that is what the index was built for; the slab is larger on
+    /// purpose, to hold retired records until they are reclaimed.
+    ///
+    /// Without eviction the RAM tier holds every distinct account ever
+    /// written, so a run ends once `record_capacity` is reached. Set to 100 to
+    /// disable, which is only sensible for a short run on a small cluster.
+    #[serde(default = "default_evict_above_percent")]
+    pub evict_above_percent: u8,
+
+    /// Evict down to this percentage of `active_accounts`.
+    #[serde(default = "default_evict_down_to_percent")]
+    pub evict_down_to_percent: u8,
+
     /// Most records that may wait for their slot to root before the plugin
     /// gives up and declares itself untrustworthy.
     #[serde(default = "default_max_buffered_records")]
@@ -113,6 +141,8 @@ impl Default for ShadowConfig {
             snapshot_archives_dir: None,
             report_path: None,
             report_every_slots: default_report_every_slots(),
+            evict_above_percent: default_evict_above_percent(),
+            evict_down_to_percent: default_evict_down_to_percent(),
             max_buffered_records: default_max_buffered_records(),
             flush_every_snapshot_accounts: default_flush_every_snapshot_accounts(),
             abort_on_mismatch: false,
@@ -130,6 +160,18 @@ impl ShadowConfig {
                 "shadow.record_capacity ({}) must be at least \
                  shadow.active_accounts ({})",
                 self.record_capacity, self.active_accounts
+            ));
+        }
+        if self.evict_above_percent == 0 || self.evict_above_percent > 100 {
+            return Err(format!(
+                "shadow.evict_above_percent must be 1..=100, got {}",
+                self.evict_above_percent
+            ));
+        }
+        if self.evict_down_to_percent >= self.evict_above_percent {
+            return Err(format!(
+                "shadow.evict_down_to_percent ({}) must be below                  shadow.evict_above_percent ({})",
+                self.evict_down_to_percent, self.evict_above_percent
             ));
         }
         if self.max_buffered_records == 0 {
