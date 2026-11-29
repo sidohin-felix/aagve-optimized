@@ -50,13 +50,24 @@ There is no standalone way to ask for one. `request_fastboot_snapshot()` has a
 single caller, the exit path, and no admin-RPC method or CLI subcommand exposes
 it. With both intervals `Disabled`, nothing requests one periodically.
 
-## The fix, and why it is not applied yet
+## The fix, now implemented
 
-Expose `request_fastboot_snapshot` over the admin RPC that already exists, add
-a CLI subcommand for it, and have a systemd timer call it every few minutes.
-That bounds the replay after an unclean exit to the timer interval, reuses
-Agave's own serialization rather than duplicating it in the store, and is
-shaped like something upstream would accept.
+`requestFastbootSnapshot` on the admin RPC, an `agave-validator
+fastboot-snapshot` subcommand that calls it, and `solana-fastboot.timer`
+firing every five minutes. That bounds post-crash replay to roughly 750 slots
+at mainnet's ~400 ms, reuses Agave's own serialization rather than duplicating
+it in the store, and is shaped like something upstream would accept.
+
+The request-and-wait logic is shared with the exit path rather than copied.
+`exit` keeps a 5 s timeout because something is waiting to shut down; an
+on-request call allows 30 s because nothing is. The timeout exists at all
+because the bank snapshot slot only advances while new roots are being
+created, so a stalled node would wait forever — both callers would rather
+report a stale slot than hang.
+
+The timer's unit uses `ExecCondition=systemctl is-active --quiet solana`, so a
+firing against a stopped node is a no-op rather than a failure, which keeps
+`systemctl list-timers` readable instead of full of red.
 
 Rejected alternatives:
 

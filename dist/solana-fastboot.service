@@ -1,0 +1,20 @@
+[Unit]
+Description=Write a fastboot bank snapshot so an unclean shutdown is survivable
+Documentation=file:/data/solana/docs/authoritative-restart.md
+
+[Service]
+Type=oneshot
+User=root
+
+# Only meaningful while the validator is up. ExecCondition makes a run on a
+# stopped node a no-op rather than a failure, which keeps the timer's history
+# readable instead of full of red.
+ExecCondition=/usr/bin/systemctl is-active --quiet solana
+
+# The admin socket lives under the ledger directory, which is also where bank
+# snapshots are written.
+ExecStart=/data/solana/bin/agave-validator --ledger /data/solana/ledger fastboot-snapshot
+
+# It waits up to 30s inside the RPC for the snapshot to land; past that the
+# node is probably not rooting and the next firing will do.
+TimeoutStartSec=120

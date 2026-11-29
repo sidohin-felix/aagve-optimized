@@ -1,0 +1,21 @@
+[Unit]
+Description=Request a fastboot bank snapshot periodically
+Documentation=file:/data/solana/docs/authoritative-restart.md
+
+[Timer]
+# Why this exists: until now the ONLY caller of request_fastboot_snapshot was
+# the exit path, so a node that was OOM-killed, panicked or lost power never
+# wrote a bank snapshot and came back replaying everything since its last
+# archive. With --no-snapshots nothing else writes one at all. This bounds that
+# loss to the interval below.
+#
+# Five minutes is a trade: a mainnet slot is ~400ms, so this caps post-crash
+# replay at roughly 750 slots. Shorter costs more I/O for a snapshot that is
+# only read after a crash.
+OnBootSec=10min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

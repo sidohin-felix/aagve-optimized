@@ -96,6 +96,17 @@ pub struct StoreConfig {
     /// Upper bound on the database file. MDBX reserves address space, not
     /// disk, so this can be generous.
     pub max_size_bytes: isize,
+    /// How much the file grows at a time, in bytes.
+    ///
+    /// Left unset, MDBX picks a heuristic that grows aggressively: a mainnet
+    /// bootstrap was observed holding **133 GB of file for 49 GB of data**.
+    /// That is not leaked space -- MDBX reuses its free pages -- but it is a
+    /// high-water mark that never comes back without a shrink threshold, and
+    /// on a shared box it looks exactly like a disk leak.
+    pub growth_step_bytes: isize,
+    /// Give space back when at least this many bytes are free at the end of
+    /// the file. Unset, MDBX never shrinks.
+    pub shrink_threshold_bytes: isize,
 }
 
 impl Default for StoreConfig {
@@ -104,6 +115,14 @@ impl Default for StoreConfig {
             active_accounts: 1 << 20,
             record_capacity: (1 << 20) + (1 << 16),
             page_size: 4096,
+            // 1 GiB steps: a 130 GB store then grows in ~130 predictable
+            // increments rather than by doubling. Each growth is a remap,
+            // which is cheap; an unpredictable file size is not.
+            growth_step_bytes: 1 << 30,
+            // Shrink once 4 GiB is free at the tail. Larger than the growth
+            // step on purpose, so a store hovering near a boundary does not
+            // grow and shrink repeatedly.
+            shrink_threshold_bytes: 4 << 30,
             // 2 TiB of address space; mainnet state measured ~690 B/account on
             // disk, so this is room for well over a billion accounts.
             max_size_bytes: 2 * 1024 * 1024 * 1024 * 1024,
@@ -275,6 +294,44 @@ pub struct BootstrapInfo {
     pub zero_lamport_records: u64,
 }
 
+/// Where the database file's space has gone.
+///
+/// MDBX never returns pages to the filesystem on its own: it reuses them from
+/// a freelist. So a file far larger than the live data is normal and not a
+/// leak -- but it is also the number an operator sees, and without a way to
+/// tell "reusable" from "lost" there is no way to know which it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceReport {
+    pub page_size: usize,
+    /// Address space reserved. Not disk; `max_size_bytes` decides this.
+    pub map_size_bytes: u64,
+    /// The high-water mark: how far into the file MDBX has ever written. This
+    /// is what the file actually occupies.
+    pub high_water_bytes: u64,
+    /// Bytes inside that mark which are free and will be reused.
+    pub reusable_bytes: u64,
+    /// Live entries in the accounts table.
+    pub entries: u64,
+}
+
+impl SpaceReport {
+    /// Bytes holding live data: the high-water mark less what is reusable.
+    pub fn live_bytes(&self) -> u64 {
+        self.high_water_bytes.saturating_sub(self.reusable_bytes)
+    }
+
+    /// What fraction of the occupied file is reusable rather than live.
+    ///
+    /// Climbing steadily over time is the signal that matters: it means churn
+    /// is freeing pages faster than they are being taken up again.
+    pub fn reusable_fraction(&self) -> f64 {
+        if self.high_water_bytes == 0 {
+            return 0.0;
+        }
+        self.reusable_bytes as f64 / self.high_water_bytes as f64
+    }
+}
+
 impl StateStore {
     /// Open or create the store.
     pub fn open(path: impl AsRef<Path>, config: StoreConfig) -> Result<Self, StoreError> {
@@ -296,8 +353,8 @@ impl StateStore {
                 sync_mode: SyncMode::NoMetaSync,
                 min_size: None,
                 max_size: Some(config.max_size_bytes),
-                growth_step: None,
-                shrink_threshold: None,
+                growth_step: Some(config.growth_step_bytes),
+                shrink_threshold: Some(config.shrink_threshold_bytes),
             }),
             ..Default::default()
         };
@@ -843,7 +900,26 @@ impl StateStore {
         Ok(())
     }
 
-        /// The slot the store is consistent with, or `None` for a fresh store.
+        /// Account for the database file's space.
+    ///
+    /// Cheap: three MDBX calls, no scan. Safe to log periodically, which is
+    /// the point -- unbounded growth is a slow outage and the only way to see
+    /// it coming is to watch the numbers.
+    pub fn space(&self) -> Result<SpaceReport, StoreError> {
+        let info = self.db.info()?;
+        let stat = self.db.stat()?;
+        let free_pages = self.db.freelist()?;
+        let page_size = stat.page_size() as usize;
+        Ok(SpaceReport {
+            page_size,
+            map_size_bytes: info.map_size() as u64,
+            high_water_bytes: (info.last_pgno() as u64).saturating_mul(page_size as u64),
+            reusable_bytes: (free_pages as u64).saturating_mul(page_size as u64),
+            entries: stat.entries() as u64,
+        })
+    }
+
+    /// The slot the store is consistent with, or `None` for a fresh store.
     ///
     /// Replay resumes at `slot + 1`. The ledger window has to cover more than
     /// one flush interval or there is nothing to replay from.

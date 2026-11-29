@@ -1064,3 +1064,98 @@ fn a_closed_account_reads_the_same_cold_and_warm() {
     assert_eq!(store.get(&key(1)).unwrap().unwrap().lamports, 500);
     assert_eq!(store.get_uncached(&key(1)).unwrap().unwrap().lamports, 500);
 }
+
+// ---------------------------------------------------------------------------
+// Space accounting: unbounded growth is a slow outage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn space_accounting_separates_live_bytes_from_reusable_ones() {
+    let dir = TempStore::new("space");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    for n in 0..300u64 {
+        store.put(record(n, 1_000 + n)).unwrap();
+    }
+    store.flush(1).unwrap();
+
+    let s = store.space().expect("space");
+    assert!(s.page_size >= 512, "a real page size");
+    assert!(s.high_water_bytes > 0, "something was written");
+    assert!(
+        s.map_size_bytes >= s.high_water_bytes,
+        "the reserved map cannot be smaller than what is used"
+    );
+    assert!(s.entries >= 300, "every account is an entry, got {}", s.entries);
+    assert!(
+        s.live_bytes() <= s.high_water_bytes,
+        "live cannot exceed the high-water mark"
+    );
+    assert!((0.0..=1.0).contains(&s.reusable_fraction()));
+}
+
+#[test]
+fn deleting_and_rewriting_reuses_pages_instead_of_growing_the_file() {
+    // The claim behind the geometry settings: MDBX reuses freed pages, so
+    // churn does not grow the file without bound. If that were false, a
+    // long-running node would fill its disk for no reason -- and the file
+    // being much larger than the data would be a leak rather than a
+    // high-water mark.
+    let dir = TempStore::new("reuse");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    // Round 1: write a batch with real data so pages are actually consumed.
+    let payload = 2_000usize;
+    for n in 0..400u64 {
+        let mut r = record(n, 1_000 + n);
+        r.data = vec![(n & 0xff) as u8; payload].into_boxed_slice();
+        store.put(r).unwrap();
+    }
+    store.flush(1).unwrap();
+    let after_first = store.space().expect("space").high_water_bytes;
+    assert!(after_first > 0);
+
+    // Delete them all: a zero-lamport record is how a deletion reaches the
+    // store, and flush removes the rows.
+    for n in 0..400u64 {
+        store.put(AccountRecord::empty(key(n), 0)).unwrap();
+    }
+    store.flush(2).unwrap();
+    let after_delete = store.space().expect("space");
+    assert!(
+        after_delete.reusable_bytes > 0,
+        "deleting 400 accounts should have freed pages, got {} free",
+        after_delete.reusable_bytes
+    );
+
+    // Round 2: write a fresh batch of the same size. If the freed pages are
+    // reused, the high-water mark should barely move.
+    for n in 1_000..1_400u64 {
+        let mut r = record(n, 500 + n);
+        r.data = vec![(n & 0xff) as u8; payload].into_boxed_slice();
+        store.put(r).unwrap();
+    }
+    store.flush(3).unwrap();
+    let after_second = store.space().expect("space").high_water_bytes;
+
+    assert!(
+        after_second < after_first * 2,
+        "the file nearly doubled for the same amount of data: {after_first} -> \
+         {after_second}. Freed pages are not being reused."
+    );
+    // And the data really is there, so this is not a test of an empty store.
+    assert_eq!(store.get(&key(1_200)).unwrap().unwrap().lamports, 1_700);
+    assert!(store.get(&key(200)).unwrap().is_none(), "round 1 is gone");
+}
+
+#[test]
+fn the_geometry_is_set_rather_than_left_to_a_heuristic() {
+    // Left unset, MDBX grew a mainnet store to 133 GB of file for 49 GB of
+    // data. The defaults must therefore be explicit, not zero.
+    let c = StoreConfig::default();
+    assert!(c.growth_step_bytes > 0, "growth step must be set");
+    assert!(
+        c.shrink_threshold_bytes > c.growth_step_bytes,
+        "shrink threshold should exceed the growth step, or a store hovering \
+         at a boundary grows and shrinks repeatedly"
+    );
+}

@@ -33,6 +33,10 @@ cp "$STAGE/INSTALL.md"          "$OUT/INSTALL.md"
 cp "$STAGE/state-store.env"     "$OUT/state-store.env"
 cp "$STAGE/run.sh"              "$OUT/run.sh"
 cp "$STAGE/solana-follower.service" "$OUT/solana-follower.service"
+# The periodic fastboot snapshot: without it an unclean shutdown costs a
+# replay from the last archive.
+cp "$STAGE/solana-fastboot.service" "$OUT/solana-fastboot.service"
+cp "$STAGE/solana-fastboot.timer"   "$OUT/solana-fastboot.timer"
 chmod +x "$OUT/run.sh" "$OUT/bin/follower-args" "$OUT/bin/store-bootstrap" "$OUT/bin/follower-up"
 
 BIN="$OUT/bin/agave-validator"
