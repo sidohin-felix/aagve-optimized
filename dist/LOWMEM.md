@@ -20,13 +20,23 @@ Measured defaults, not estimates:
 | | default | this config |
 | --- | --- | --- |
 | accounts-db write cache | **15 GB** (`WRITE_CACHE_LIMIT_BYTES_DEFAULT`) | 2 GB |
-| accounts index | already **disk-backed** in 5.0 — `drives` is set unconditionally and `is_disk_index_enabled()` is `disk.is_some()` | unchanged |
+| accounts index | **`unlimited` — the entire index in RAM** (`--accounts-index-limit` default; `IndexLimit::InMemOnly`) | `25GB`, the most aggressive supported value |
 | our store, 33.5 M resident accounts | — | ~9 GB (`cargo run --example budget -p shadow-store`) |
 
-The write cache is the single biggest supported saving available, and it is one
-flag. The index being disk-backed by default is worth knowing: a good deal of
-the "Agave keeps 100+ GB of index in RAM" framing in this project's own design
-note predates that and overstates the in-memory part.
+Both are one flag each, and together they are the whole supported saving.
+
+`--accounts-index-limit` is the important one and it is easy to get wrong. The
+default is `unlimited`, which keeps **every index entry in memory** — the disk
+index exists but is only created for `IndexLimit::Threshold(_)`, never for
+`InMemOnly`. Setting a limit caps index RAM and spills the remainder to the
+disk-backed index, at lower read performance. The available values run
+25GB/50GB/100GB/200GB/400GB/800GB, and that ceiling is itself informative about
+the real scale.
+
+So the design note's "~100–150 GB at ~1B accounts" — which it labelled an
+estimate — is about the right shape for a default-configured validator, and
+`--accounts-index-limit` is the supported way to bound it today without
+replacing anything.
 
 ## What this does NOT do
 

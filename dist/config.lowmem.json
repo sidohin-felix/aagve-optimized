@@ -21,6 +21,8 @@
     "follower": true,
     "follower_no_serve_repair": true,
     "extra_args": [
+      "--accounts-index-limit",
+      "25GB",
       "--accounts-db-write-cache-limit",
       "2GB",
       "--rpc-bind-address",

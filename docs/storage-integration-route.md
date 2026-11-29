@@ -152,7 +152,12 @@ hard:
   holds the rooted frontier by design. Replay of unrooted slots reads its own
   writes out of the write cache, above us.
 * **Tier 3 is the only read-path consumer of Agave's in-memory accounts
-  index.** That index is where the 100+ GB at mainnet scale lives, so
+  index.** Agave keeps that index in memory by default
+  (`--accounts-index-limit unlimited`, `IndexLimit::InMemOnly`), which the
+  design note estimates at ~100–150 GB at ~1B accounts — an estimate, not a
+  measurement, and `--accounts-index-limit` already bounds it without replacing
+  anything. Displacing tier three is where a replacement's saving would come
+  from, so
   displacing tier 3 is precisely where the RAM win comes from — not from
   anything in tiers 1 and 2.
 * **Tier 3 is what returns the slot.** It answers `(account, slot)`, the slot
