@@ -137,16 +137,21 @@ because `recordsize` only applies to newly written data -- getting this wrong
 costs a full re-bootstrap to fix, not a property change:
 
 ```bash
-sudo zfs create -o recordsize=4K -o compression=lz4 -o primarycache=all -o atime=off data/solana/state-store
+sudo zfs create -o recordsize=32K -o compression=lz4 -o primarycache=all -o atime=off data/solana/state-store
 ```
 
-`recordsize=4K` matches `StoreConfig::page_size`; the inherited 32K gives 8x
-read amplification on every random page. `primarycache=all` is the one that
-matters most and the one most likely to be wrong -- `metadata` forbids ARC from
+`primarycache=all` is the one that matters -- `metadata` forbids ARC from
 retaining a single data page of an `mmap`-backed store, and flipping it was
-worth 26% of replay throughput. Do **not** set these on the parent dataset: the
+worth 26% of replay throughput. Do **not** set it on the parent dataset: the
 snapshot archives beside the store are read sequentially and the ledger is
 rocksdb.
+
+`recordsize=32K` is the inherited default, and stating it is documentation
+rather than tuning. Matching `StoreConfig::page_size` with `4K` looks obvious
+and was measured: replay came out even to within 1%, while the bootstrap got
+13% slower, the first-start scan 2.82x slower, the store 2.06x larger, and lz4
+fell from 2.32x to 1.06x because a 4 KB record on an `ashift=12` pool is a
+single sector. The 8x read amplification is real and ARC absorbs ~97% of it.
 
 Verify it is a dataset and not a directory that silently inherited the parent:
 

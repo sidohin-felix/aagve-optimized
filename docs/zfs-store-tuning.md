@@ -14,7 +14,7 @@ Samsung PM9A3 (`ashift=12`) with 61 GB of RAM and `zfs_arc_max=8G`.
 Give the store **its own dataset**, created before the bootstrap:
 
 ```bash
-zfs create -o recordsize=4K \
+zfs create -o recordsize=32K \
            -o compression=lz4 \
            -o primarycache=all \
            -o atime=off \
@@ -76,24 +76,57 @@ nvme2n1   354.60  7661.60     0.12     21.61    0.04    3.50
 ```
 
 At 1.465 slots/s and ~7,100 account lookups per slot we issue ~10,400 lookups/s
-against **354 disk reads/s** -- about 97% never reach the disk. The
-amplification is real, and it is wasting bandwidth and IOPS we have a large
-surplus of. Expect `recordsize=4K` to help the bootstrap scan and the write
-path more than steady-state replay, and treat it as the correct configuration
-rather than as a throughput fix.
+against **354 disk reads/s** -- about 97% never reach the disk.
+
+So the amplification is real and almost entirely absorbed by ARC, which is why
+**`recordsize` is not worth changing.** This section originally predicted that
+`4K` would help the bootstrap scan and the write path more than steady-state
+replay. That prediction was tested and was wrong in both directions it claimed:
+
+| | `recordsize=32K` | `recordsize=4K` |
+|---|---|---|
+| replay, matched warm-up depth | 1.465 slots/s | 1.48 slots/s |
+| bootstrap | baseline | **+13% slower** |
+| first-start scan | baseline | **2.82x slower** |
+| store size on disk | 187 GB | **2.06x larger** |
+| `compressratio` | **2.32x** | 1.06x |
+
+Replay came out even -- within 1% of the 32K figure, which is noise at this
+sample size. An earlier reading that showed 4K losing 27% was an artefact of
+comparing a store at ~4,100 banks of warm-up against one at ~2,700; at matched
+depth the difference disappears.
+
+Everything else got worse, and the compression column explains why. At `4K`
+with `ashift=12` a record is one sector, so lz4 has nothing to work with and
+returns 1.06x; at `32K` it returns 2.32x. Smaller records do not just compress
+less, they make every sequential read -- the bootstrap's and the scan's --
+physically larger. **Use `32K`.** It is also what a general-purpose parent
+dataset already hands you, so the correct action here is to leave it alone.
 
 ### `compression=lz4` and `atime=off`
 
-Keep both. `lz4` still reduces physical bytes read and ARC footprint, and at a
-4 KB record it compresses less per block but costs less per read than
-decompressing 32 KB to use 4 KB. `atime=off` avoids a metadata write per read.
+Keep both. At the recommended `recordsize=32K`, `lz4` returns a measured
+**2.32x** on this store -- 435 GB of logical account data in 187 GB on disk --
+which cuts physical bytes read and more than doubles what the 8 GB ARC
+effectively holds. `atime=off` avoids a metadata write per read.
+
+The ratio is a property of the record size, not of the data: the same accounts
+at `recordsize=4K` compress to 1.06x, because a 4 KB record on an `ashift=12`
+pool is a single sector and there is nothing to squeeze.
 
 ## Traps
 
-* **The store must be its own dataset.** The same tree holds ~128 GB of
-  snapshot archives, read sequentially, and a rocksdb ledger. `recordsize=4K`
-  is actively wrong for both. Setting it on `data/solana` would help the store
-  and hurt everything beside it.
+* **`primarycache` must be set on the store's own dataset.** The same tree
+  holds ~128 GB of snapshot archives, read sequentially, and a rocksdb ledger.
+  The property that mattered was set *locally* on the Solana dataset, which is
+  why a separate dataset for the store is what makes it fixable without
+  arguing about the neighbours.
+
+  Note that with `recordsize` settled at `32K` -- the inherited default -- the
+  dataset earns its keep for the other three reasons, not that one: it isolates
+  `primarycache`, it makes `logicalused` and `compressratio` readable for the
+  store alone (which is how every number in this document was measured), and it
+  lets the store be snapshotted or cloned without the 128 GB of archives.
 
 * **A wiped store takes its dataset with it, and a directory silently inherits
   the parent.** If the dataset is destroyed, or the store is recreated as a
