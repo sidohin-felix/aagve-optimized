@@ -1,0 +1,24 @@
+=== flow ===
+  phase=verified
+  updated=1796011980
+  checkpoint_slot=475287653
+  store_high_water_bytes=523134431232
+  store_reusable_bytes=12288
+
+=== services ===
+  solana:          active / disabled
+  fastboot timer:  active
+  --- the seam, from the validator's own log ---
+  [2026-11-30T02:33:03.763121368Z INFO  agave_state_store_source] state-store source: read #10 key CrDhAvvepTkzCdQ62ANzrepwANBvv2jeCZrHinfF5fDS HIT slot 475200194 lamports 7296062786 owner Stake11111111111111111111111111111111111111 data 200 bytes
+  [2026-11-30T02:33:32.612180428Z INFO  agave_state_store_source] state-store source: read #1374691 key J1to1yufRnoWn81KYg1XkTWzmKjnYSnmE2VY8DGUJ9Qv HIT slot 475287653 lamports 140632433590 owner Vote111111111111111111111111111111111111111 data 3762 bytes
+  [2026-11-30T02:33:32.759100032Z INFO  agave_state_store_source] state-store source: read #1374785 key SysvarRent111111111111111111111111111111111 HIT slot 468488743 lamports 1009200 owner Sysvar1111111111111111111111111111111111111 data 17 bytes
+  [2026-11-30T02:33:32.885058279Z INFO  agave_state_store_source] state-store source: read #1375392 key SysvarC1ock11111111111111111111111111111111 HIT slot 475287653 lamports 1169280 owner Sysvar1111111111111111111111111111111111111 data 40 bytes
+  [2026-11-30T02:33:32.885103818Z INFO  agave_state_store_source] state-store source: read #1375395 key SysvarRent111111111111111111111111111111111 HIT slot 468488743 lamports 1009200 owner Sysvar1111111111111111111111111111111111111 data 17 bytes
+  [2026-11-30T02:33:32.886453258Z INFO  agave_state_store_source] state-store source: read #1375400 key SysvarRecentB1ockHashes11111111111111111111 HIT slot 475287653 lamports 42706560 owner Sysvar1111111111111111111111111111111111111 data 6008 bytes
+
+=== disk and memory ===
+  store  190G	/data/solana/state-store
+  extract 181G	/data/solana/extracted
+  data/solana     6.3T  947G  5.4T  15% /data/solana
+  Mem:              61          51           2           0          10          10
+  neighbours: erigon 1, tron-java 1

@@ -1,0 +1,11 @@
+[2026-11-30T04:15:28.120406771Z INFO  agave_ledger_tool] agave-ledger-tool 5.0.0-alpha.1 (src:f5b3c6ad; feat:5ee01731, client:Agave)
+[2026-11-30T04:15:28.122146515Z INFO  solana_core::resource_limits] Maximum open file descriptors: 1000000
+[2026-11-30T04:15:28.128148097Z INFO  solana_ledger::blockstore] Opening blockstore at "/data/solana/ledger/rocksdb"
+[2026-11-30T04:15:28.133481167Z INFO  solana_ledger::blockstore_db] Opening Rocks with read only access. This additional access could temporarily degrade other accesses, such as by agave-validator
+[2026-11-30T04:15:28.647102836Z INFO  solana_ledger::blockstore_db] Rocks's automatic compactions are disabled due to ReadOnly access
+[2026-11-30T04:15:28.655954195Z INFO  solana_ledger::blockstore] Opening blockstore done; blockstore open took 527ms
+Ledger has data for 215941 slots 475287739 to 475503739
+  with 1 rooted slots from 475287739 to 475287739
+  and 215940 slots past the last root
+
+[2026-11-30T04:15:30.475260076Z INFO  agave_ledger_tool] ledger tool took 2.4s
