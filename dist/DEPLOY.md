@@ -233,3 +233,31 @@ sudo -u solana rm -rf /data/solana/accounts/* /data/solana/state-store
 # then comment out AUTHORITATIVE in state-store.env and start again; it will
 # fetch a snapshot and rebuild both.
 ```
+
+## Clearing a dead slot
+
+A slot the node marked dead stays dead. The mark lives in the blockstore, not
+in memory, so a later run does not re-execute the slot -- it skips it and votes
+`Skip` on everything after it, which looks exactly like being block-starved on
+repair. A fix for a divergence at that slot cannot be tested until the mark is
+cleared, and nothing in the validator clears it.
+
+```bash
+sudo systemctl stop solana
+sudo prlimit --nofile=1000000 /data/solana/bin/agave-ledger-tool \
+    -l /data/solana/ledger blockstore dead-slots
+sudo prlimit --nofile=1000000 /data/solana/bin/agave-ledger-tool \
+    -l /data/solana/ledger blockstore remove-dead-slot <slot>
+sudo systemctl start solana
+```
+
+`prlimit` is not optional. Over SSH the tool inherits a 1024 file-descriptor
+limit, cannot raise it itself, and exits with `Nofile { desired: 1000000,
+current: 1024 }` before opening the blockstore -- which it reports as an error
+about descriptors, not about the ledger, so it reads like a broken tool rather
+than a missing ulimit. `--ignore-ulimit-nofile-error` makes it continue
+instead, but a blockstore is better opened with the descriptors it wants.
+
+Stop the node first: the writing subcommands need the blockstore lock, and
+`dead-slots` otherwise opens RocksDB read-only and disables its compactions
+while it looks.
