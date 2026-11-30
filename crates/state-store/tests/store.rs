@@ -1536,6 +1536,73 @@ fn a_store_bulk_loaded_with_owners_claims_coverage() {
     assert_eq!(info.live_accounts, keys.len() as u64);
 }
 
+/// The canonical owner list is the one thing both bootstrap paths must agree
+/// on, so it is pinned here rather than trusted to stay right.
+///
+/// This is the test the bug needed and did not have. The store's own behaviour
+/// was covered from both sides -- `a_store_bulk_loaded_without_owners_refuses_\
+/// the_fast_path` and `a_store_bulk_loaded_with_owners_claims_coverage` both
+/// passed throughout -- because the store was never wrong. The caller was:
+/// `follower-up` opened with `StoreConfig::default()`, whose owner list is
+/// empty, so every production bootstrap built no index and then narrowed the
+/// claim away. Tests that only exercise the store cannot see that; what stops
+/// it recurring is that the list now has exactly one definition and both
+/// callers import it.
+#[test]
+fn the_canonical_owner_list_is_the_stake_and_vote_programs() {
+    let owners = state_store::index_owners_of_interest();
+    assert_eq!(owners.len(), 2, "stake and vote, nothing else");
+
+    // Spelled as bytes, not as the base58 the definition uses, so a typo in
+    // the definition cannot be matched by the same typo here.
+    let stake: Pubkey = [
+        6, 161, 216, 23, 145, 55, 84, 42, 152, 52, 55, 189, 254, 42, 122, 178, 85, 127, 83, 92,
+        138, 120, 114, 43, 104, 164, 157, 192, 0, 0, 0, 0,
+    ];
+    let vote: Pubkey = [
+        7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115,
+        209, 16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
+    ];
+    assert!(
+        owners.contains(&stake),
+        "the stake program must be covered: Agave's generate_index asks for it"
+    );
+    assert!(
+        owners.contains(&vote),
+        "the vote program must be covered: the stakes cache is built from it"
+    );
+
+    // And a store loaded with exactly that list answers for exactly those
+    // owners without scanning.
+    let dir = TempStore::new("canonical-owners");
+    {
+        let mut store = StateStore::open(dir.path(), with_owners(owners.clone())).unwrap();
+        let records = (0..4u8).map(|i| AccountRecord {
+            key: [i + 200; 32],
+            lamports: 1,
+            owner: if i % 2 == 0 { stake } else { vote },
+            executable: false,
+            rent_epoch: u64::MAX,
+            data: Box::new([]),
+            slot: 12,
+        });
+        store.bulk_load(12, records).unwrap();
+    }
+
+    let mut store = StateStore::open(dir.path(), with_owners(owners.clone())).unwrap();
+    let info = store.bootstrap_info(&owners).unwrap();
+    assert_eq!(
+        info.pubkeys_by_owner.get(&stake).map(|v| v.len()),
+        Some(2),
+        "stake accounts must be listed from the index the load built"
+    );
+    assert_eq!(
+        info.pubkeys_by_owner.get(&vote).map(|v| v.len()),
+        Some(2),
+        "vote accounts must be listed from the index the load built"
+    );
+}
+
 /// The two read paths must agree, because the serving seam switched from one to
 /// the other.
 ///

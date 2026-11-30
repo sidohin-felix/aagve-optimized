@@ -461,6 +461,11 @@ fn main() -> ExitCode {
         StoreConfig {
             active_accounts: active,
             record_capacity: capacity,
+            // This open only reads, so the claim is not at stake here. It is
+            // set anyway: the rule is that every opener of this store names
+            // the owners it would maintain, because the one that forgets is
+            // the one that quietly narrows the claim for everybody.
+            indexed_owners: state_store::index_owners_of_interest(),
             ..StoreConfig::default()
         },
     ) {
@@ -754,6 +759,21 @@ fn main() -> ExitCode {
             StoreConfig {
                 active_accounts: active,
                 record_capacity: capacity,
+                // Not `default()`. `bulk_load` maintains the owner index only
+                // for the owners its config names, and narrows the store's
+                // claim to exactly what it maintained -- so loading with an
+                // empty list builds no index and then *deletes* the claim.
+                // The store comes out with all three totals correct and
+                // unable to answer startup's question, which costs a full
+                // scan of every record on the first start: 1.24 billion of
+                // them on this store.
+                //
+                // The scan is why this matters rather than being a tidiness
+                // argument. It is also why the owners come from the store
+                // crate: `store-bootstrap` had this right and this path did
+                // not, because the list was defined somewhere only
+                // `store-bootstrap` could reach.
+                indexed_owners: state_store::index_owners_of_interest(),
                 ..StoreConfig::default()
             },
         ) {

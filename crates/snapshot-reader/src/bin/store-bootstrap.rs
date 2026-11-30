@@ -51,14 +51,13 @@ struct Args {
     indexed_owners: Vec<[u8; 32]>,
 }
 
-/// Agave's `INDEX_OWNERS_OF_INTEREST`: the owners `generate_index` asks a store
-/// to list accounts for, because the stakes cache is built from those lists.
-/// A store that does not cover them cannot answer startup's question and has to
-/// be rescanned in full.
-const DEFAULT_INDEXED_OWNERS: [&str; 2] = [
-    "Stake11111111111111111111111111111111111111",
-    "Vote111111111111111111111111111111111111111",
-];
+/// Agave's `INDEX_OWNERS_OF_INTEREST`, re-exported from the store crate.
+///
+/// It was defined here, in this binary, which is precisely why `follower-up`
+/// bootstrapped every production store without an owner index: the list was
+/// not reachable from there. The definition now lives beside the claim it has
+/// to agree with, and this is a pointer to it.
+use state_store::INDEX_OWNERS_OF_INTEREST as DEFAULT_INDEXED_OWNERS;
 
 fn parse_owners(spec: &str) -> Result<Vec<[u8; 32]>, String> {
     let mut out = Vec::new();

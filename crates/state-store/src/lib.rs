@@ -109,6 +109,46 @@ const META_LIVE_ACCOUNTS: &[u8] = b"live_accounts";
 /// the stakes cache from those lists.
 const META_INDEXED_OWNERS: &[u8] = b"indexed_owners";
 
+/// Agave's `INDEX_OWNERS_OF_INTEREST`: the owners `generate_index` asks a store
+/// to list accounts for, because the stakes cache is built from those lists. A
+/// store whose owner index does not cover them cannot answer the question
+/// startup asks, and pays a full scan instead.
+///
+/// This lives here, beside the claim it has to agree with, because of where it
+/// used to live. It was a `const` inside `store-bootstrap`'s argument parser,
+/// which made it unimportable: `follower-up` -- the path systemd actually runs
+/// -- could not share it, opened with no owners at all, and so every
+/// production bootstrap silently paid the scan that the fix in
+/// `store-bootstrap` had been written to prevent. Measured on a store
+/// bootstrapped by `follower-up` and opened by nothing since: all three totals
+/// present, `indexed_owners` absent, `owner_index` holding zero entries.
+///
+/// Two callers needing the same answer is the reason to have one definition,
+/// not two that agree on the day they are written.
+pub const INDEX_OWNERS_OF_INTEREST: [&str; 2] = [
+    "Stake11111111111111111111111111111111111111",
+    "Vote111111111111111111111111111111111111111",
+];
+
+/// [`INDEX_OWNERS_OF_INTEREST`], decoded.
+///
+/// Returned rather than stored as bytes so the ids stay readable at the point
+/// of definition -- an owner index that covers the wrong program is a bug no
+/// test on a synthetic store would catch, because both sides would be wrong
+/// together.
+pub fn index_owners_of_interest() -> Vec<Pubkey> {
+    INDEX_OWNERS_OF_INTEREST
+        .iter()
+        .map(|s| {
+            let mut out = [0u8; 32];
+            bs58::decode(s)
+                .onto(&mut out)
+                .expect("the built-in owner ids are valid 32-byte base58");
+            out
+        })
+        .collect()
+}
+
 /// Bumped when the on-disk layout changes in a way an older build would
 /// misread. Checked on open.
 /// Deliberately NOT bumped for the running totals and the owner index.
