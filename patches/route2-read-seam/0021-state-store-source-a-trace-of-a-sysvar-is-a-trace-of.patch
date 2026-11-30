@@ -1,0 +1,230 @@
+From d1908b1c6bf5344a85ba6af0a0a0e48ef1780537 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 30 Nov 2026 05:40:49 +0000
+Subject: [PATCH] state-store-source: a trace of a sysvar is a trace of every
+ transaction
+
+AGAVE_STATE_STORE_TRACE_KEYS capped the general first-N trace at 12 lines and
+left the per-key trace uncapped, on the assumption that a watch list is short
+and its members are cold. The watch list for a bank hash divergence is neither.
+It comes from Agave bank_hash_details for the diverging slot, which names every
+account written there -- and that includes the clock, rent and recent-blockhash
+sysvars, each read by every transaction in every slot.
+
+Measured on the 741 investigation: 1.37 million log lines, almost all of them
+sysvars, from a list whose interesting member was a single associated token
+account touched twice. The lines that mattered were in there. Finding them meant
+grepping a 100 MB log, and the volume cost enough I/O that it put an asterisk on
+the replay-rate number measured during the same run -- so the instrument changed
+the thing it was measuring.
+
+A shared budget would not fix it: the hot keys would spend it before the suspect
+was read once. So the budget is per key, defaulting to 64 lines, which is ample
+for an account one is actually suspicious of and two orders of magnitude below a
+sysvar.
+
+Exhausting it says so once, naming the key. A trace that truncates silently is
+worse than no trace: it reads as "this account was never touched again", which
+is the conclusion that sends you looking somewhere else. And the notice has to
+be exactly once, or it becomes the flood it exists to prevent -- which is why
+the arithmetic is a pure function beside decide_authoritative rather than
+inlined, and why the boundary has a test.
+
+Not in the deployed binary. The series ships through 0020.
+---
+ state-store-source/src/lib.rs | 138 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 130 insertions(+), 8 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 5a84da5..e38b5b0 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -106,7 +106,11 @@ pub struct StateStoreSource {
+     /// there. Feeding that list back in is what turns "a hash differs" into
+     /// "this account was served this value at this slot". Empty means off, so
+     /// this costs one empty-set lookup per read when unused.
+-    trace_keys: std::collections::HashSet<[u8; 32]>,
++    trace_keys: std::collections::HashMap<[u8; 32], AtomicU64>,
++
++    /// Log lines each traced key is allowed, from
++    /// `AGAVE_STATE_STORE_TRACE_LIMIT`.
++    trace_limit: u64,
+     /// The highest slot written so far, so a flush can be triggered when it
+     /// advances.
+     last_slot: AtomicU64,
+@@ -248,6 +252,10 @@ impl StateStoreSource {
+                 .and_then(|v| v.parse().ok())
+                 .unwrap_or(4_000_000),
+             trace_keys: load_trace_keys(),
++            trace_limit: std::env::var("AGAVE_STATE_STORE_TRACE_LIMIT")
++                .ok()
++                .and_then(|v| v.parse().ok())
++                .unwrap_or(64),
+             last_slot: AtomicU64::new(0),
+             stored: AtomicU64::new(0),
+             observed: AtomicU64::new(0),
+@@ -292,9 +300,39 @@ impl StateStoreSource {
+         }
+     }
+ 
+-    /// Whether this account is on the watch list.
++    /// Whether this account is on the watch list and still has budget.
++    ///
++    /// The budget is per key, and that is the whole point. A watch list for a
++    /// bank hash divergence comes from Agave's `bank_hash_details` for the
++    /// slot, which names every account written there -- sysvars included. A
++    /// sysvar is read by every transaction, so with no limit the trace is
++    /// almost entirely the clock and the rent sysvar: measured at 1.37 million
++    /// lines in one run, from a list whose interesting member was a single
++    /// associated token account read twice. A shared budget would be no better,
++    /// because the hot keys would spend it before the suspect was touched once.
++    ///
++    /// Exhausting the budget says so, once, naming the key. A trace that
++    /// truncates silently is worse than no trace: it reads as "this account was
++    /// never touched again", which is exactly the conclusion that sends you
++    /// looking in the wrong place.
+     fn traced(&self, key: &[u8; 32]) -> bool {
+-        !self.trace_keys.is_empty() && self.trace_keys.contains(key)
++        let Some(logged) = self.trace_keys.get(key) else {
++            return false;
++        };
++        match spend_trace(logged, self.trace_limit) {
++            Trace::Log => true,
++            Trace::Exhausted => {
++                log::info!(
++                    "state-store source: traced {} lines for key {}, its whole budget; \
++                     further reads and writes of it are not logged. Raise \
++                     AGAVE_STATE_STORE_TRACE_LIMIT to see more.",
++                    self.trace_limit,
++                    Pubkey::new_from_array(*key),
++                );
++                false
++            }
++            Trace::Silent => false,
++        }
+     }
+ 
+     /// Once a write is lost this store is incomplete, so it stops serving and
+@@ -649,8 +687,41 @@ impl Drop for StateStoreSource {
+ /// Unreadable file or unparseable line: logged and skipped. A diagnostic that
+ /// refuses to start is a diagnostic nobody runs, and an empty watch list is
+ /// exactly the normal case.
+-fn load_trace_keys() -> std::collections::HashSet<[u8; 32]> {
+-    let mut keys = std::collections::HashSet::new();
++/// What a traced key's remaining budget says about one candidate log line.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Trace {
++    /// Log it.
++    Log,
++    /// Do not log it, and say once that this key is now silent.
++    Exhausted,
++    /// Do not log it, and say nothing: the notice has already been given.
++    Silent,
++}
++
++/// Spend one line of a traced key's budget.
++///
++/// Separated from the logging so the arithmetic can be tested without building
++/// a source, which needs a real store. The boundary is the part worth pinning:
++/// `Exhausted` has to happen exactly once per key, or the notice either never
++/// appears or appears on every read -- and the second failure is the one being
++/// fixed here.
++///
++/// A limit of 0 means every traced key is silent from the first line, with one
++/// notice each. That is a usable way to say "list these keys but do not log
++/// them", and it falls out of the same comparison rather than needing a case.
++fn spend_trace(logged: &AtomicU64, limit: u64) -> Trace {
++    let n = logged.fetch_add(1, Ordering::Relaxed);
++    if n < limit {
++        Trace::Log
++    } else if n == limit {
++        Trace::Exhausted
++    } else {
++        Trace::Silent
++    }
++}
++
++fn load_trace_keys() -> std::collections::HashMap<[u8; 32], AtomicU64> {
++    let mut keys = std::collections::HashMap::new();
+     let Ok(path) = std::env::var("AGAVE_STATE_STORE_TRACE_KEYS") else {
+         return keys;
+     };
+@@ -669,14 +740,18 @@ fn load_trace_keys() -> std::collections::HashSet<[u8; 32]> {
+         }
+         match line.parse::<Pubkey>() {
+             Ok(key) => {
+-                keys.insert(key.to_bytes());
++                keys.insert(key.to_bytes(), AtomicU64::new(0));
+             }
+             Err(_) => bad += 1,
+         }
+     }
+     log::info!(
+-        "state-store source: tracing every read and write of {} accounts from \
+-         {path:?} ({bad} lines unparseable)",
++        "state-store source: tracing up to {} reads and writes each of {} accounts \
++         from {path:?} ({bad} lines unparseable)",
++        std::env::var("AGAVE_STATE_STORE_TRACE_LIMIT")
++            .ok()
++            .and_then(|v| v.parse::<u64>().ok())
++            .unwrap_or(64),
+         keys.len()
+     );
+     keys
+@@ -726,6 +801,53 @@ mod authoritative_tests {
+         }
+     }
+ 
++    /// The budget boundary. `Exhausted` exactly once is what stops the notice
++    /// itself from becoming the flood it exists to prevent.
++    #[test]
++    fn a_traced_key_spends_its_budget_once() {
++        let logged = AtomicU64::new(0);
++        assert_eq!(spend_trace(&logged, 3), Trace::Log, "line 1 of 3");
++        assert_eq!(spend_trace(&logged, 3), Trace::Log, "line 2 of 3");
++        assert_eq!(spend_trace(&logged, 3), Trace::Log, "line 3 of 3");
++        assert_eq!(
++            spend_trace(&logged, 3),
++            Trace::Exhausted,
++            "the fourth is refused, and says so"
++        );
++        for i in 0..100 {
++            assert_eq!(
++                spend_trace(&logged, 3),
++                Trace::Silent,
++                "call {i} after exhaustion must be silent, not another notice"
++            );
++        }
++    }
++
++    #[test]
++    fn a_limit_of_zero_logs_nothing_and_says_so_once() {
++        let logged = AtomicU64::new(0);
++        assert_eq!(spend_trace(&logged, 0), Trace::Exhausted);
++        assert_eq!(spend_trace(&logged, 0), Trace::Silent);
++    }
++
++    /// Each key carries its own counter, which is the entire fix: a sysvar read
++    /// by every transaction must not spend the budget of the account actually
++    /// under suspicion.
++    #[test]
++    fn one_key_exhausting_its_budget_does_not_silence_another() {
++        let hot = AtomicU64::new(0);
++        let cold = AtomicU64::new(0);
++        for _ in 0..50 {
++            spend_trace(&hot, 2);
++        }
++        assert_eq!(spend_trace(&hot, 2), Trace::Silent, "the hot key is done");
++        assert_eq!(
++            spend_trace(&cold, 2),
++            Trace::Log,
++            "the cold key has not spent anything"
++        );
++    }
++
+     #[test]
+     fn off_when_not_asked_for() {
+         // The observe-only config, which is what AGAVE_STATE_STORE_PATH alone
+-- 
+2.43.0
+

@@ -4,10 +4,12 @@ Patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
 
-`0005`–`0013` build the seam. `0014`–`0020` are what a mainnet node then taught
+`0005`–`0013` build the seam. `0014`–`0021` are what a mainnet node then taught
 it: two of them fix divergences from the cluster, two make the node restartable
-at all, one corrects messages that said the wrong thing, and one repairs a
-build the series itself had broken without noticing. `0017` is absent on
+at all, one corrects messages that said the wrong thing, one repairs a build the
+series itself had broken without noticing, and one puts a budget on the
+diagnostic that found the second divergence, because it had grown large enough
+to distort what it was measuring. `0017` is absent on
 purpose -- it is the read-cache patch, held on the
 `read-cache-warm-store-tier` branch until the slot 475287741 diagnosis is
 settled.
@@ -29,6 +31,7 @@ settled.
 | `0018` | two messages that said the wrong thing |
 | `0019` | a tombstone with nothing visible to shadow still has something to hide -- the slot 475287741 divergence |
 | `0020` | the series left the fork's own dev-bins unbuildable, which is how `0019` went untested |
+| `0021` | a trace of a sysvar is a trace of every transaction -- the per-key trace had no budget. **Not in the deployed binary; the series ships through `0020`.** |
 
 ## What the node taught the seam
 
