@@ -9,10 +9,10 @@ it: two of them fix divergences from the cluster, two make the node restartable
 at all, one corrects messages that said the wrong thing, one repairs a build the
 series itself had broken without noticing, and one puts a budget on the
 diagnostic that found the second divergence, because it had grown large enough
-to distort what it was measuring. `0017` is absent on
-purpose -- it is the read-cache patch, held on the
-`read-cache-warm-store-tier` branch until the slot 475287741 diagnosis is
-settled.
+to distort what it was measuring. `0017`, the read cache, was held back on a
+branch through those diagnoses and merged once replay was finally measured:
+0.248 slots/s against the cluster's 4.87, with account loads taking 29.6x
+longer than executing the transactions they fed.
 
 | patch | what it adds |
 | --- | --- |
