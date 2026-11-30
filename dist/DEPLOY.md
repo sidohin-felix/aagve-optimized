@@ -261,3 +261,123 @@ instead, but a blockstore is better opened with the descriptors it wants.
 Stop the node first: the writing subcommands need the blockstore lock, and
 `dead-slots` otherwise opens RocksDB read-only and disables its compactions
 while it looks.
+
+## Re-bootstrapping from the tip
+
+When the store's checkpoint falls below the oldest slot the blockstore still
+holds, the node is **stuck, not behind**: replay needs blocks that have been
+deleted, repair cannot reach back that far, and no restart changes it. See
+`docs/replay-outran-its-ledger.md` for how that happens. The only way out is a
+fresh snapshot near the cluster tip, which discards the store.
+
+Check first, because the two numbers are the whole diagnosis:
+
+```bash
+sudo /data/solana/bin/follower-up /data/solana/config.json --status
+```
+
+```bash
+sudo prlimit --nofile=1000000 /data/solana/bin/agave-ledger-tool -l /data/solana/ledger bounds
+```
+
+If `checkpoint_slot` is below the lower bound, the gap is unbridgeable.
+
+### Keep the evidence
+
+A re-bootstrap destroys the only copy of the state that failed, and cluster
+snapshot archives age out, so the archive the store was bootstrapped from is
+not re-downloadable. Move it aside rather than wiping in place -- a rename
+inside the dataset is instant, whatever the size:
+
+```bash
+sudo mkdir -p /data/solana/evidence && sudo mv /data/solana/state-store /data/solana/ledger /data/solana/evidence/
+```
+
+Move the stale archive out of `snapshots/remote/` too. `follower-up` picks the
+**newest** archive by slot, so leaving it there is harmless -- but leaving it
+where Agave can also see it is not worth the thought.
+
+### The four things that are not obvious
+
+1. **`systemctl start solana` cannot do the fetch.** The unit runs
+   `follower-up` first, which refuses when there is no archive to bootstrap
+   from -- the situation a re-bootstrap starts in. The fetch phase runs the
+   validator directly, with `tools/fetch-phase-run.sh`.
+2. **A manual run switches the seam off for free.** Every
+   `AGAVE_STATE_STORE_*` variable is read by systemd's `EnvironmentFile=` and
+   by nothing else, so a validator started from a shell has none of them set.
+   Nothing creates a store and nothing writes shadow records into the one
+   `store-bootstrap` is about to load. That is not cosmetic: stray
+   pre-bootstrap records would be hashed along with the archive's and the load
+   would fail its hash check. **Do not edit `state-store.env` for this.**
+3. **`--no-snapshot-fetch` must go back on before the final start.** The
+   bootstrap takes over an hour, and Agave re-downloads any local snapshot
+   older than `--maximum-local-snapshot-age` (2500 slots). Leave fetching
+   enabled and the node boots a bank at a *newer* slot than the store's
+   checkpoint -- reintroducing the mismatch this whole procedure exists to
+   cure.
+4. **Wipe `accounts/` and `snapshots/snapshots/` before the final start.** A
+   clean stop writes a fastboot bank snapshot at whatever slot replay reached,
+   which is *above* the archive slot. The final start must rebuild the bank
+   from the archive, so the bank and the store's checkpoint are the same slot.
+
+### The procedure
+
+```bash
+sudo systemctl stop solana-fastboot.timer && sudo systemctl disable solana-fastboot.timer
+```
+
+```bash
+sudo systemctl stop solana
+```
+
+Turn fetching on, regenerate argv, and run the validator directly:
+
+```bash
+sudo python3 -I -c 'import json;p="/data/solana/config.json";d=json.load(open(p));d["validator"]["no_snapshot_fetch"]=False;json.dump(d,open(p,"w"),indent=2)'
+```
+
+```bash
+sudo /data/solana/bin/follower-args /data/solana/config.json | sudo tee /tmp/argv-fetch.txt >/dev/null
+```
+
+```bash
+sudo sh -c 'nohup setsid /data/solana/bin/fetch-phase-run /tmp/argv-fetch.txt </dev/null >/data/solana/log/fetch-phase.log 2>&1 &'
+```
+
+Watch for `Highest available snapshot slot is N`, then wait for
+`snapshots/remote/snapshot-N-<checksum>.tar.zst` to appear. Stop as soon as it
+does -- everything the validator does after that is work the real start
+redoes:
+
+```bash
+sudo /data/solana/bin/agave-validator --ledger /data/solana/ledger exit --force --skip-health-check --skip-new-snapshot-check
+```
+
+Then undo the fetch flag, clear what must be rebuilt from the archive, and
+hand the rest to the unit:
+
+```bash
+sudo python3 -I -c 'import json;p="/data/solana/config.json";d=json.load(open(p));d["validator"]["no_snapshot_fetch"]=True;json.dump(d,open(p,"w"),indent=2)'
+```
+
+```bash
+sudo rm -rf /data/solana/accounts/* /data/solana/snapshots/snapshots/*
+```
+
+```bash
+sudo systemctl start solana
+```
+
+`follower-up` now finds the new archive, extracts it, loads it into a fresh
+store, verifies the result against the checksum in the archive's filename, and
+execs the validator in whatever state `state-store.env` asks for. Expect
+roughly an hour and a half at mainnet size. What to see at the end:
+
+```
+follower-up [bootstrap] hash matches the archive filename
+state-store source: opened ..., checkpoint Some(N), serving=true authoritative=true
+```
+
+Re-enable the fastboot timer once the node is replaying, not before: a
+snapshot request during the bootstrap is noise at best.

@@ -43,6 +43,24 @@ ago. Those are the same blockstore. The ledger holds 215,941 slots, from
 bottom is trimmed to keep that window a fixed size. Replay was below the
 bottom, so the cleanup service deleted blocks that replay had not reached yet.
 
+The fixed size is `--limit-blockstore-size 100000000`, and the arithmetic
+closes exactly: 100M shreds came to **216,000 slots** on mainnet, against the
+215,941 the ledger held. The window was doing precisely what it was told to.
+
+Confirmed again with the node stopped, which is the sharpest form of the
+finding:
+
+```
+Ledger has data for 215941 slots 475287739 to 475503739
+  with 1 rooted slots from 475287739 to 475287739
+  and 215940 slots past the last root
+```
+
+One rooted slot, at the floor, after sixteen hours. A healthy follower roots
+continuously; this one rooted nothing, because it never executed a block. The
+counters a monitor would normally watch — shreds inserted, repair requests,
+gossip peers — all looked healthy throughout, because they were.
+
 Nothing warned. From the logs it is indistinguishable from ordinary repair
 starvation, which is what a node this far behind looks like anyway, and it is
 the same shape as the symptom a dead slot produces — a frozen bank, `Skip`
