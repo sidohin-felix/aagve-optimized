@@ -130,6 +130,36 @@ treat `diverged > 0` as information rather than as failure.
 
 ## Bootstrapping the store, for state 3
 
+### First, the dataset it lands on
+
+On ZFS the store needs **its own dataset, created before the bootstrap**,
+because `recordsize` only applies to newly written data -- getting this wrong
+costs a full re-bootstrap to fix, not a property change:
+
+```bash
+sudo zfs create -o recordsize=4K -o compression=lz4 -o primarycache=all -o atime=off data/solana/state-store
+```
+
+`recordsize=4K` matches `StoreConfig::page_size`; the inherited 32K gives 8x
+read amplification on every random page. `primarycache=all` is the one that
+matters most and the one most likely to be wrong -- `metadata` forbids ARC from
+retaining a single data page of an `mmap`-backed store, and flipping it was
+worth 26% of replay throughput. Do **not** set these on the parent dataset: the
+snapshot archives beside the store are read sequentially and the ledger is
+rocksdb.
+
+Verify it is a dataset and not a directory that silently inherited the parent:
+
+```bash
+zfs list -o name,recordsize,primarycache data/solana/state-store
+```
+
+See `docs/zfs-store-tuning.md` for the measurements, and for the two traps that
+follow from this -- `zfs snapshot data/solana@x` no longer covers the store, and
+ARC is capped at 8G.
+
+### Then the bootstrap
+
 Authoritative mode answers Agave's startup index generation from the store, so
 the store must already hold the state. There is a tool for it, and it is the
 only thing that puts state in:
