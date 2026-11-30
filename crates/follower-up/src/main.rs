@@ -505,16 +505,19 @@ fn main() -> ExitCode {
             .clone()
             .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
             .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
-        match archives_dir.as_deref().and_then(newest_archive) {
+        let full = archives_dir.as_deref().and_then(newest_archive);
+        let incremental = full.as_ref().and_then(|a| {
+            archives_dir
+                .as_deref()
+                .and_then(|d| newest_incremental_for(d, a.slot))
+        });
+        match &full {
             Some(a) => {
                 say(
                     "check",
                     &format!("archive: slot {} checksum {}", a.slot, a.checksum),
                 );
-                match archives_dir
-                    .as_deref()
-                    .and_then(|d| newest_incremental_for(d, a.slot))
-                {
+                match &incremental {
                     Some(inc) => say(
                         "check",
                         &format!(
@@ -539,6 +542,8 @@ fn main() -> ExitCode {
             "check",
             if bootstrapped {
                 "would skip extraction and bootstrap, and exec the validator"
+            } else if incremental.is_some() {
+                "would extract the pair and bootstrap the store, then exec"
             } else {
                 "would extract the archive and bootstrap the store, then exec"
             },
