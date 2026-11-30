@@ -297,7 +297,7 @@ Move the stale archive out of `snapshots/remote/` too. `follower-up` picks the
 **newest** archive by slot, so leaving it there is harmless -- but leaving it
 where Agave can also see it is not worth the thought.
 
-### The four things that are not obvious
+### The five things that are not obvious
 
 1. **`systemctl start solana` cannot do the fetch.** The unit runs
    `follower-up` first, which refuses when there is no archive to bootstrap
@@ -320,6 +320,25 @@ where Agave can also see it is not worth the thought.
    clean stop writes a fastboot bank snapshot at whatever slot replay reached,
    which is *above* the archive slot. The final start must rebuild the bank
    from the archive, so the bank and the store's checkpoint are the same slot.
+5. **Delete any `incremental-snapshot-*` archive before the final start.**
+   The fetch phase downloads one whether you want it or not. `config.json`
+   asks for `no_incremental_snapshots`, but Agave declares
+   `--no-incremental-snapshots` as conflicting with
+   `--snapshots-on-request-only`, so the config builder correctly suppresses
+   it -- and 5.0.0-alpha.1 has no separate flag for fetching. `follower-up`
+   ignores incrementals (`parse_archive` strips the prefix `snapshot-`, which
+   `incremental-snapshot-` does not have), so the store would be bootstrapped
+   to the **full** archive's slot while Agave booted the bank from full **plus**
+   incremental -- putting the bank tens of thousands of slots above the
+   store's checkpoint. Observed on the 2026-11-30 re-bootstrap: full at
+   475587729, incremental at 475630137, a gap of 42,408 slots.
+
+   Loading the incremental into the store as well would save those slots of
+   replay, and the streaming loader's ascending-slot-order override is the
+   right shape for it, but the hash to verify the result against is not the
+   full archive's. Until that is worked out, delete the incremental: a store
+   and a bank provably at the same slot is worth more than 42,000 slots of
+   replay.
 
 ### The procedure
 
@@ -359,6 +378,10 @@ hand the rest to the unit:
 
 ```bash
 sudo python3 -I -c 'import json;p="/data/solana/config.json";d=json.load(open(p));d["validator"]["no_snapshot_fetch"]=True;json.dump(d,open(p,"w"),indent=2)'
+```
+
+```bash
+sudo rm -f /data/solana/snapshots/remote/incremental-snapshot-*.tar.zst
 ```
 
 ```bash
