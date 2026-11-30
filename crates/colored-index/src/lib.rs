@@ -136,7 +136,13 @@ pub enum Lookup {
     Resident { arena_slot: u64 },
     /// Known not to exist on chain. No store read needed — this is the
     /// negative cache doing its job.
-    Absent,
+    ///
+    /// `arena_slot` holds the placeholder record that carries the key, which
+    /// the entry needs for its match to be exact. Whoever replaces this entry
+    /// is the last thing to reference that slot, so it must retire it: no
+    /// sweep can find it afterwards, because `reclaim` only returns slots that
+    /// were retired and eviction only retires what the index still points at.
+    Absent { arena_slot: u64 },
     /// Another thread is already loading this key; wait rather than issue a
     /// second read for it.
     InFlight,
@@ -403,7 +409,9 @@ impl ColoredIndex {
                     arena_slot: e.arena_slot(),
                 }
             }
-            Tier::Absent => Lookup::Absent,
+            Tier::Absent => Lookup::Absent {
+                arena_slot: e.arena_slot(),
+            },
             Tier::InFlight => Lookup::InFlight,
             Tier::Tombstone => Lookup::Miss,
         }

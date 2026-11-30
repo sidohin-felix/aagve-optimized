@@ -245,7 +245,7 @@ fn the_negative_cache_answers_without_a_store_read() {
     idx.insert_absent(&k, slot, &store).expect("inserts");
     assert_eq!(
         idx.lookup(&k, &store),
-        Lookup::Absent,
+        Lookup::Absent { arena_slot: slot },
         "a known-absent key must not report a miss, or every lookup re-reads the store"
     );
     assert_eq!(store.live(), 1, "the key is kept so the match can be exact");
@@ -283,7 +283,7 @@ fn a_closed_account_becomes_absent_and_frees_its_record() {
     // re-read for them. That entry needs a record of its own to hold the key.
     let tomb = store.alloc(k);
     idx.insert_absent(&k, tomb, &store).expect("inserts");
-    assert_eq!(idx.lookup(&k, &store), Lookup::Absent);
+    assert_eq!(idx.lookup(&k, &store), Lookup::Absent { arena_slot: tomb });
     assert_eq!(store.live(), 10, "9 residents plus the negative-cache key");
 }
 
@@ -516,7 +516,10 @@ fn a_fingerprint_collision_cannot_make_a_real_account_look_absent() {
     let slot = store.alloc(absent_key);
     idx.insert_absent(&absent_key, slot, &store)
         .expect("inserts");
-    assert_eq!(idx.lookup(&absent_key, &store), Lookup::Absent);
+    assert_eq!(
+        idx.lookup(&absent_key, &store),
+        Lookup::Absent { arena_slot: slot }
+    );
 
     // 20k strangers, over a deliberately tiny table so buckets collide
     // constantly. Not one may come back Absent.
@@ -834,5 +837,5 @@ fn a_closed_account_entry_keeps_a_pending_flush() {
         1,
         "the deletion still has to reach the store"
     );
-    assert_eq!(idx.lookup(&k, &store), Lookup::Absent);
+    assert_eq!(idx.lookup(&k, &store), Lookup::Absent { arena_slot: slot });
 }

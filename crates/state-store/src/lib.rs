@@ -519,6 +519,17 @@ impl StateStore {
         self.index.len()
     }
 
+    /// Records occupying arena slots.
+    ///
+    /// Deliberately not the same number as [`StateStore::resident`], and the
+    /// gap is the interesting part: a negative-cache entry owns a record too,
+    /// and a replaced record keeps its slot until the next reclaim. A gap that
+    /// grows without bound is a slot leak, which shows up as `RamFull` long
+    /// before the configured capacity is really in use.
+    pub fn record_slots_live(&self) -> usize {
+        self.records.len()
+    }
+
     pub fn stats(&self) -> StoreStatsSnapshot {
         self.stats.snapshot()
     }
@@ -541,7 +552,7 @@ impl StateStore {
                 // cache state is not deterministic.
                 Ok(self.record_at(arena_slot).filter(|r| r.lamports != 0))
             }
-            Lookup::Absent => {
+            Lookup::Absent { .. } => {
                 self.stats.negative_hits.fetch_add(1, Ordering::Relaxed);
                 Ok(None)
             }
@@ -566,7 +577,7 @@ impl StateStore {
                     .filter(|r| r.lamports != 0)
                     .cloned());
             }
-            Lookup::Absent => {
+            Lookup::Absent { .. } => {
                 self.stats.negative_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -660,8 +671,19 @@ impl StateStore {
     /// update needs, and it is already in hand here.
     pub fn put(&self, record: AccountRecord) -> Result<(), StoreError> {
         let key = record.key;
+        // An absent entry counts here exactly as a resident one does. A
+        // negative-cache entry owns a placeholder record that carries its key,
+        // and overwriting the entry is the last thing that references that
+        // slot. Leaving it unretired leaks one arena slot for every account
+        // that was read before it existed -- which is most new accounts -- and
+        // nothing reclaims it later: `reclaim` only returns retired slots, and
+        // eviction only retires what the index still points at. The arena then
+        // fills monotonically until `put` fails with RamFull, which the seam
+        // treats as a lost write and stops serving over.
         let previous = match self.index.lookup(&key, &self.records) {
-            Lookup::Resident { arena_slot } => u32::try_from(arena_slot).ok(),
+            Lookup::Resident { arena_slot } | Lookup::Absent { arena_slot } => {
+                u32::try_from(arena_slot).ok()
+            }
             _ => None,
         };
         let slot = self.records.insert(record).map_err(|e| {

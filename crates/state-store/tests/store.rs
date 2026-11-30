@@ -59,6 +59,78 @@ fn small() -> StoreConfig {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn a_negative_cache_entry_does_not_leak_its_slot() {
+    // A read for an account that does not exist yet is negative-cached, and
+    // that entry owns an arena slot because it has to carry the key for the
+    // match to be exact. Creating the account afterwards replaces the index
+    // entry -- and that replacement is the last thing that references the
+    // placeholder, so whoever does it has to retire the slot.
+    //
+    // Nothing else can: `reclaim` only returns slots that were retired, and
+    // eviction only retires what the index still points at. So a slot missed
+    // here is missed forever, once per account that was read before it
+    // existed. That is most new accounts on a replaying node -- every new
+    // token account is looked up before it is created -- and the arena fills
+    // monotonically until `put` fails with `RamFull`, which the seam reports
+    // as a lost write and stops serving over.
+    //
+    // This matters only because serving reads go through `get`. While `serve`
+    // used `get_uncached`, nothing on the read path ever made one of these.
+    let dir = TempStore::new("negative-cache-slot");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    let k = key(7);
+    assert!(
+        store.get(&k).expect("get").is_none(),
+        "the account does not exist yet"
+    );
+    assert_eq!(
+        store.record_slots_live(),
+        1,
+        "the negative-cache entry costs one slot, which is the price of an \
+         exact key match"
+    );
+    assert_eq!(
+        store.resident(),
+        1,
+        "`resident` counts index entries, and an absent entry is one of them -- \
+         which is why the arena count, not this one, is what shows the leak"
+    );
+
+    // Now it exists.
+    store.put(record(7, 500)).expect("put");
+    assert_eq!(store.resident(), 1, "and the read sees it");
+    assert_eq!(
+        store.get(&k).expect("get").expect("exists").lamports,
+        500,
+        "the negative entry must not outlive the account's creation"
+    );
+
+    // The placeholder was retired by the replacement, so the next quiesce
+    // point gives the slot back.
+    store.maintain();
+    assert_eq!(
+        store.record_slots_live(),
+        1,
+        "one account, one slot: the placeholder's slot came back"
+    );
+
+    // The same key, many times over, must not drift upwards.
+    for n in 0..200u64 {
+        let fresh = key(1_000 + n);
+        assert!(store.get(&fresh).expect("get").is_none());
+        store.put(record(1_000 + n, n + 1)).expect("put");
+    }
+    store.maintain();
+    assert_eq!(
+        store.record_slots_live(),
+        201,
+        "201 accounts, 201 slots -- not 402, which is what leaking every \
+         placeholder would cost"
+    );
+}
+
+#[test]
 fn a_flushed_account_survives_reopening() {
     let dir = TempStore::new("reopen");
     {
@@ -1462,4 +1534,68 @@ fn a_store_bulk_loaded_with_owners_claims_coverage() {
         "a load that built the index must leave it usable"
     );
     assert_eq!(info.live_accounts, keys.len() as u64);
+}
+
+/// The two read paths must agree, because the serving seam switched from one to
+/// the other.
+///
+/// `serve` used `get_uncached`, which reads without making the record resident,
+/// so every served read went past this store's RAM tier to MDBX
+/// (read_only_accounts_cache_hits=0 against 1,380,481 misses, measured). It now
+/// uses `get`, which makes the record resident -- and that is only safe if the
+/// two answer identically, in particular for a closed account. A `get` that
+/// resurrected a zero-lamport record would reproduce the slot-475287656
+/// failure exactly: an account the cluster had closed, served as live.
+#[test]
+fn the_resident_and_uncached_reads_agree() {
+    let dir = TempStore::new("read-paths-agree");
+    let live = key(1);
+    let closed = key(2);
+    let never = key(3);
+
+    {
+        let mut store = StateStore::open(dir.path(), small()).unwrap();
+        store.put(record(1, 5_000)).unwrap();
+        // Written, then closed: the record exists with zero lamports, which is
+        // how a tombstone reaches the store.
+        store.put(record(2, 7_000)).unwrap();
+        store.flush(10).unwrap();
+        store.put(AccountRecord::empty_at(closed, 0, 11)).unwrap();
+        store.flush(11).unwrap();
+    }
+
+    // A fresh open, so nothing is resident and both paths must go to disk.
+    let store = StateStore::open(dir.path(), small()).unwrap();
+
+    for (what, k) in [("live", live), ("closed", closed), ("never written", never)] {
+        let uncached = store.get_uncached(&k).unwrap();
+        let resident = store.get(&k).unwrap().cloned();
+        assert_eq!(
+            uncached.as_ref().map(|r| (r.lamports, r.data.len())),
+            resident.as_ref().map(|r| (r.lamports, r.data.len())),
+            "{what}: the two read paths disagree on the first read"
+        );
+        // And again, now that the first call may have made it resident or
+        // negative-cached it. This is where the earlier cold-path bug showed
+        // up: the first read answered, the second did not.
+        let uncached2 = store.get_uncached(&k).unwrap();
+        let resident2 = store.get(&k).unwrap().cloned();
+        assert_eq!(
+            uncached2.as_ref().map(|r| r.lamports),
+            resident2.as_ref().map(|r| r.lamports),
+            "{what}: the two read paths disagree on the second read"
+        );
+        assert_eq!(
+            uncached.as_ref().map(|r| r.lamports),
+            uncached2.as_ref().map(|r| r.lamports),
+            "{what}: the uncached read is not stable across calls"
+        );
+    }
+
+    assert!(store.get(&live).unwrap().is_some(), "the live account is served");
+    assert!(
+        store.get(&closed).unwrap().is_none(),
+        "a closed account is not an account, on either path"
+    );
+    assert!(store.get(&never).unwrap().is_none(), "never written stays absent");
 }

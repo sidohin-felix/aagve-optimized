@@ -1,0 +1,202 @@
+From 2abcb1646ae1f4125af74b9dfc6bfc93e5d7c73a Mon Sep 17 00:00:00 2001
+From: Felix Sidokhine <sidohin.felix@gmail.com>
+Date: Sun, 29 Nov 2026 20:34:56 +0000
+Subject: [PATCH] state-store-source: serve reads through the store's own RAM
+ tier
+
+`serve` used `get_uncached`, documented as "read without making the account
+resident", so every served read went past this store's RAM tier and straight to
+MDBX. Measured on a mainnet start: read_only_accounts_cache_hits=0 against
+1,380,481 misses, with the tier sized for 8,388,608 accounts and sitting unused
+on the read path. Over a ~520 GB store with roughly 20 GB of page cache on a
+box shared with two other chains, nearly every one of those was a disk read.
+
+Agave's own read cache cannot serve this purpose here. It decides what to keep
+by asking the accounts index, which authoritative mode leaves empty, and the
+authoritative write bypass returns before the invalidation that normally
+removes entries when an account is written. Populating it without that
+invalidation would serve stale accounts indefinitely, which is the
+slot-475287656 failure class. This tier has neither problem: `put` replaces the
+same entry a reader would hit, under the same per-entry CAS, so reads and
+writes stay coherent by construction rather than by protocol.
+
+The record is cloned on both paths, as `get_uncached` already did, so a hit
+costs what it did before minus the disk read. Misses additionally get
+negative-cached, so a repeated miss stops reaching MDBX at all.
+
+Three things this had to get right:
+
+* A full RAM tier is back-pressure, not a lost write. `get` can fail with
+  RamFull or IndexFull where `get_uncached` could not, and `serve` treats any
+  error as `lose_track` -- which stops the node serving. Those two fall back to
+  the uncached read and are counted, so the tier can be sized from the
+  report instead of the node dying over a tuning mistake.
+
+* Reads now grow the active set, and since the settle change eviction would
+  otherwise run only when a bank snapshot is taken. `bound_residency` drives it
+  from the read path, every 50,000 reads, under `try_write` so a reader never
+  blocks behind eviction. It compacts after evicting because an insert is
+  refused on probe length rather than free space.
+
+* It does not age the tier before evicting. `evict` is already CLOCK: a
+  referenced entry has its bit cleared and survives that pass, and only a
+  later pass that still finds the bit clear takes it. Clearing every bit up
+  front withdraws that protection from the whole tier at once, so the first
+  pass evicts whatever the hand reaches and heat stops counting. That failure
+  is invisible in the obvious metric -- the tier would look populated and the
+  hit rate would stay on the floor -- which is the only reason it is worth a
+  bullet rather than a line of code.
+
+Not deployed. The box is mid-diagnosis on slot 475287741 and this changes what
+the read path exercises, so it waits until that is settled.
+---
+ state-store-source/src/lib.rs | 95 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 93 insertions(+), 2 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 5a84da5..2eb5d76 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -87,6 +87,18 @@ pub struct StateStoreSource {
+     traced_reads: AtomicU64,
+     traced_writes: AtomicU64,
+     slot_writes: AtomicU64,
++    /// Reads since the RAM tier's size was last checked.
++    ///
++    /// Serving reads now make records resident, so the active set grows from
++    /// reads as well as writes -- and since the settle change, eviction would
++    /// otherwise only run when a bank snapshot is taken. This drives it from
++    /// the read path instead, which is where the growth comes from.
++    reads_since_bound: AtomicU64,
++    /// Reads that fell back to an uncached read because the RAM tier was full.
++    /// Non-zero means the tier is too small for the working set, which is a
++    /// tuning problem, not an error.
++    ram_full_fallbacks: AtomicU64,
++
+     /// Dirty records tolerated before settling without a bank snapshot.
+     ///
+     /// The safety valve on the rule below, and it should never fire: if bank
+@@ -243,6 +255,8 @@ impl StateStoreSource {
+             traced_reads: AtomicU64::new(0),
+             traced_writes: AtomicU64::new(0),
+             slot_writes: AtomicU64::new(0),
++            reads_since_bound: AtomicU64::new(0),
++            ram_full_fallbacks: AtomicU64::new(0),
+             settle_budget: std::env::var("AGAVE_STATE_STORE_SETTLE_BUDGET")
+                 .ok()
+                 .and_then(|v| v.parse().ok())
+@@ -292,6 +306,46 @@ impl StateStoreSource {
+         }
+     }
+ 
++    /// Keep the RAM tier inside the size it was configured for.
++    ///
++    /// Checked every `BOUND_EVERY` reads rather than on each one, and with
++    /// `try_write` rather than `write`: a reader must never block behind
++    /// eviction. If the lock is busy the next check does it.
++    fn bound_residency(&self) {
++        const BOUND_EVERY: u64 = 50_000;
++        if self.reads_since_bound.fetch_add(1, Ordering::Relaxed) % BOUND_EVERY != 0 {
++            return;
++        }
++        let Ok(mut guard) = self.store.try_write() else {
++            return;
++        };
++        let active = guard.config().active_accounts;
++        if active == 0 || guard.resident() <= active * 75 / 100 {
++            return;
++        }
++        let want = guard.resident().saturating_sub(active / 2);
++        // No `age` first. `evict` is already CLOCK: it clears a referenced
++        // entry's bit and gives it a second chance, taking it only if a later
++        // pass still finds the bit clear. Clearing every bit up front removes
++        // that protection from the whole tier at once, so the first pass
++        // evicts whatever the hand reaches -- the hottest records as readily
++        // as the coldest. For a change whose entire purpose is to keep the
++        // working set in RAM, pre-aging would throw the working set away every
++        // time residency crossed the threshold, and the counters would show a
++        // populated tier that still missed on everything that mattered.
++        let freed = guard.evict(want);
++        if freed > 0 {
++            // Eviction leaves tombstones and an insert is refused on probe
++            // length rather than on free space, so not compacting here would
++            // turn a full tier into a permanently failing one.
++            guard.compact_index();
++        }
++        log::debug!(
++            "state-store source: bounded the RAM tier, evicted {freed} of {} resident",
++            guard.resident()
++        );
++    }
++
+     /// Whether this account is on the watch list.
+     fn traced(&self, key: &[u8; 32]) -> bool {
+         !self.trace_keys.is_empty() && self.trace_keys.contains(key)
+@@ -351,10 +405,12 @@ impl StateStoreSource {
+         let serving = self.serving.load(Ordering::Relaxed);
+         let authoritative = self.authoritative.load(Ordering::Relaxed);
+         format!(
+-            "serving={serving} authoritative={authoritative} stored={} served={} flushes={} trustworthy={} {}",
++            "serving={serving} authoritative={authoritative} stored={} served={} \
++             flushes={} ram_full_fallbacks={} trustworthy={} {}",
+             self.stored.load(Ordering::Relaxed),
+             self.served.load(Ordering::Relaxed),
+             self.flushes.load(Ordering::Relaxed),
++            self.ram_full_fallbacks.load(Ordering::Relaxed),
+             self.is_trustworthy(),
+             self.verifier.line(),
+         )
+@@ -455,7 +511,40 @@ impl ShadowAccountSource for StateStoreSource {
+ 
+     fn serve(&self, pubkey: &Pubkey) -> Option<(AccountSharedData, Slot)> {
+         let guard = self.store.read().ok()?;
+-        let record = match guard.get_uncached(&pubkey.to_bytes()) {
++        let key = pubkey.to_bytes();
++        // `get`, not `get_uncached`. The uncached call is documented as "read
++        // without making the account resident", so every served read went past
++        // this store's own RAM tier and straight to MDBX -- measured as
++        // read_only_accounts_cache_hits=0 against 1,380,481 misses, with the
++        // tier sized for 8.4 million accounts and sitting unused on the read
++        // path.
++        //
++        // Agave's read cache cannot be used for this: it decides what to keep
++        // by asking the accounts index, which authoritative mode leaves empty,
++        // and the authoritative write bypass skips the invalidation that
++        // normally removes entries on write. Populating it without that
++        // invalidation would serve stale accounts forever -- the slot-475287656
++        // failure class. This tier has neither problem: `put` replaces the same
++        // entry a reader would hit, under the same per-entry CAS, so reads and
++        // writes are coherent by construction.
++        //
++        // The record is cloned either way, as `get_uncached` already did, so a
++        // hit costs what it did before minus the disk read.
++        let record = match guard
++            .get(&key)
++            .map(|found| found.cloned())
++            .or_else(|e| match e {
++                // A full RAM tier is back-pressure, not a lost write. Answering
++                // from the store uncached is still correct, and the fallback is
++                // counted so the tier can be sized. Treating it as a lost write
++                // would stop the node over a tuning mistake.
++                state_store::StoreError::RamFull(_) | state_store::StoreError::IndexFull(_) => {
++                    self.ram_full_fallbacks.fetch_add(1, Ordering::Relaxed);
++                    guard.get_uncached(&key)
++                }
++                other => Err(other),
++            })
++        {
+             Ok(found) => {
+                 // Traced including the MISS case, because "no such account" is
+                 // an answer the runtime acts on. A miss that should have been a
+@@ -489,6 +578,8 @@ impl ShadowAccountSource for StateStoreSource {
+             }
+         };
+         self.served.fetch_add(1, Ordering::Relaxed);
++        drop(guard);
++        self.bound_residency();
+         let account = AccountSharedData::from(Account {
+             lamports: record.lamports,
+             data: record.data.to_vec(),
+-- 
+2.43.0
+
