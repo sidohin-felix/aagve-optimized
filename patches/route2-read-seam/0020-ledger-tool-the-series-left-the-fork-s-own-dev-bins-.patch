@@ -1,0 +1,45 @@
+From c241c1aa945983c4a1f5708a8a785c98fc14c949 Mon Sep 17 00:00:00 2001
+From: build <build@localhost>
+Date: Mon, 30 Nov 2026 02:33:32 +0000
+Subject: [PATCH] ledger-tool: the series left the fork's own dev-bins
+ unbuildable
+
+Patch 0006 added `shadow_account_source` to `AccountsDbConfig` and updated
+every initializer the validator builds, which is how the series went this long
+without anyone noticing that `ledger-tool/src/args.rs` builds one too. It is
+in the separate `dev-bins` workspace, so a normal `cargo build` never compiles
+it and the gap stayed invisible until something needed the tool.
+
+That something was slot 475287741. The node had marked it dead in a run before
+the fix, and a dead mark is in the blockstore, so every later run skipped the
+slot instead of re-executing it -- the fix could not be tested at all without
+`blockstore remove-dead-slot`, and the tool would not compile.
+
+`None` is the honest value rather than a placeholder. ledger-tool reads the
+ledger to tell you what the state is; pointing it at an alternative source for
+tier three would have it ask the very thing under inspection for a second
+opinion about itself.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ ledger-tool/src/args.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/ledger-tool/src/args.rs b/ledger-tool/src/args.rs
+index a5df6e4..6c6f29a 100644
+--- a/ledger-tool/src/args.rs
++++ b/ledger-tool/src/args.rs
+@@ -363,6 +363,10 @@ pub fn get_accounts_db_config(
+     AccountsDbConfig {
+         index: Some(accounts_index_config),
+         account_indexes: None,
++        // ledger-tool reads the ledger, not the state store: tier three stays
++        // Agave's own here. An alternative source would be a second opinion
++        // about the very state this tool exists to inspect.
++        shadow_account_source: None,
+         bank_hash_details_dir: ledger_tool_ledger_path,
+         shrink_ratio: AccountShrinkThreshold::default(),
+         read_cache_limit_bytes: None,
+-- 
+2.43.0
+
