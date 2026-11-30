@@ -63,6 +63,16 @@ pub enum SnapshotError {
     Record { path: String, source: ReadError },
     #[error("no account storage files found under {path}")]
     NoAccountFiles { path: String },
+    #[error(
+        "{a} and {b} both hold storage file {slot}.{id}; these are not a full \
+         snapshot and its incremental"
+    )]
+    OverlappingStorage {
+        a: String,
+        b: String,
+        slot: u64,
+        id: u64,
+    },
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -163,6 +173,50 @@ pub fn storage_files(dir: impl AsRef<Path>) -> Result<Vec<StorageFile>, Snapshot
     Ok(found)
 }
 
+/// List the storage files of several snapshot directories as one ascending
+/// slot order.
+///
+/// This exists for a full snapshot archive and its incremental. Agave's
+/// incremental holds the storages for `(base_slot, incremental_slot]` and the
+/// full holds everything at or below `base_slot`, so the two sets are disjoint
+/// in slot and the merged order is just the concatenation sorted again. Both
+/// loaders already resolve a pubkey by highest slot, so nothing about the
+/// merge is special-cased further down: an account the incremental rewrote
+/// wins because its slot is higher, and an account it deleted wins the same
+/// way, as a zero-lamport record.
+///
+/// A storage file present in two of the directories is refused rather than
+/// read twice. Highest-slot-wins would survive it, but it means the caller's
+/// belief about these directories is wrong -- the same directory passed twice,
+/// or an incremental paired with a full it was not based on -- and a quiet
+/// success there would be a store silently missing whatever the real pair
+/// would have contributed.
+pub fn storage_files_across(
+    dirs: &[PathBuf],
+) -> Result<Vec<StorageFile>, SnapshotError> {
+    let mut found: Vec<StorageFile> = Vec::new();
+    let mut origin: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        for file in storage_files(dir)? {
+            if let Some(i) = found
+                .iter()
+                .position(|f| f.slot == file.slot && f.id == file.id)
+            {
+                return Err(SnapshotError::OverlappingStorage {
+                    a: origin[i].display().to_string(),
+                    b: dir.display().to_string(),
+                    slot: file.slot,
+                    id: file.id,
+                });
+            }
+            found.push(file);
+            origin.push(dir.clone());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// What a load did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadReport {
@@ -237,7 +291,19 @@ impl Loader {
         store: &mut StateStore,
         dir: impl AsRef<Path>,
     ) -> Result<LoadReport, SnapshotError> {
-        let files = storage_files(dir)?;
+        self.load_across(store, &[dir.as_ref().to_path_buf()])
+    }
+
+    /// As [`Loader::load`], over several snapshot directories at once.
+    ///
+    /// For a full archive and its incremental. See [`storage_files_across`]
+    /// for why the merge needs nothing but the slot order it already has.
+    pub fn load_across(
+        &self,
+        store: &mut StateStore,
+        dirs: &[PathBuf],
+    ) -> Result<LoadReport, SnapshotError> {
+        let files = storage_files_across(dirs)?;
         let mut report = LoadReport::default();
         let mut since_flush = 0usize;
 
@@ -312,7 +378,17 @@ impl Loader {
         store: &mut StateStore,
         dir: impl AsRef<Path>,
     ) -> Result<LoadReport, SnapshotError> {
-        let files = storage_files(dir)?;
+        self.load_sorted_in_memory_across(store, &[dir.as_ref().to_path_buf()])
+    }
+
+    /// As [`Loader::load_sorted_in_memory`], over several snapshot
+    /// directories at once. See [`storage_files_across`].
+    pub fn load_sorted_in_memory_across(
+        &self,
+        store: &mut StateStore,
+        dirs: &[PathBuf],
+    ) -> Result<LoadReport, SnapshotError> {
+        let files = storage_files_across(dirs)?;
         let mut report = LoadReport::default();
 
         // (key, slot, record). Sorting on (key, slot) puts every copy of a

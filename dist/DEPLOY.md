@@ -320,7 +320,8 @@ where Agave can also see it is not worth the thought.
    clean stop writes a fastboot bank snapshot at whatever slot replay reached,
    which is *above* the archive slot. The final start must rebuild the bank
    from the archive, so the bank and the store's checkpoint are the same slot.
-5. **Delete any `incremental-snapshot-*` archive before the final start.**
+5. **Delete any `incremental-snapshot-*` archive before the final start** --
+   unless `follower-up` is new enough to pair it, see below.
    The fetch phase downloads one whether you want it or not. `config.json`
    asks for `no_incremental_snapshots`, but Agave declares
    `--no-incremental-snapshots` as conflicting with
@@ -404,3 +405,34 @@ state-store source: opened ..., checkpoint Some(N), serving=true authoritative=t
 
 Re-enable the fastboot timer once the node is replaying, not before: a
 snapshot request during the bootstrap is noise at best.
+
+### Pairing the incremental instead of deleting it
+
+A `follower-up` built with incremental pairing does trap 5 for you: it finds
+the newest incremental whose base slot equals the full archive's slot, extracts
+both, loads them together, and verifies the result against the **incremental's**
+checksum. The store then ends up at the incremental's slot. Check before you
+decide to delete anything:
+
+```bash
+sudo /data/solana/bin/follower-up /data/solana/config.json --check
+```
+
+It says which pair it found and what the pairing is worth:
+
+```
+follower-up [check] archive: slot 475587729 checksum Dmnaozuk...
+follower-up [check] incremental: slot 475630137 checksum 3FAWv2Fz... -- the store
+                    would end up at 475630137, saving 42408 slots of replay
+```
+
+`incremental: none based on that archive` means there is nothing to pair and
+the store ends up at the full archive's slot, which is the old behaviour.
+
+Why this is safe rather than merely faster: both kinds of archive carry the
+whole-state accounts lattice hash at their own slot, so the composed load is
+checked against a hash covering the whole result -- not against the base. A
+pair that composed wrongly fails the same hash check a corrupt full archive
+would. The pairing rule is Agave's own: an incremental belongs to the full
+snapshot whose slot equals its base slot, and one left over from an earlier
+bootstrap is ignored rather than mistaken for this one's.

@@ -19,6 +19,17 @@
 //! It does **not** fetch a snapshot. Downloading one is Agave's job and it
 //! does it well; this refuses with instructions instead of reimplementing it.
 //!
+//! It does use what the fetch brought down, though: if an incremental archive
+//! based on the newest full one is sitting beside it, both are loaded, and the
+//! store ends up at the incremental's slot rather than the full archive's.
+//! That is tens of thousands of slots the node does not have to replay, for a
+//! few hundred MB -- and it is the difference that decides whether the node's
+//! replay stays ahead of the blockstore window trimming underneath it. The
+//! pair is verified to the same standard a full archive alone is, because
+//! both kinds of archive carry the whole-state accounts lattice hash at their
+//! own slot: `SnapshotPackage::new` computes it before it looks at the
+//! snapshot kind.
+//!
 //! It also does not override the environment. The seam variables default to
 //! authoritative mode here, but anything already set -- by systemd's
 //! `EnvironmentFile`, say -- wins, so `state-store.env` remains the one place
@@ -84,6 +95,10 @@ mod state {
         pub phase: &'static str,
         pub archive_slot: Option<u64>,
         pub archive_checksum: Option<String>,
+        /// Set only when an incremental was paired with the full archive.
+        /// Then it, not `archive_slot`, is the slot the store ends up at.
+        pub incremental_slot: Option<u64>,
+        pub incremental_checksum: Option<String>,
         pub store_hash: Option<String>,
         pub records: Option<u64>,
         pub checkpoint_slot: Option<u64>,
@@ -112,6 +127,12 @@ mod state {
             }
             if let Some(v) = &self.archive_checksum {
                 let _ = writeln!(out, "archive_checksum={v}");
+            }
+            if let Some(v) = self.incremental_slot {
+                let _ = writeln!(out, "incremental_slot={v}");
+            }
+            if let Some(v) = &self.incremental_checksum {
+                let _ = writeln!(out, "incremental_checksum={v}");
             }
             if let Some(v) = &self.store_hash {
                 let _ = writeln!(out, "store_hash={v}");
@@ -168,10 +189,15 @@ fn say(phase: &str, msg: &str) {
 }
 
 /// A snapshot archive, as its filename describes itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Archive {
     path: PathBuf,
+    /// The slot the archive's state is as of.
     slot: u64,
     checksum: String,
+    /// `Some(base)` for an incremental archive: the slot of the full archive
+    /// it builds on. Its own storages cover `(base, slot]`.
+    base_slot: Option<u64>,
 }
 
 /// Bank snapshots live in `<snapshots dir>/snapshots/<slot>/`.
@@ -205,6 +231,23 @@ fn newest_bank_snapshot_slot(snapshots_dir: Option<&Path>) -> Option<u64> {
 /// `snapshot-<slot>-<checksum>.tar.zst`
 fn parse_archive(path: &Path) -> Option<Archive> {
     let name = path.file_name()?.to_str()?;
+    // Checked before the full form, because the full form's prefix is a
+    // suffix of this one: `incremental-snapshot-` contains `snapshot-`, and
+    // `strip_prefix` on the shorter name would simply fail -- but relying on
+    // that is relying on an accident of the two names.
+    if let Some(rest) = name.strip_prefix("incremental-snapshot-") {
+        let stem = rest.strip_suffix(".tar.zst")?;
+        // `<base>-<slot>-<checksum>`; the checksum is base58 and contains no
+        // dashes, so splitting twice from the left is unambiguous.
+        let (base, rest) = stem.split_once('-')?;
+        let (slot, checksum) = rest.split_once('-')?;
+        return Some(Archive {
+            path: path.to_path_buf(),
+            slot: slot.parse().ok()?,
+            checksum: checksum.to_string(),
+            base_slot: Some(base.parse().ok()?),
+        });
+    }
     let rest = name.strip_prefix("snapshot-")?;
     let stem = rest.strip_suffix(".tar.zst")?;
     let (slot, checksum) = stem.split_once('-')?;
@@ -212,6 +255,7 @@ fn parse_archive(path: &Path) -> Option<Archive> {
         path: path.to_path_buf(),
         slot: slot.parse().ok()?,
         checksum: checksum.to_string(),
+        base_slot: None,
     })
 }
 
@@ -220,6 +264,34 @@ fn newest_archive(dir: &Path) -> Option<Archive> {
     let mut best: Option<Archive> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         if let Some(a) = parse_archive(&entry.path())
+            && a.base_slot.is_none()
+            && best.as_ref().is_none_or(|b| a.slot > b.slot)
+        {
+            best = Some(a);
+        }
+    }
+    best
+}
+
+/// The newest incremental archive built on the full archive at `full_slot`.
+///
+/// Matching on the base slot is Agave's own rule for whether an incremental
+/// belongs to a full snapshot (`snapshot_utils::...`, which compares
+/// `full.slot() == incremental.base_slot()`), and it is the only thing that
+/// makes the merge sound: the incremental holds the storages for
+/// `(base_slot, slot]`, so pairing it with any other full archive would leave
+/// a hole between that archive's slot and `base_slot` which nothing in the
+/// store would ever fill. The hash check downstream would catch it, but it is
+/// better not to spend an hour loading something that cannot be right.
+///
+/// An incremental left over from a previous bootstrap is therefore ignored
+/// rather than mistaken for this one's.
+fn newest_incremental_for(dir: &Path, full_slot: u64) -> Option<Archive> {
+    let mut best: Option<Archive> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if let Some(a) = parse_archive(&entry.path())
+            && a.base_slot == Some(full_slot)
+            && a.slot > full_slot
             && best.as_ref().is_none_or(|b| a.slot > b.slot)
         {
             best = Some(a);
@@ -434,10 +506,33 @@ fn main() -> ExitCode {
             .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
             .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
         match archives_dir.as_deref().and_then(newest_archive) {
-            Some(a) => say(
-                "check",
-                &format!("archive: slot {} checksum {}", a.slot, a.checksum),
-            ),
+            Some(a) => {
+                say(
+                    "check",
+                    &format!("archive: slot {} checksum {}", a.slot, a.checksum),
+                );
+                match archives_dir
+                    .as_deref()
+                    .and_then(|d| newest_incremental_for(d, a.slot))
+                {
+                    Some(inc) => say(
+                        "check",
+                        &format!(
+                            "incremental: slot {} checksum {} -- the store would end up \
+                             at {}, saving {} slots of replay",
+                            inc.slot,
+                            inc.checksum,
+                            inc.slot,
+                            inc.slot - a.slot
+                        ),
+                    ),
+                    None => say(
+                        "check",
+                        "incremental: none based on that archive; the store would end \
+                         up at the full archive's slot",
+                    ),
+                }
+            }
             None => say("check", "archive: none found"),
         }
         say(
@@ -491,9 +586,45 @@ fn main() -> ExitCode {
             "archive",
             &format!("slot {} checksum {}", archive.slot, archive.checksum),
         );
+
+        // An incremental based on this full archive, if the fetch brought one
+        // down. Its storages cover (archive.slot, incremental.slot], so
+        // loading both leaves the store at the incremental's slot and saves
+        // replaying the difference -- tens of thousands of slots, for a few
+        // hundred MB.
+        //
+        // `target` is whichever archive describes the state the store should
+        // end up holding, and it is the one whose checksum the result is
+        // checked against. Both kinds carry the whole-state accounts lattice
+        // hash at their own slot -- `SnapshotPackage::new` computes it before
+        // it looks at the snapshot kind -- so the pair is verified to exactly
+        // the standard a full archive alone is.
+        let incremental = newest_incremental_for(&archives_dir, archive.slot);
+        if let Some(inc) = &incremental {
+            say(
+                "archive",
+                &format!(
+                    "incremental slot {} checksum {}, covering {} slots above the full \
+                     archive",
+                    inc.slot,
+                    inc.checksum,
+                    inc.slot - archive.slot
+                ),
+            );
+        } else {
+            say(
+                "archive",
+                "no incremental based on this archive; the store will end up at the \
+                 full archive's slot",
+            );
+        }
+        let target = incremental.as_ref().unwrap_or(&archive);
+
         set_phase(&store_path, Phase::Extracting, |st| {
             st.archive_slot = Some(archive.slot);
             st.archive_checksum = Some(archive.checksum.clone());
+            st.incremental_slot = incremental.as_ref().map(|i| i.slot);
+            st.incremental_checksum = incremental.as_ref().map(|i| i.checksum.clone());
         });
 
         // ---- phase 3: extract, unless already extracted ----------------
@@ -501,60 +632,85 @@ fn main() -> ExitCode {
             .parent()
             .unwrap_or(Path::new("."))
             .join("follower-up-extracted");
+        // The incremental goes in its own directory rather than on top of the
+        // full one. Both archives carry a `snapshots/<slot>/` bank manifest
+        // and extracting one over the other would interleave two banks in one
+        // tree; the loader only reads `accounts/`, but a directory that looks
+        // like one snapshot and is two is a trap for everything else that
+        // might look in there -- including a person at an awkward hour.
+        let inc_work = work.with_extension("incremental");
+        // The marker names the whole pair. Extracting a full archive and then
+        // pairing an incremental with it on a later run must re-extract, and a
+        // marker holding only the full's checksum would skip that silently and
+        // bootstrap a store one incremental short of what the state file
+        // claims.
+        let identity = match &incremental {
+            Some(inc) => format!("{}+{}", archive.checksum, inc.checksum),
+            None => archive.checksum.clone(),
+        };
         let marker = work.join(".extracted-ok");
-        if marker.exists() && std::fs::read_to_string(&marker).unwrap_or_default().trim() == archive.checksum {
-            say("extract", "already extracted for this archive, skipping");
+        if marker.exists() && std::fs::read_to_string(&marker).unwrap_or_default().trim() == identity {
+            say("extract", "already extracted for this pair, skipping");
         } else {
-            if work.exists() {
-                say("extract", "clearing a previous, unfinished extraction");
-                if let Err(e) = std::fs::remove_dir_all(&work) {
-                    eprintln!("error: cannot clear {work:?}: {e}");
-                    return ExitCode::FAILURE;
+            for dir in [&work, &inc_work] {
+                if dir.exists() {
+                    say("extract", &format!("clearing a previous extraction at {dir:?}"));
+                    if let Err(e) = std::fs::remove_dir_all(dir) {
+                        eprintln!("error: cannot clear {dir:?}: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
-            if let Err(e) = std::fs::create_dir_all(&work) {
-                eprintln!("error: cannot create {work:?}: {e}");
-                return ExitCode::FAILURE;
-            }
-            say("extract", &format!("{:?} -> {:?}", archive.path, work));
             let t = Instant::now();
-            // nice/ionice so a box that is also running other chains keeps
-            // them responsive. Decompression is single-threaded regardless.
-            //
-            // Both are optional: ionice does not exist on macOS, and a hard
-            // dependency on it turned the whole tool into exit 127 there.
-            // Politeness is not worth failing over.
-            let mut cmd = niced("tar");
-            let status = cmd
-                .arg("--use-compress-program=unzstd")
-                .arg("-xf")
-                .arg(&archive.path)
-                .arg("-C")
-                .arg(&work)
-                .status();
-            match status {
-                Ok(s) if s.success() => {}
-                Ok(s) => {
-                    eprintln!("error: tar exited with {s}");
-                    return ExitCode::FAILURE;
-                }
-                Err(e) => {
-                    eprintln!("error: could not run tar: {e}");
-                    return ExitCode::FAILURE;
-                }
+            let mut jobs: Vec<(&PathBuf, &PathBuf)> = vec![(&archive.path, &work)];
+            if let Some(inc) = &incremental {
+                jobs.push((&inc.path, &inc_work));
             }
-            // Solana's snapshot archives carry restrictive modes, and tar
-            // preserves them, so the extracted append-vecs can be unreadable
-            // even by the user that just wrote them. This only went unnoticed
-            // on the first live run because that ran as root.
-            let _ = std::process::Command::new("chmod")
-                .args(["-R", "u+rwX"])
-                .arg(&work)
-                .status();
+            for (src, dst) in jobs {
+                if let Err(e) = std::fs::create_dir_all(dst) {
+                    eprintln!("error: cannot create {dst:?}: {e}");
+                    return ExitCode::FAILURE;
+                }
+                say("extract", &format!("{src:?} -> {dst:?}"));
+                // nice/ionice so a box that is also running other chains keeps
+                // them responsive. Decompression is single-threaded regardless.
+                //
+                // Both are optional: ionice does not exist on macOS, and a hard
+                // dependency on it turned the whole tool into exit 127 there.
+                // Politeness is not worth failing over.
+                let mut cmd = niced("tar");
+                let status = cmd
+                    .arg("--use-compress-program=unzstd")
+                    .arg("-xf")
+                    .arg(src)
+                    .arg("-C")
+                    .arg(dst)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => {
+                        eprintln!("error: tar exited with {s}");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("error: could not run tar: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                // Solana's snapshot archives carry restrictive modes, and tar
+                // preserves them, so the extracted append-vecs can be unreadable
+                // even by the user that just wrote them. This only went unnoticed
+                // on the first live run because that ran as root.
+                let _ = std::process::Command::new("chmod")
+                    .args(["-R", "u+rwX"])
+                    .arg(dst)
+                    .status();
+            }
 
-            // The marker is written only after tar succeeds, so an interrupted
-            // extraction is never mistaken for a finished one.
-            let _ = std::fs::write(&marker, &archive.checksum);
+            // The marker is written only after every tar succeeds, so an
+            // interrupted extraction is never mistaken for a finished one --
+            // and it names the pair, not just the full archive.
+            let _ = std::fs::write(&marker, &identity);
             say(
                 "extract",
                 &format!("done in {:.0}s", t.elapsed().as_secs_f64()),
@@ -566,6 +722,8 @@ fn main() -> ExitCode {
         set_phase(&store_path, Phase::Bootstrapping, |st| {
             st.archive_slot = Some(archive.slot);
             st.archive_checksum = Some(archive.checksum.clone());
+            st.incremental_slot = incremental.as_ref().map(|i| i.slot);
+            st.incremental_checksum = incremental.as_ref().map(|i| i.checksum.clone());
         });
         let t = Instant::now();
         let mut store = match StateStore::open(
@@ -597,9 +755,13 @@ fn main() -> ExitCode {
         // rather than filling them. See crates/snapshot-reader/src/bucketed.rs.
         let buckets = env_usize("AGAVE_STATE_STORE_BUCKETS", 256);
         let bucket_work = work.with_extension("buckets");
-        let report = snapshot_reader::bucketed::load_bucketed(
+        let mut dirs: Vec<PathBuf> = vec![work.clone()];
+        if incremental.is_some() {
+            dirs.push(inc_work.clone());
+        }
+        let report = snapshot_reader::bucketed::load_bucketed_across(
             &mut store,
-            &work,
+            &dirs,
             &bucket_work,
             buckets,
         )
@@ -643,11 +805,16 @@ fn main() -> ExitCode {
                 got
             ),
         );
-        if got != archive.checksum {
+        if got != target.checksum {
             eprintln!(
-                "error: hash mismatch.\n  the archive says {}\n  the store produced {got}\n\
-                 The store does not hold the state that snapshot describes.",
-                archive.checksum
+                "error: hash mismatch.\n  the {} archive says {}\n  the store produced \
+                 {got}\nThe store does not hold the state that snapshot describes.",
+                if incremental.is_some() {
+                    "incremental"
+                } else {
+                    "full"
+                },
+                target.checksum
             );
             drop(store);
             let _ = std::fs::remove_file(store_path.join("mdbx.dat"));
@@ -657,14 +824,24 @@ fn main() -> ExitCode {
             set_phase(&store_path, Phase::Failed, |st| {
                 st.error = Some(format!(
                     "hash mismatch: archive says {}, store produced {got}",
-                    archive.checksum
+                    target.checksum
                 ));
                 st.store_hash = Some(got.clone());
                 st.archive_checksum = Some(archive.checksum.clone());
+                st.incremental_slot = incremental.as_ref().map(|i| i.slot);
+                st.incremental_checksum = incremental.as_ref().map(|i| i.checksum.clone());
             });
             return ExitCode::FAILURE;
         }
-        say("bootstrap", "hash matches the archive filename");
+        say(
+            "bootstrap",
+            if incremental.is_some() {
+                "hash matches the incremental archive's filename, so the pair composed \
+                 correctly"
+            } else {
+                "hash matches the archive filename"
+            },
+        );
         let space = store.space().ok();
         if let Some(sp) = &space {
             say(
@@ -680,6 +857,8 @@ fn main() -> ExitCode {
         set_phase(&store_path, Phase::Verified, |st| {
             st.archive_slot = Some(archive.slot);
             st.archive_checksum = Some(archive.checksum.clone());
+            st.incremental_slot = incremental.as_ref().map(|i| i.slot);
+            st.incremental_checksum = incremental.as_ref().map(|i| i.checksum.clone());
             st.store_hash = Some(got.clone());
             st.records = Some(report.records as u64);
             st.store_high_water_bytes = space.as_ref().map(|s| s.high_water_bytes);
@@ -937,6 +1116,85 @@ mod tests {
         // no check. Observed on the real box.
         std::fs::create_dir_all(banks.join("tmp-snapshot-archive-UT0ymr")).unwrap();
         assert_eq!(newest_bank_snapshot_slot(Some(&dir)), Some(475287705));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_archive_names_itself() {
+        let full = parse_archive(Path::new("/x/snapshot-475587729-Dmnaozuk.tar.zst"))
+            .expect("a full archive");
+        assert_eq!(full.slot, 475587729);
+        assert_eq!(full.checksum, "Dmnaozuk");
+        assert_eq!(full.base_slot, None, "a full archive has no base");
+
+        let inc = parse_archive(Path::new(
+            "/x/incremental-snapshot-475587729-475630137-3FAWv2Fz.tar.zst",
+        ))
+        .expect("an incremental archive");
+        assert_eq!(
+            inc.slot, 475630137,
+            "the SECOND number is the slot it is as of"
+        );
+        assert_eq!(inc.base_slot, Some(475587729), "the first is its base");
+        assert_eq!(inc.checksum, "3FAWv2Fz");
+
+        for not_one in [
+            "/x/snapshot-475587729.tar.zst",       // no checksum
+            "/x/incremental-snapshot-100-abc.tar.zst", // only one number
+            "/x/snapshot-notaslot-abc.tar.zst",
+            "/x/tmp-snapshot-archive-UT0ymr",
+            "/x/snapshot-100-abc.tar.bz2",
+        ] {
+            assert!(
+                parse_archive(Path::new(not_one)).is_none(),
+                "{not_one} is not an archive this tool can use"
+            );
+        }
+    }
+
+    /// The pairing rule, and the regression that comes with teaching
+    /// `parse_archive` the incremental form: `newest_archive` picks by slot,
+    /// and an incremental's slot is always higher than its base's, so without
+    /// the `base_slot.is_none()` filter the newest "full" archive would be an
+    /// incremental -- and the bootstrap would extract it alone and load a
+    /// fraction of the state, with no full archive underneath it.
+    #[test]
+    fn an_incremental_is_paired_only_with_the_full_it_is_based_on() {
+        let dir = std::env::temp_dir().join(format!("follower-up-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "snapshot-90-fullA.tar.zst",
+            "snapshot-100-fullB.tar.zst",
+            "incremental-snapshot-100-150-incA.tar.zst",
+            "incremental-snapshot-100-160-incB.tar.zst",
+            "incremental-snapshot-90-95-incC.tar.zst",
+        ] {
+            std::fs::write(dir.join(name), b"not really an archive").unwrap();
+        }
+
+        let full = newest_archive(&dir).expect("a full archive");
+        assert_eq!(
+            full.slot, 100,
+            "the newest FULL archive, not the newest archive -- 160 is an incremental"
+        );
+        assert_eq!(full.checksum, "fullB");
+
+        let inc = newest_incremental_for(&dir, 100).expect("an incremental for it");
+        assert_eq!(inc.slot, 160, "the newest incremental based on slot 100");
+        assert_eq!(inc.checksum, "incB");
+
+        assert_eq!(
+            newest_incremental_for(&dir, 90).map(|a| a.slot),
+            Some(95),
+            "the one based on 90 belongs to the other full archive"
+        );
+        assert_eq!(
+            newest_incremental_for(&dir, 120).map(|a| a.slot),
+            None,
+            "an incremental based on no archive here is not a pair"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

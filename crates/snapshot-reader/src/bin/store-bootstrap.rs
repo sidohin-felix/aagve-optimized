@@ -38,6 +38,7 @@ fn human(bytes: u64) -> String {
 
 struct Args {
     snapshot: PathBuf,
+    incremental: Option<PathBuf>,
     store: PathBuf,
     active_accounts: usize,
     record_capacity: usize,
@@ -77,6 +78,15 @@ store-bootstrap --snapshot <dir> --store <dir> [options]
 
   --snapshot <dir>          An EXTRACTED snapshot (containing accounts/), or an
                             accounts/ directory. Not a .tar.zst.
+  --incremental <dir>       An EXTRACTED incremental snapshot based on the one
+                            given to --snapshot. Its storages cover
+                            (base_slot, incremental_slot], so loading both
+                            leaves the store at the incremental's slot and
+                            saves replaying the difference. Pass the
+                            INCREMENTAL archive's checksum to --expect-hash:
+                            both kinds of archive carry the whole-state
+                            accounts lattice hash at their own slot, so it is
+                            the pair that gets verified, not the base.
   --store <dir>             Where the MDBX store lives. Created if absent.
   --active-accounts <n>     RAM tier size. Default 8388608.
   --record-capacity <n>     Record slab size. Default 2x active-accounts.
@@ -112,6 +122,7 @@ store-bootstrap --snapshot <dir> --store <dir> [options]
 
 fn parse() -> Result<Args, String> {
     let mut snapshot = None;
+    let mut incremental = None;
     let mut store = None;
     let mut active_accounts = 8_388_608usize;
     let mut record_capacity = None;
@@ -128,6 +139,7 @@ fn parse() -> Result<Args, String> {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--snapshot" => snapshot = Some(PathBuf::from(value("--snapshot")?)),
+            "--incremental" => incremental = Some(PathBuf::from(value("--incremental")?)),
             "--store" => store = Some(PathBuf::from(value("--store")?)),
             "--active-accounts" => {
                 active_accounts = value("--active-accounts")?
@@ -164,6 +176,7 @@ fn parse() -> Result<Args, String> {
     }
     Ok(Args {
         snapshot: snapshot.ok_or("--snapshot is required")?,
+        incremental,
         store: store.ok_or("--store is required")?,
         record_capacity: record_capacity.unwrap_or(active_accounts.saturating_mul(2)),
         indexed_owners: match indexed_owners {
@@ -217,6 +230,19 @@ fn main() -> ExitCode {
         eprintln!("note: this takes an EXTRACTED snapshot, not a .tar.zst archive.");
         return ExitCode::from(2);
     }
+    if let Some(inc) = &args.incremental
+        && !inc.exists()
+    {
+        eprintln!("error: no such incremental snapshot directory: {inc:?}");
+        eprintln!("note: this takes an EXTRACTED snapshot, not a .tar.zst archive.");
+        return ExitCode::from(2);
+    }
+    // One list, in the order the directories were given. `storage_files_across`
+    // sorts by slot, so the order here only decides which directory a refused
+    // overlap is reported against.
+    let dirs: Vec<PathBuf> = std::iter::once(args.snapshot.clone())
+        .chain(args.incremental.clone())
+        .collect();
     if let Err(e) = std::fs::create_dir_all(&args.store) {
         eprintln!("error: cannot create {:?}: {e}", args.store);
         return ExitCode::from(2);
@@ -268,6 +294,9 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some(inc) = &args.incremental {
+        println!("  with the incremental at {inc:?}");
+    }
     println!(
         "bootstrapping {:?}\n  from {:?}\n  RAM tier {} accounts, slab {}, {} load",
         args.store,
@@ -322,9 +351,9 @@ fn main() -> ExitCode {
             .clone()
             .unwrap_or_else(|| args.store.join("bootstrap-buckets"));
         println!("  bucketing into {:?} across {} buckets", work, args.buckets);
-        snapshot_reader::bucketed::load_bucketed(
+        snapshot_reader::bucketed::load_bucketed_across(
             &mut store,
-            &args.snapshot,
+            &dirs,
             &work,
             args.buckets,
         )
@@ -337,9 +366,9 @@ fn main() -> ExitCode {
             r.load
         })
     } else if args.streaming {
-        loader.load(&mut store, &args.snapshot)
+        loader.load_across(&mut store, &dirs)
     } else {
-        loader.load_sorted_in_memory(&mut store, &args.snapshot)
+        loader.load_sorted_in_memory_across(&mut store, &dirs)
     };
     let report = match report {
         Ok(r) => r,

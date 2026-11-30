@@ -36,7 +36,7 @@
 //! on the key.
 
 use {
-    crate::{LoadReport, SnapshotError, appendvec::AppendVecReader, map_file, storage_files},
+    crate::{LoadReport, SnapshotError, appendvec::AppendVecReader, map_file},
     colored_index::{AccountRecord, Pubkey},
     state_store::StateStore,
     std::{
@@ -147,6 +147,22 @@ pub fn load_bucketed(
     work: impl AsRef<Path>,
     buckets: usize,
 ) -> Result<BucketReport, SnapshotError> {
+    load_bucketed_across(store, &[dir.as_ref().to_path_buf()], work, buckets)
+}
+
+/// As [`load_bucketed`], over several snapshot directories at once.
+///
+/// For a full archive and its incremental. The bucketed path needs no other
+/// change to accept one: pass 2 already sorts each bucket by `(key, slot)` and
+/// keeps the highest slot per pubkey, which is exactly how an incremental is
+/// meant to be applied over its base. The only thing that was single-directory
+/// about it was finding the files.
+pub fn load_bucketed_across(
+    store: &mut StateStore,
+    dirs: &[PathBuf],
+    work: impl AsRef<Path>,
+    buckets: usize,
+) -> Result<BucketReport, SnapshotError> {
     assert!(
         buckets.is_power_of_two() && (2..=65536).contains(&buckets),
         "buckets must be a power of two in 2..=65536"
@@ -157,7 +173,7 @@ pub fn load_bucketed(
         source,
     })?;
 
-    let files = storage_files(dir)?;
+    let files = crate::storage_files_across(dirs)?;
     let mut report = BucketReport::default();
 
     // ---- pass 1: scatter ------------------------------------------------
