@@ -93,6 +93,28 @@ Cost at load time: two 32-byte comparisons per record, and roughly 1.5M extra
 `owner_index` puts out of 1.24 billion records. The APPEND path does not read
 the old record, so the owner-index block adds no reads to it.
 
+That estimate has since been measured rather than reasoned about. After the
+scan ran and persisted what it had learned, the same store reads:
+
+```
+indexed_owners       2 owner(s)
+                     Stake11111111111111111111111111111111111111
+                     Vote111111111111111111111111111111111111111
+owner_index          1363246 entries
+fast path: SATISFIED -- startup answers from metadata
+```
+
+Two things worth having on the record. The owners the running node actually
+asked for are exactly the two `index_owners_of_interest()` names, which
+confirms the list against runtime rather than against the test that pins it.
+And the index it had to build holds 1,363,246 entries -- 0.11% of the
+1,243,832,283 records in the store, so the work the load now does instead is
+0.11% more puts to avoid a full scan.
+
+The scan that built it cost **2,095 s** (34.9 minutes), reported by
+`generate_index` as `supplied by the shadow source in 2095801491us`, with
+258,185 storages skipped.
+
 ## What the tests say, and why they passed
 
 `a_store_bulk_loaded_without_owners_refuses_the_fast_path` and
