@@ -273,6 +273,24 @@ fn newest_archive(dir: &Path) -> Option<Archive> {
     best
 }
 
+/// The slot Agave can rebuild a bank at from the archives in `dir`.
+///
+/// The incremental's slot when the pair is there, the full archive's
+/// otherwise. Not the same as [`newest_archive`]'s slot, and the difference
+/// is load-bearing: after a paired bootstrap the store sits at the
+/// incremental's slot, so a guard comparing the checkpoint against the *full*
+/// archive's slot concludes the store has outrun the only bank this node can
+/// boot -- and refuses every restart. Agave rebuilt that exact slot on the
+/// first start and can do it again.
+fn effective_boot_slot(dir: &Path) -> Option<u64> {
+    let full = newest_archive(dir)?;
+    Some(
+        newest_incremental_for(dir, full.slot)
+            .map(|inc| inc.slot)
+            .unwrap_or(full.slot),
+    )
+}
+
 /// The newest incremental archive built on the full archive at `full_slot`.
 ///
 /// Matching on the base slot is Agave's own rule for whether an incremental
@@ -1032,7 +1050,14 @@ fn main() -> ExitCode {
             .clone()
             .or_else(|| doc.validator.snapshots.as_ref().map(PathBuf::from))
             .map(|d| if d.join("remote").is_dir() { d.join("remote") } else { d });
-        let archive_slot = archives_dir.as_deref().and_then(newest_archive).map(|a| a.slot);
+        // The slot Agave can actually rebuild a bank at, which is the
+        // incremental's when the pair is there -- not the full archive's.
+        // Getting this wrong refuses every restart after a paired bootstrap:
+        // the store sits at the incremental's slot, `newest_archive` returns
+        // the full's by design, and the guard below concludes the store has
+        // outrun the node's only bank when in fact the pair rebuilds exactly
+        // that slot. Agave does it on the first start; it can do it again.
+        let archive_slot = archives_dir.as_deref().and_then(effective_boot_slot);
         // Agave hangs the bank snapshots directory off `--snapshots`, falling
         // back to the ledger. Not off `shadow.snapshot_archives_dir`, which is
         // this flow's own setting for where the *archives* are.
@@ -1199,6 +1224,14 @@ mod tests {
             newest_incremental_for(&dir, 120).map(|a| a.slot),
             None,
             "an incremental based on no archive here is not a pair"
+        );
+
+        // The slot a bank can be rebuilt at is the incremental's, which is
+        // what a restart after a paired bootstrap depends on.
+        assert_eq!(
+            effective_boot_slot(&dir),
+            Some(160),
+            "with a pair, the bank can be rebuilt at the incremental's slot"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
