@@ -118,20 +118,66 @@ make consistent — a clean resident is a cache entry whose value is already in
 MDBX.
 
 So the bound belongs on its own cadence, on the path that grows the set, and not
-inside `flush_through`:
+inside `flush_through`.
+
+One detail decides the shape of it. `put` and `resident` take `&self` -- the
+store uses interior mutability, which is why `store()` can write through a read
+guard -- but `evict` takes `&mut self`, because reclaiming an arena slot has to
+prove no reader holds it and the borrow checker is that proof. `RwLock` is not
+reentrant, so asking for the write lock while still holding the read guard
+deadlocks. The read guard has to be gone first:
 
 ```rust
-// In store(), after the put, and in the serve miss path.
-// A cheap counter, then the same age/evict/compact under the write lock.
-if self.since_evict_check.fetch_add(1, Ordering::Relaxed) >= EVICT_CHECK_EVERY {
-    self.since_evict_check.store(0, Ordering::Relaxed);
-    self.bound_ram_tier();   // age + evict + compact_index, no flush
+/// Bound the resident set. Independent of the settle: `evict` drops clean,
+/// unpinned residents only, and a clean resident is a cache entry whose value
+/// is already in MDBX, so there is nothing to make consistent first.
+fn bound_ram_tier(&self) {
+    // Cheap test under the read lock, so the common case costs a read lock
+    // and a comparison.
+    let over = {
+        let Ok(guard) = self.store.read() else { return };
+        let active = guard.config().active_accounts;
+        active > 0 && guard.resident() > active * 75 / 100
+    };                                    // guard dropped here, before the write
+    if !over {
+        return;
+    }
+    let Ok(mut guard) = self.store.write() else { return };
+    let active = guard.config().active_accounts;
+    let want = guard.resident().saturating_sub(active / 2);
+    guard.age();
+    if guard.evict(want) > 0 {
+        guard.compact_index();
+    }
 }
 ```
 
-`flush_through` then keeps only the flush and `maintain`. The thresholds do not
-change; what changes is that they are tested during the hours when nothing
-settles.
+and the call site in `store()` goes after the guard is out of scope, on a
+counter so the test is not run per account:
+
+```rust
+    if let Err(e) = guard.put(record) {
+        drop(guard);
+        self.lose_track(&format!("put failed at slot {slot}: {e}"));
+        return;
+    }
+    drop(guard);
+    self.stored.fetch_add(1, Ordering::Relaxed);
+    if self.since_evict_check.fetch_add(1, Ordering::Relaxed) >= EVICT_CHECK_EVERY {
+        self.since_evict_check.store(0, Ordering::Relaxed);
+        self.bound_ram_tier();
+    }
+```
+
+`flush_through` then keeps only the flush and `maintain`, and calls
+`bound_ram_tier` itself so a settling node behaves as it does now. The
+thresholds do not change; what changes is that they are tested during the hours
+when nothing settles.
+
+`EVICT_CHECK_EVERY` wants to be large enough that the read lock and comparison
+are noise against the replay -- a mainnet slot writes on the order of 1,200
+accounts, so something like 100,000 tests roughly every eighty slots, which at
+1.14 MB of new residency per slot is ninety megabytes of overshoot at worst.
 
 This is written and not built: the fork checkout this series is applied to is
 not present on either the build box or the validator, so the change cannot be
