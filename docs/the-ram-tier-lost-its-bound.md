@@ -1,0 +1,180 @@
+# The RAM tier lost its bound, and startup replay is where that shows
+
+Nine OOM kills in three and a quarter hours. The node never reached
+`ReplayStage` once.
+
+```
+19:59  20:24  20:49  21:12  21:36  22:00  22:23  22:47  23:15
+```
+
+Every run did the same thing: untar the bank snapshot, generate the index from
+the store in ten seconds, replay the blockstore from 476134701, and die around
+twenty-three minutes in with the kernel's reason in `dmesg`:
+
+```
+Out of memory: Killed process ... (agave-validator) anon-rss:31114380kB
+Out of memory: Killed process ... (agave-validator) anon-rss:32083196kB
+Out of memory: Killed process ... (agave-validator) anon-rss:32582924kB
+Out of memory: Killed process ... (agave-validator) anon-rss:29353340kB
+```
+
+Thirty-two gigabytes of anonymous memory on a box with sixty-two, sharing it
+with an Ethereum node at thirteen and a JVM at eight, and with swap down to
+350 MB of its 47 GB. It is not a leak that runs away; it is a climb that lasts
+exactly as long as the replay and arrives two gigabytes over the line.
+
+## Not the dirty set
+
+The obvious suspect is the dirty set. An authoritative store holds writes in
+RAM until a bank snapshot exists to pair the checkpoint with, so a long replay
+with no snapshot request holds everything. That is deliberate, and `0015` put a
+valve on it: `AGAVE_STATE_STORE_SETTLE_BUDGET`, four million dirty records,
+past which the seam settles anyway and says so in an `error!` line.
+
+The valve never fired. `budget_exhausted=0` in every sample, and the log has no
+such line. Four million dirty records is more than this replay produces.
+
+## The resident set, which nothing bounds
+
+The seam's RAM tier holds two different things and only one of them is dirty.
+`StateStore::get` makes an account resident on a miss — that is the whole point
+of the tier — and a resident record owns its account data on the heap. Replay
+reads far more accounts than it writes, so most of what is resident is *clean*.
+
+Clean residents are bounded by one piece of code:
+
+```rust
+fn flush_through(&self, slot: Slot) {
+    ...
+    if let Err(e) = guard.flush(slot) { ... }
+    // Bound the RAM tier. The thresholds are against `active_accounts`,
+    // which is what the index was sized for; the slab is larger on purpose.
+    let active = guard.config().active_accounts;
+    if active > 0 && guard.resident() > active * 75 / 100 {
+        let want = guard.resident().saturating_sub(active / 2);
+        guard.age();
+        let freed = guard.evict(want);
+        ...
+    }
+    guard.maintain();
+}
+```
+
+The eviction pass lives inside `flush_through`, after the flush. So the bound on
+the resident set is reachable only through the settle.
+
+In the whole 2.2-million-line log, across all nine runs:
+
+```
+$ grep -c "state-store source: flushed" validator.log
+0
+```
+
+`flush_through` has never run on this node. Not once. So `evict` has never run,
+so the resident set has no bound at all, and it grows for every one of the
+28,013 slots between the boot bank and the top of the blockstore. Thirty-two
+gigabytes over 28,013 slots is 1.14 MB per slot, which is about what a mainnet
+slot's worth of newly-touched accounts costs to make resident.
+
+The configured ceiling says what *should* have happened:
+
+```
+AGAVE_STATE_STORE_ACTIVE_ACCOUNTS=8388608     -> evict above 6,291,456 residents
+AGAVE_STATE_STORE_RECORD_CAPACITY=16777216
+```
+
+Six and a quarter million residents is a few gigabytes. The node went to
+thirty-two because the test that would have noticed is downstream of a call
+that does not happen.
+
+## How it got this way
+
+`0015` is the patch. Before it, the write path settled at every slot boundary,
+which is why eviction was put there: a settle happened constantly, so riding on
+it was the same as running often. `0015` removed that, for a good and
+well-evidenced reason — a store that settles ahead of the newest bank snapshot
+cannot be started, and one did reach 475287705 against a bank at 475287653.
+After `0015` the settle happens only when something asks for a fastboot
+snapshot.
+
+Its comment records the belief that made this invisible:
+
+> Holding costs RAM, which the valve bounds, and costs a crash the writes since
+> the last snapshot, which is the same thing a snapshot interval has always cost.
+
+The valve bounds the dirty records. It says nothing about the clean ones, and
+the clean ones are the larger number. The patch moved the settle and took the
+only bound on the resident set with it, and because `settle_through` fires every
+five minutes once `ReplayStage` is up, a running node evicts often enough that
+nothing looked wrong. Startup is the one phase with no snapshot requests at
+all, and it is the phase with the widest read set.
+
+## The fix
+
+Eviction does not need the flush. `StateStore::evict` drops *clean, unpinned*
+residents and reclaims their slots; dirty records are not candidates and are
+left alone. There is no ordering requirement against the settle and nothing to
+make consistent — a clean resident is a cache entry whose value is already in
+MDBX.
+
+So the bound belongs on its own cadence, on the path that grows the set, and not
+inside `flush_through`:
+
+```rust
+// In store(), after the put, and in the serve miss path.
+// A cheap counter, then the same age/evict/compact under the write lock.
+if self.since_evict_check.fetch_add(1, Ordering::Relaxed) >= EVICT_CHECK_EVERY {
+    self.since_evict_check.store(0, Ordering::Relaxed);
+    self.bound_ram_tier();   // age + evict + compact_index, no flush
+}
+```
+
+`flush_through` then keeps only the flush and `maintain`. The thresholds do not
+change; what changes is that they are tested during the hours when nothing
+settles.
+
+This is written and not built: the fork checkout this series is applied to is
+not present on either the build box or the validator, so the change cannot be
+compiled or measured tonight. It is a dozen lines against
+`state-store-source/src/lib.rs` and needs no change to `state-store` itself,
+whose `evict`, `age` and `compact_index` are already public and already safe to
+call without a flush.
+
+## What was done instead, tonight
+
+ZFS ARC was capped at 8 GiB and sitting at 8.05. Dropping it to 2 GiB is
+reversible, costs only cache, and is enough to cover a two-gigabyte miss:
+
+```
+                before        after
+MemAvailable     5 GB         27 GB
+SwapFree       0.35 GB        25 GB
+ARC size       8.05 GB       1.97 GB
+```
+
+**This is a mitigation and it must be undone.** The flush measurement that
+`prefetch_pre_images` exists to improve depends on ARC residency — 96.9% hit
+rate, and the one warm-cache flush that ran at 42.4 us/record against 723.7
+cold. Measuring the prefetch against a 2 GiB ARC would measure the wrong thing.
+Restore it once the node is past startup:
+
+```bash
+echo $((8*1024*1024*1024)) | sudo tee /sys/module/zfs/parameters/zfs_arc_max
+```
+
+## The watcher that hid it for three hours
+
+The watcher counted with `grep -c` over the whole log file. Those counts only
+ever rise, so nine restarts read as one long run making steady progress:
+
+```
+[22:42:22 #61] rs=0 frozen=190183 max=476162714 settles=0 wrote=0 mm=0
+[23:02:55 #70] rs=0 frozen=207280 max=476162714 settles=0 wrote=0 mm=0
+```
+
+`frozen` climbing past two hundred thousand across a 28,013-slot replay is the
+restarts being counted again and again, and `max` frozen solid at 476162714 for
+three hours was the real signal: not "replaying lower forks", which is what it
+was read as, but "every run ends in the same place". A per-run watcher counts
+from the last `Starting validator with` and prints the restart count, so a loop
+cannot look like progress.
