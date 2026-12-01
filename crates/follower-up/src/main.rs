@@ -1110,6 +1110,58 @@ fn main() -> ExitCode {
                  the store from it, or let the node write bank snapshots so a restart \
                  has something to fastboot from."
             );
+            // Recover rather than stop, when the archives to recover from are
+            // right here.
+            //
+            // This condition means the store is unbootable: its checkpoint is
+            // past every bank, and a collapsed view keyed by pubkey cannot be
+            // rolled back to meet one. Nothing is lost by rebuilding it -- the
+            // state it holds is unreachable either way. What refusing costs is
+            // an operator reading an error and typing the rebuild by hand,
+            // which is the difference between a delay and an outage.
+            //
+            // So: drop the store and re-exec. The next pass finds no store,
+            // takes the bootstrap path it already has, and comes up on its own.
+            // It is the same work either way, minus the wait for a human.
+            //
+            // Only when a full archive is actually present. Without one there
+            // is nothing to rebuild from and the refusal below is the honest
+            // answer.
+            let can_rebuild = archives_dir
+                .as_deref()
+                .map(|d| newest_archive(d).is_some())
+                .unwrap_or(false);
+            if can_rebuild {
+                eprintln!(
+                    "warning: the store has moved past every bank this node can boot \
+                     (checkpoint {checkpoint}, newest bank {archive_slot}). Rebuilding it \
+                     from the archive, because the state it holds is unreachable either \
+                     way and the archives are already here. This takes as long as the \
+                     original bootstrap."
+                );
+                set_phase(&store_path, Phase::Failed, |st| {
+                    st.error = Some(format!(
+                        "store at {checkpoint} was ahead of the newest bank at \
+                         {archive_slot}; rebuilding from the archive"
+                    ));
+                });
+                for f in ["mdbx.dat", "mdbx.lck", "follower-up.state"] {
+                    let _ = std::fs::remove_file(store_path.join(f));
+                }
+                say("store", "dropped the unbootable store, re-running to rebuild it");
+                let exe = match std::env::current_exe() {
+                    Ok(e) => e,
+                    Err(e) => {
+                        eprintln!("error: cannot find own path to re-run: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let mut again = std::process::Command::new(exe);
+                again.args(std::env::args_os().skip(1));
+                let err = again.exec();
+                eprintln!("error: could not re-run to rebuild the store: {err}");
+                return ExitCode::FAILURE;
+            }
             set_phase(&store_path, Phase::Failed, |st| {
                 st.error = Some(format!(
                     "store at {checkpoint} is ahead of the newest bank at {archive_slot}"
