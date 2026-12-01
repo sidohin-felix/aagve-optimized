@@ -198,7 +198,34 @@ SwapFree       0.35 GB        25 GB
 ARC size       8.05 GB       1.97 GB
 ```
 
-**This is a mitigation and it must be undone.** The flush measurement that
+That bought real ground: run 9 peaked at 32.7 GB instead of being killed early,
+and got to 27,890 of the 28,013 banks — 123 short of the top of the blockstore,
+killed mid-replay at slot 476162634. Close enough that the second lever was
+worth pulling.
+
+Swap was the binding constraint, not RAM. The box had 49 GB across a 32 GB
+`md0` partition and a 16 GB `/swap` file, and the replay drove `SwapFree` from
+26 GB to 8 before the kill, with throughput collapsing from 27 banks/s to 2–3
+as it thrashed. Root is ext4 with 371 GB free, so:
+
+```bash
+sudo fallocate -l 32G /swap2 && sudo chmod 600 /swap2
+sudo mkswap /swap2 && sudo swapon --priority -1 /swap2
+```
+
+ext4 and not the ZFS pool, on purpose: swap on ZFS deadlocks under memory
+pressure, which is the one condition it would be needed in. That takes swap to
+78 GB with 57 free.
+
+Thrashing through the last stretch is slow and does not matter, because the
+distance is 123 banks. What matters is that **getting past `load_frozen_forks`
+once is self-healing**: `ReplayStage` comes up, the fastboot timer requests a
+snapshot, `settle_through` calls `flush_through`, and the eviction pass finally
+runs. From then on a settle every five minutes keeps the resident set bounded.
+The unbounded climb exists only in the window where nothing asks for a
+snapshot.
+
+**Both of these are mitigations and both must be undone.** The flush measurement that
 `prefetch_pre_images` exists to improve depends on ARC residency — 96.9% hit
 rate, and the one warm-cache flush that ran at 42.4 us/record against 723.7
 cold. Measuring the prefetch against a 2 GiB ARC would measure the wrong thing.
@@ -206,7 +233,14 @@ Restore it once the node is past startup:
 
 ```bash
 echo $((8*1024*1024*1024)) | sudo tee /sys/module/zfs/parameters/zfs_arc_max
+sudo swapoff /swap2 && sudo rm -f /swap2
 ```
+
+Neither is in a config file, so neither survives a reboot — `zfs_arc_max` goes
+back to its 8 GiB module default and `/swap2` is not in `fstab`. That is
+deliberate while they are experiments. If the box is to keep running this node
+before the fix lands, the swapfile should be made permanent rather than left to
+disappear at the next boot, and the ARC cap should not.
 
 ## The watcher that hid it for three hours
 
