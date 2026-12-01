@@ -1,0 +1,124 @@
+From 4568aaee1b420e32311e69adf8b89746f0194df4 Mon Sep 17 00:00:00 2001
+From: felix <felix@local>
+Date: Tue, 1 Dec 2026 04:51:03 +0000
+Subject: [PATCH] ledger-tool: let the state store be tier three, if asked for
+ twice
+
+A live node cannot measure replay throughput. Its rate is whatever turbine
+and repair deliver: 0.371 slots/s measured, with the replay threads idle and
+a single repair thread at 97.6%. Replaying a fixed slot range out of the
+blockstore is the same work with the delivery removed, and it repeats, which
+is what makes a before and after mean anything.
+
+ledger-tool hardcoded shadow_account_source: None, with a good reason in the
+comment -- it is meant to be a second opinion about the state the store
+holds, and an alternative source would make it the store own opinion of
+itself. So the seam is gated on AGAVE_STATE_STORE_LEDGER_TOOL in addition to
+AGAVE_STATE_STORE_PATH, because the path alone lives in the validator
+EnvironmentFile and in any shell that sourced it. Two variables means nobody
+gets the store by inheriting an environment, and the run warns when they do.
+
+NOT BUILDABLE HERE. Adding the dependency changes the dev-bins graph, which
+forces librocksdb-sys to rebuild, and its build script cannot load libclang
+on this box:
+
+    a `libclang` shared library is not loaded on this thread
+
+LIBCLANG_PATH pointing at either /usr/lib/llvm-18/lib or
+/usr/lib/x86_64-linux-gnu did not help; libclang.so.1 dlopens fine from
+python. So dev-bins has not been buildable from scratch here at all -- the
+shipped ledger-tool only built because the rocksdb artifact was cached, and
+this change is what exposed that. Kept on a branch rather than on
+read-cache-clean for exactly the reason 0020 exists.
+---
+ dev-bins/Cargo.toml     |  1 +
+ ledger-tool/Cargo.toml  |  1 +
+ ledger-tool/src/args.rs | 44 ++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/dev-bins/Cargo.toml b/dev-bins/Cargo.toml
+index dd93fd1..d5814db 100644
+--- a/dev-bins/Cargo.toml
++++ b/dev-bins/Cargo.toml
+@@ -70,6 +70,7 @@ serde_json = "1.0.154"
+ signal-hook = "0.4.6"
+ solana-account = "5.4.0"
+ solana-account-decoder = { path = "../account-decoder", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
++agave-state-store-source = { path = "../state-store-source", version = "=5.0.0-alpha.1" }
+ solana-accounts-db = { path = "../accounts-db", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
+ solana-address-lookup-table-interface = "4.0.0"
+ solana-bloom = { path = "../bloom", version = "=5.0.0-alpha.1", features = ["agave-unstable-api"] }
+diff --git a/ledger-tool/Cargo.toml b/ledger-tool/Cargo.toml
+index c786b6e..d08983d 100644
+--- a/ledger-tool/Cargo.toml
++++ b/ledger-tool/Cargo.toml
+@@ -24,6 +24,7 @@ agave-feature-set = { workspace = true }
+ agave-logger = { workspace = true }
+ agave-reserved-account-keys = { workspace = true }
+ agave-snapshots = { workspace = true }
++agave-state-store-source = { workspace = true }
+ chrono = { workspace = true, features = ["default"] }
+ clap = { workspace = true }
+ crossbeam-channel = { workspace = true }
+diff --git a/ledger-tool/src/args.rs b/ledger-tool/src/args.rs
+index 6c6f29a..2396b01 100644
+--- a/ledger-tool/src/args.rs
++++ b/ledger-tool/src/args.rs
+@@ -366,7 +366,15 @@ pub fn get_accounts_db_config(
+         // ledger-tool reads the ledger, not the state store: tier three stays
+         // Agave's own here. An alternative source would be a second opinion
+         // about the very state this tool exists to inspect.
+-        shadow_account_source: None,
++        //
++        // Unless it is asked for twice. `AGAVE_STATE_STORE_LEDGER_TOOL` is
++        // required *in addition* to `AGAVE_STATE_STORE_PATH`, because the path
++        // alone lives in the validator's EnvironmentFile and in any shell that
++        // has sourced it -- so honouring the path by itself would silently turn
++        // the independent check described above into the store's own opinion of
++        // itself. Two variables means nobody gets the store by inheriting an
++        // environment.
++        shadow_account_source: shadow_source_if_asked_for_twice(),
+         bank_hash_details_dir: ledger_tool_ledger_path,
+         shrink_ratio: AccountShrinkThreshold::default(),
+         read_cache_limit_bytes: None,
+@@ -490,3 +498,37 @@ mod tests {
+         );
+     }
+ }
++
++/// The state store as ledger-tool's tier three, if it was asked for explicitly.
++///
++/// `None` unless **both** `AGAVE_STATE_STORE_LEDGER_TOOL` and
++/// `AGAVE_STATE_STORE_PATH` are set, so every existing invocation behaves
++/// exactly as it did.
++///
++/// What this exists for: replaying a fixed range of slots out of the blockstore,
++/// with no network and no repair, against the store a validator would use. A
++/// live node cannot measure replay throughput -- its rate is set by whatever
++/// turbine and repair happen to deliver, measured at 0.371 slots/s while the
++/// replay threads sat idle and one repair thread ran at 97.6%. Replaying from a
++/// populated blockstore is the same work with the delivery removed, and it is
++/// repeatable, which is what makes a before and after mean anything.
++fn shadow_source_if_asked_for_twice()
++-> Option<std::sync::Arc<dyn solana_accounts_db::shadow_account_source::ShadowAccountSource>> {
++    let opted_in = std::env::var("AGAVE_STATE_STORE_LEDGER_TOOL")
++        .map(|v| !v.is_empty() && v != "0")
++        .unwrap_or(false);
++    if !opted_in {
++        return None;
++    }
++    let source = agave_state_store_source::StateStoreSource::from_env()?;
++    // Loudly. A verification result sourced from the store means something
++    // different from one sourced from the ledger, and whoever reads the output
++    // later has to be able to tell which they got.
++    log::warn!(
++        "ledger-tool: tier three is the state store, not Agave's own, because \
++         AGAVE_STATE_STORE_LEDGER_TOOL is set. Account state comes from the store, \
++         so this run is a replay benchmark and not an independent check of it."
++    );
++    Some(std::sync::Arc::new(source)
++        as std::sync::Arc<dyn solana_accounts_db::shadow_account_source::ShadowAccountSource>)
++}
+-- 
+2.43.0
+

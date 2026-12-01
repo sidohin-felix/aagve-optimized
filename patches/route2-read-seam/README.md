@@ -35,6 +35,7 @@ longer than executing the transactions they fed.
 | `0022` | stop copying every served account twice -- 1.85x replay throughput and 54% fewer page faults, measured |
 | `0023` | share the account buffer instead of copying it -- `AccountRecord.data` becomes `Arc<Vec<u8>>`. **12.19 slots/s, 21.9x over control, 2.5x the cluster's 4.87** |
 | `0024` | do not populate Agave's read cache for an authoritative source -- a guard, not a fix: the staleness it prevents is unreachable only because the index is empty |
+| `0025` | let ledger-tool use the store as tier three, gated on a second env var, for offline replay benchmarking. **Not applied and not buildable here:** adding the dependency forces `librocksdb-sys` to rebuild and its build script cannot load libclang on this box, so `dev-bins` has never built from scratch. Kept so the work is not lost with the build host.** |
 
 ## What the node taught the seam
 
