@@ -32,7 +32,7 @@ fn record(n: u8, lamports: u64, data: &[u8]) -> AccountRecord {
         owner: [7u8; 32],
         executable: false,
         rent_epoch: u64::MAX,
-        data: data.to_vec().into_boxed_slice(),
+        data: std::sync::Arc::new(data.to_vec()),
     }
 }
 

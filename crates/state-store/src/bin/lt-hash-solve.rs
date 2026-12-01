@@ -263,7 +263,7 @@ fn main() -> ExitCode {
             owner,
             executable,
             rent_epoch: u64::MAX,
-            data: data.into_boxed_slice(),
+            data: std::sync::Arc::new(data),
             slot: args.slot,
         };
         let new = record_lt_hash(&record);

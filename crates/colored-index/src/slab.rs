@@ -41,7 +41,7 @@ use std::{
     cell::UnsafeCell,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -261,7 +261,19 @@ pub struct AccountRecord {
     pub owner: Pubkey,
     pub executable: bool,
     pub rent_epoch: u64,
-    pub data: Box<[u8]>,
+    /// Shared, so a reader can hand the buffer out without copying it.
+    ///
+    /// Was `Box<[u8]>`. The seam's read path then had to copy it twice --
+    /// once cloning the record out of the RAM tier, once more into the
+    /// `AccountSharedData` Agave wants -- and those two memcpys were the
+    /// dominant cost of replay: 1.94M minor page faults per slot, about
+    /// 7.75 GB of fresh anonymous memory touched per slot, with the kernel's
+    /// page allocation and zeroing underneath them taking 80% of the
+    /// process's CPU while only 8% was in validator code.
+    ///
+    /// `Arc<Vec<u8>>` is the shape `AccountSharedData` holds internally, so a
+    /// served read can share this allocation instead of duplicating it.
+    pub data: Arc<Vec<u8>>,
     /// The slot this account was last written at.
     ///
     /// Carried because Agave's read path returns `(AccountSharedData, Slot)`
@@ -294,7 +306,7 @@ impl AccountRecord {
             owner: [0u8; 32],
             executable: false,
             rent_epoch: u64::MAX,
-            data: Box::new([]),
+            data: std::sync::Arc::new(vec![]),
             slot: 0,
         }
     }

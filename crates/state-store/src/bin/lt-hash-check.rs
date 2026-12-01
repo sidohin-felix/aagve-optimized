@@ -267,7 +267,7 @@ fn main() -> ExitCode {
             executable,
             // Not hashed by the lattice hash, so it cannot affect the result.
             rent_epoch: u64::MAX,
-            data: data.into_boxed_slice(),
+            data: std::sync::Arc::new(data),
             slot: args.slot,
         };
         if let Err(e) = store.put(record) {

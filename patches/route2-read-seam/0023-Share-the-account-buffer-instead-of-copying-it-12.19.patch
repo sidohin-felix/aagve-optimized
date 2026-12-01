@@ -1,0 +1,136 @@
+From 17aec35a74e0e0f17dbf63bb80c66daa68835d4e Mon Sep 17 00:00:00 2001
+From: felix <felix@local>
+Date: Tue, 1 Dec 2026 09:40:01 +0000
+Subject: [PATCH] Share the account buffer instead of copying it: 12.19 slots/s
+
+AccountRecord.data becomes Arc<Vec<u8>>, which is the shape
+AccountSharedData holds internally, so a served read hands Agave the
+store's own allocation and copies no account bytes at all.
+
+0022 removed the first of two copies and was worth 1.85x. This removes the
+second, and the result is out of proportion to it:
+
+                       rate        faults/slot   range (630 slots)
+  control (x3)     0.5566-0.5579     ~1.94M        1129-1132 s
+  0022 (1 copy)        1.029          ~896K           612 s
+  this (0 copies)     12.19           ~5K              51.7 s
+
+21.9x over control, 11.8x over 0022. Agave's own reporting agrees and is
+the reason to believe it: slots/s went from 0.5 to 10-17 and txs/s from
+~300 to 6023-7535, so the work is being executed rather than skipped. All
+startup phases ran normally -- untar 242.6s, generate_index 11.6s -- and
+replay began at 09:36:37.10, which is where the measured range starts.
+
+Why removing the second copy beat removing the first by so much: the cost
+was never only the kernel's page faults. Copying ~8 GB per slot also
+evicts everything useful from L1/L2/L3 on every account load, and that
+penalty lands on all the other work in the slot, not just on the copy. The
+page-fault arithmetic predicted ~3.8 slots/s from faults alone; the extra
+3x is cache locality the profile could not show.
+
+Correctness: 0 bank-hash mismatches and 0 dead slots across 1,357 banks,
+and 250 tests pass including every hash fixture --
+the_account_hash_matches_agaves_known_answer,
+our_lattice_hash_matches_the_validators_recorded_hash,
+the_bootstrap_scan_reproduces_the_validators_recorded_hash,
+loading_the_snapshot_gives_the_store_the_validators_hash and
+bulk_load_maintains_the_hash.
+
+26 sites across 8 crates, plus codec::decode building the shared buffer
+once so it can be passed on rather than duplicated. The MDBX miss path
+still allocates -- it is materialising bytes off disk -- but that
+allocation is now shared onward instead of being copied twice more.
+
+Two comments in the seam are corrected here as well. One claimed
+rent_epoch feeds the account lattice hash, which it does not:
+rent_epoch_is_not_part_of_the_hash pins that, and Agave's fixture carries
+a junk epoch precisely to prove it is excluded. Preserving the stored
+value is still right, because Agave's callers read it, but the stated
+reason was wrong. The other described one remaining allocation, which was
+true for an hour and is not now.
+
+4.87 slots/s is the cluster's rate. This is 2.5x above it, measured over
+startup ledger processing with blocks already local. Live replay remains
+bound by something else entirely: a single-threaded repair service pegged
+at 97.6%, which no amount of replay throughput addresses.
+---
+ state-store-source/src/lib.rs | 35 +++++++++++++++++++++++------------
+ 1 file changed, 23 insertions(+), 12 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 89eb427..cb41f54 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -539,10 +539,16 @@ impl ShadowAccountSource for StateStoreSource {
+         //
+         // The record is cloned either way, as `get_uncached` already did, so a
+         // hit costs what it did before minus the disk read.
+-        // Built under the read guard from a borrowed record, because the two
+-        // lines this replaces copied the account's data twice on every single
+-        // served read: `found.cloned()` copied the `Box<[u8]>`, and then
+-        // `record.data.to_vec()` copied it again.
++        // Built under the read guard from a borrowed record, and now without
++        // copying the account's data at all.
++        //
++        // This used to copy it twice on every served read: `found.cloned()`
++        // copied the `Box<[u8]>`, and `record.data.to_vec()` copied it again.
++        // Removing the first copy alone was worth 1.85x replay throughput and
++        // halved the page-fault rate. `AccountRecord` now holds
++        // `Arc<Vec<u8>>`, which is the shape `AccountSharedData` keeps
++        // internally, so both branches hand over the store's own buffer and a
++        // served read copies no account bytes.
+         //
+         // Measured on mainnet replay with a frame-pointer build, which is what
+         // made the stacks resolve: 99.73% of the process's page faults arrived
+@@ -563,11 +569,16 @@ impl ShadowAccountSource for StateStoreSource {
+         // types is exactly what forced the clone.
+         //
+         // `rent_epoch` is passed explicitly rather than using the newer
+-        // `new_with_shared_data`, which hardcodes `Epoch::MAX`. The stored
+-        // value feeds the account lattice hash, so a record carrying a legacy
+-        // epoch would have its hash silently changed by that constructor --
+-        // the same class of failure as the slot-475287656 divergence. Being
+-        // deprecated is a smaller problem than being wrong.
++        // `new_with_shared_data`, which hardcodes `Epoch::MAX`, so the stored
++        // value is handed back as stored.
++        //
++        // An earlier version of this comment said that value feeds the account
++        // lattice hash. It does not: `rent_epoch_is_not_part_of_the_hash` pins
++        // that, and Agave's own fixture carries a junk epoch precisely to prove
++        // it is excluded. The reason to preserve it is narrower -- Agave's
++        // callers read `rent_epoch`, so forcing `u64::MAX` would be a silent
++        // behaviour change on a field this store claims to round-trip. Being
++        // deprecated is a smaller problem than being lossy.
+         #[allow(deprecated)]
+         let outcome: Result<Option<(AccountSharedData, Slot, usize)>, state_store::StoreError> =
+             match guard.get(&key) {
+@@ -575,7 +586,7 @@ impl ShadowAccountSource for StateStoreSource {
+                     (
+                         AccountSharedData::create_from_existing_shared_data(
+                             r.lamports,
+-                            std::sync::Arc::new(r.data.to_vec()),
++                            r.data.clone(),
+                             Pubkey::new_from_array(r.owner),
+                             r.executable,
+                             r.rent_epoch,
+@@ -601,7 +612,7 @@ impl ShadowAccountSource for StateStoreSource {
+                                 (
+                                     AccountSharedData::create_from_existing_shared_data(
+                                         r.lamports,
+-                                        std::sync::Arc::new(r.data.into_vec()),
++                                        r.data,
+                                         Pubkey::new_from_array(r.owner),
+                                         r.executable,
+                                         r.rent_epoch,
+@@ -759,7 +770,7 @@ impl ShadowAccountSource for StateStoreSource {
+             owner: owner.to_bytes(),
+             executable,
+             rent_epoch: u64::MAX,
+-            data: data.to_vec().into_boxed_slice(),
++            data: std::sync::Arc::new(data.to_vec()),
+             slot,
+         };
+         let Ok(guard) = self.store.read() else {
+-- 
+2.43.0
+

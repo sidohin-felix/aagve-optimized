@@ -79,7 +79,7 @@ fn record(n: u64) -> AccountRecord {
         owner: [0x11; 32],
         executable: false,
         rent_epoch: u64::MAX,
-        data: vec![(n & 0xff) as u8; len].into_boxed_slice(),
+        data: std::sync::Arc::new(vec![(n & 0xff) as u8; len]),
     }
 }
 

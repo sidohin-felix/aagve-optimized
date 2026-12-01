@@ -119,7 +119,7 @@ fn read_record(src: &mut impl Read) -> std::io::Result<Option<AccountRecord>> {
         owner,
         executable,
         rent_epoch,
-        data: data.into_boxed_slice(),
+        data: std::sync::Arc::new(data),
         slot,
     }))
 }
@@ -318,7 +318,7 @@ mod tests {
             owner: [9u8; 32],
             executable: true,
             rent_epoch: u64::MAX,
-            data: vec![1, 2, 3, 4, 5].into_boxed_slice(),
+            data: std::sync::Arc::new(vec![1, 2, 3, 4, 5]),
             slot: 12_345,
         };
         let mut buf = Vec::new();

@@ -273,7 +273,7 @@ fn reclaim_drops_the_records_it_frees() {
     let mut slots = Vec::new();
     for n in 0..10u64 {
         let mut rec = AccountRecord::empty(key(n), n);
-        rec.data = vec![0xABu8; 4096].into_boxed_slice();
+        rec.data = std::sync::Arc::new(vec![0xABu8; 4096]);
         slots.push(slab.insert(rec).unwrap());
     }
     assert_eq!(slab.len(), 10);

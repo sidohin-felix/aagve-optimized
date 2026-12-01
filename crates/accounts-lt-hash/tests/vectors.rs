@@ -55,7 +55,7 @@ fn the_account_hash_matches_agaves_known_answer() {
         // The value Agave's fixture uses, present precisely to prove it is
         // not hashed.
         rent_epoch: 0x41_42_43_44_45_46_47_48,
-        data: Box::new(data),
+        data: std::sync::Arc::new(data.to_vec()),
     };
     assert_eq!(record_lt_hash(&record).checksum().0, expected);
 }
@@ -70,7 +70,7 @@ fn rent_epoch_is_not_part_of_the_hash() {
         owner: bytes_from(0x49),
         executable: false,
         rent_epoch: 0,
-        data: Box::new([1, 2, 3]),
+        data: std::sync::Arc::new(vec![1, 2, 3]),
     };
     let other = AccountRecord {
         rent_epoch: u64::MAX,
@@ -90,7 +90,7 @@ fn every_hashed_field_changes_the_hash() {
         owner: bytes_from(0x49),
         executable: false,
         rent_epoch: u64::MAX,
-        data: Box::new([1, 2, 3]),
+        data: std::sync::Arc::new(vec![1, 2, 3]),
     };
     let h = record_lt_hash(&base);
 
@@ -111,7 +111,7 @@ fn every_hashed_field_changes_the_hash() {
     assert_ne!(record_lt_hash(&exec_changed), h, "executable");
 
     let mut data_changed = base.clone();
-    data_changed.data = Box::new([1, 2, 4]);
+    data_changed.data = std::sync::Arc::new(vec![1, 2, 4]);
     assert_ne!(record_lt_hash(&data_changed), h, "data");
 }
 
@@ -126,13 +126,13 @@ fn a_zero_lamport_account_hashes_to_the_identity() {
         owner: bytes_from(0x49),
         executable: false,
         rent_epoch: u64::MAX,
-        data: Box::new([9, 9, 9]),
+        data: std::sync::Arc::new(vec![9, 9, 9]),
     };
     assert_eq!(record_lt_hash(&dead), LtHash::identity());
 
     // Even with different contents, since the contents are never hashed.
     let dead2 = AccountRecord {
-        data: Box::new([]),
+        data: std::sync::Arc::new(vec![]),
         key: bytes_from(0x01),
         ..dead.clone()
     };
@@ -156,7 +156,7 @@ fn the_total_is_order_independent_and_invertible() {
             owner: bytes_from(0x49),
             executable: i % 7 == 0,
             rent_epoch: u64::MAX,
-            data: vec![i as u8; (i % 13) as usize].into_boxed_slice(),
+            data: std::sync::Arc::new(vec![i as u8; (i % 13) as usize]),
         })
         .collect();
 

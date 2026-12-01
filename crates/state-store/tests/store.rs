@@ -18,7 +18,7 @@ fn key(n: u64) -> Pubkey {
 
 fn record(n: u64, lamports: u64) -> AccountRecord {
     let mut r = AccountRecord::empty(key(n), lamports);
-    r.data = vec![(n & 0xff) as u8; 64].into_boxed_slice();
+    r.data = std::sync::Arc::new(vec![(n & 0xff) as u8; 64]);
     r
 }
 
@@ -1179,7 +1179,7 @@ fn deleting_and_rewriting_reuses_pages_instead_of_growing_the_file() {
     let payload = 2_000usize;
     for n in 0..400u64 {
         let mut r = record(n, 1_000 + n);
-        r.data = vec![(n & 0xff) as u8; payload].into_boxed_slice();
+        r.data = std::sync::Arc::new(vec![(n & 0xff) as u8; payload]);
         store.put(r).unwrap();
     }
     store.flush(1).unwrap();
@@ -1203,7 +1203,7 @@ fn deleting_and_rewriting_reuses_pages_instead_of_growing_the_file() {
     // reused, the high-water mark should barely move.
     for n in 1_000..1_400u64 {
         let mut r = record(n, 500 + n);
-        r.data = vec![(n & 0xff) as u8; payload].into_boxed_slice();
+        r.data = std::sync::Arc::new(vec![(n & 0xff) as u8; payload]);
         store.put(r).unwrap();
     }
     store.flush(3).unwrap();
@@ -1471,7 +1471,7 @@ fn a_store_bulk_loaded_without_owners_refuses_the_fast_path() {
             owner,
             executable: false,
             rent_epoch: u64::MAX,
-            data: Box::new([]),
+            data: std::sync::Arc::new(vec![]),
             slot: 10,
         });
         store.bulk_load(10, records).unwrap();
@@ -1520,7 +1520,7 @@ fn a_store_bulk_loaded_with_owners_claims_coverage() {
             owner,
             executable: false,
             rent_epoch: u64::MAX,
-            data: Box::new([]),
+            data: std::sync::Arc::new(vec![]),
             slot: 11,
         });
         store.bulk_load(11, records).unwrap();
@@ -1583,7 +1583,7 @@ fn the_canonical_owner_list_is_the_stake_and_vote_programs() {
             owner: if i % 2 == 0 { stake } else { vote },
             executable: false,
             rent_epoch: u64::MAX,
-            data: Box::new([]),
+            data: std::sync::Arc::new(vec![]),
             slot: 12,
         });
         store.bulk_load(12, records).unwrap();

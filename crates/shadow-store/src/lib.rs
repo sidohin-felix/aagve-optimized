@@ -105,7 +105,7 @@ fn to_record(
         owner,
         executable,
         rent_epoch,
-        data: data.to_vec().into_boxed_slice(),
+        data: std::sync::Arc::new(data.to_vec()),
         slot,
     })
 }

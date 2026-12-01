@@ -55,7 +55,9 @@ pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
     let executable = bytes[41] != 0;
     let rent_epoch = u64::from_le_bytes(bytes[42..50].try_into().expect("8 bytes"));
     let slot = u64::from_le_bytes(bytes[50..58].try_into().expect("8 bytes"));
-    let data = bytes[FIXED_LEN..].to_vec().into_boxed_slice();
+    // One allocation, shared from here on: this is the buffer a served read
+    // hands to Agave, so copying it again would be copying it twice.
+    let data = std::sync::Arc::new(bytes[FIXED_LEN..].to_vec());
     Ok(AccountRecord {
         key,
         lamports,
@@ -83,7 +85,7 @@ mod tests {
         rec.owner = key(9);
         rec.executable = true;
         rec.rent_epoch = 1234;
-        rec.data = vec![1, 2, 3, 4, 5].into_boxed_slice();
+        rec.data = std::sync::Arc::new(vec![1, 2, 3, 4, 5]);
 
         let mut buf = Vec::new();
         encode(&rec, &mut buf);
@@ -106,7 +108,7 @@ mod tests {
     fn a_large_account_round_trips() {
         // Program accounts run to 10 MB and go to MDBX overflow pages.
         let mut rec = AccountRecord::empty(key(2), 0);
-        rec.data = vec![0xAB; 1 << 20].into_boxed_slice();
+        rec.data = std::sync::Arc::new(vec![0xAB; 1 << 20]);
         let mut buf = Vec::new();
         encode(&rec, &mut buf);
         let back = decode(rec.key, &buf).unwrap();

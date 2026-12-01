@@ -94,7 +94,7 @@ impl StoredAccount<'_> {
             owner: self.owner,
             executable: self.executable,
             rent_epoch: self.rent_epoch,
-            data: self.data.to_vec().into_boxed_slice(),
+            data: std::sync::Arc::new(self.data.to_vec()),
         }
     }
 

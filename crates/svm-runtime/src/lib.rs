@@ -108,7 +108,7 @@ pub fn from_shared_data(key: &Pubkey, account: &AccountSharedData, slot: u64) ->
         owner: account.owner().to_bytes(),
         executable: account.executable(),
         rent_epoch: account.rent_epoch(),
-        data: account.data().to_vec().into_boxed_slice(),
+        data: std::sync::Arc::new(account.data().to_vec()),
     }
 }
 
