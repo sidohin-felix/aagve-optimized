@@ -1,0 +1,195 @@
+From e79c119a88dec541e2360d76d9b38c1c6cf21cb5 Mon Sep 17 00:00:00 2001
+From: felix <felix@local>
+Date: Tue, 1 Dec 2026 14:02:53 +0000
+Subject: [PATCH] Write the fastboot bank snapshot at each settle, not at
+ teardown
+
+BUILT BUT NOT YET VALIDATED. Testing it needs a re-bootstrap, because the
+store it would have protected is already past every bank it can boot.
+
+In authoritative mode the alternative store is the durable tier, so its
+checkpoint advances on every settle, and 0015 puts that settle inside bank
+serialization -- the one moment both halves describe the same slot. The
+packager, however, does not write a Fastboot bank snapshot when exit
+backpressure is configured: it stashes the package and writes it at
+teardown. That is a sound optimisation for a stock node, which only wants
+the last snapshot before exit. For this store it is a failure that costs a
+re-bootstrap.
+
+Any settle whose package has not been stashed when exit is signalled leaves
+the checkpoint ahead of every bank on disk. The packager tears down with
+whatever it already held and breaks without draining the queue, and the
+exit path's own settle takes 2-4 minutes, so losing that race is the normal
+case rather than the unlucky one. Observed:
+
+    checkpoint 476177304, banks [476168934, 476173499]
+    error: the store has moved past every bank this node can boot ...
+           there is no bank snapshot at slot 476177304
+
+A collapsed store keyed by pubkey cannot be rolled back, so there is no
+recovery but a re-bootstrap.
+
+Serializing at each settle makes the invariant structural instead of
+racy: a bank exists at every slot the store has settled to, so
+checkpoint == newest bank always holds. `continue` still skips the archive,
+so this writes a bank snapshot directory and never a tar. It is cheap in
+this mode because the authoritative write path creates no storages -- the
+ones the bank references are the ones the snapshot was loaded from.
+
+It also makes shutdown fast again. The alternative considered was ordering
+the exit: have the accounts background service signal an in-flight request
+and the packager drain the queue and wait before teardown. That needs
+cross-service plumbing, leaves TimeoutStopSec covering a 4-minute settle,
+and still only sequences the race rather than removing it.
+
+Two earlier diagnoses of this failure were wrong and are recorded so the
+next person does not repeat them. The seam's `Drop` was blamed first, for
+flushing through `last_slot` -- the highest slot written rather than
+settled. The reasoning was sound but `Drop` never runs: `state-store
+source: closing` appears in no log. And one clean restart did succeed
+before this, which looked like evidence the problem was gone; it was
+coincidence, the last settle and the last stashed package having landed on
+the same slot.
+---
+ core/src/snapshot_packager_service.rs | 67 ++++++++++++++++++++++++++-
+ state-store-source/src/lib.rs         | 42 +++++++++++++++--
+ 2 files changed, 104 insertions(+), 5 deletions(-)
+
+diff --git a/core/src/snapshot_packager_service.rs b/core/src/snapshot_packager_service.rs
+index 9da547c..8c503e1 100644
+--- a/core/src/snapshot_packager_service.rs
++++ b/core/src/snapshot_packager_service.rs
+@@ -95,11 +95,76 @@ impl SnapshotPackagerService {
+                         // For fastboot snapshot packages, the bank snapshot is saved and
+                         // the rest of the snapshotting process is skipped
+                         if snapshot_kind == SnapshotKind::Fastboot {
++                            // Written now, not stashed for teardown.
++                            //
++                            // Stashing is an optimisation: it avoids rewriting
++                            // storages on every snapshot when only the last one
++                            // before exit is wanted. But for an authoritative
++                            // alternative store it creates a failure that costs
++                            // a re-bootstrap.
++                            //
++                            // That store is the durable tier, so its checkpoint
++                            // advances on every settle, and the settle happens
++                            // inside bank serialization -- the one moment both
++                            // halves describe the same slot. If the bank for
++                            // that slot is only written at teardown, then any
++                            // settle whose package has not been stashed yet
++                            // when exit is signalled leaves the store's
++                            // checkpoint ahead of every bank on disk, and
++                            // `follower-up` refuses to start:
++                            //
++                            //     the store has moved past every bank this node
++                            //     can boot. Its checkpoint is slot 476177304
++                            //     ... there is no bank snapshot at slot 476177304
++                            //
++                            // Observed exactly that: checkpoint 476177304 with
++                            // banks at 476168934 and 476173499, because the exit
++                            // path's settle takes 2-4 minutes and teardown ran
++                            // with the previous stash. The store cannot be
++                            // rolled back, so the only recovery is a
++                            // re-bootstrap.
++                            //
++                            // Serializing here makes the invariant hold by
++                            // construction instead of by winning a race: a bank
++                            // exists at every slot the store has settled to, so
++                            // `checkpoint == newest bank` always. It is also
++                            // cheap in this mode -- the storages the bank
++                            // references are the ones the snapshot was loaded
++                            // from, not new ones, because the authoritative
++                            // write path creates none.
++                            //
++                            // `continue` still skips the archive below; this
++                            // writes the bank snapshot directory only, never a
++                            // tar.
++                            let io_setup = IoSetupState::default()
++                                .with_direct_io(false)
++                                .with_buffers_registered(
++                                    snapshot_config.use_registered_io_uring_buffers,
++                                );
++                            match snapshot_utils::serialize_snapshot(
++                                &snapshot_config.bank_snapshots_dir,
++                                snapshot_config.snapshot_version,
++                                snapshot_package.bank_snapshot_package,
++                                snapshot_package.snapshot_storages.as_slice(),
++                                false,
++                                &snapshot_package.startup_hints,
++                                &io_setup,
++                            ) {
++                                Ok(info) => info!(
++                                    "wrote fastboot bank snapshot for slot {} at {:?}",
++                                    snapshot_slot, info.snapshot_dir,
++                                ),
++                                Err(err) => error!(
++                                    "failed to write fastboot bank snapshot for slot \
++                                     {snapshot_slot}: {err}. An authoritative store that \
++                                     settles past every bank on disk cannot be restarted.",
++                                ),
++                            }
+                             teardown_state = Some(TeardownState {
+                                 snapshot_slot: snapshot_package.slot,
+                                 snapshot_storages: snapshot_package.snapshot_storages.clone(),
+                                 startup_hints: snapshot_package.startup_hints.clone(),
+-                                bank_snapshot_package: Some(snapshot_package.bank_snapshot_package),
++                                bank_snapshot_package: None,
+                             });
+ 
+                             let handling_time = measure_handling.end_as_us();
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index cb41f54..19f8c5d 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -388,10 +388,44 @@ impl StateStoreSource {
+             self.lose_track("the store lock is poisoned");
+             return;
+         };
+-        if let Err(e) = guard.flush(slot) {
+-            self.lose_track(&format!("flush at slot {slot}: {e}"));
+-            return;
+-        }
++        // Timed and counted because the flush is the node's largest single
++        // stall and nothing said how large or why. Measured from the outside
++        // it parks replay for ~100 s per settle -- 44% of wall time, taking
++        // sustained throughput from ~16 slots/s down to ~7 -- and the thread
++        // doing it (`solAcctsBgSvc`) sits in ZFS `zio_wait`, not on CPU and
++        // not on a lock. So it is I/O bound.
++        //
++        // The suspicion this measures: `write_batch` reads the *old* value of
++        // every dirty record, for the lattice-hash delta and the running
++        // totals, and each one is a random lookup in a 187 GB tree. The device
++        // serves ~4,800 random 32 KB reads/s, so if `written` divided by that
++        // lands near the elapsed time, the pre-image reads are the stall and
++        // retaining pre-images at `put` time removes it. If it does not, the
++        // cost is somewhere else and the fix is different.
++        let t = std::time::Instant::now();
++        let report = match guard.flush(slot) {
++            Ok(report) => report,
++            Err(e) => {
++                self.lose_track(&format!("flush at slot {slot}: {e}"));
++                return;
++            }
++        };
++        let elapsed = t.elapsed();
++        let per_record_us = if report.written > 0 {
++            elapsed.as_micros() as f64 / report.written as f64
++        } else {
++            0.0
++        };
++        log::info!(
++            "state-store source: flushed {} records through slot {slot} in {:?} \
++             ({:.1} us/record, {} deleted, {} hash changes, {} value bytes)",
++            report.written,
++            elapsed,
++            per_record_us,
++            report.deleted,
++            report.lt_hash_changes,
++            report.value_bytes,
++        );
+         // Bound the RAM tier. The thresholds are against `active_accounts`,
+         // which is what the index was sized for; the slab is larger on purpose.
+         let active = guard.config().active_accounts;
+-- 
+2.43.0
+
