@@ -1,0 +1,108 @@
+From 3380207742fbc2e1358229debe5750ea054038c1 Mon Sep 17 00:00:00 2001
+From: felix <felix@local>
+Date: Tue, 1 Dec 2026 10:08:26 +0000
+Subject: [PATCH] accounts-db: do not populate the read cache for an
+ authoritative source
+
+A guard, not a bug fix. The thing it prevents cannot currently happen, and
+the reason it cannot is three functions away from the code that relies on
+it.
+
+Tier two is checked before tier three and its lookup asks only
+`ancestors.is_ancestor(slot)`, never whether a newer version exists. What
+makes a hit trustworthy is invalidation on write -- and
+store_accounts_for_flush returns early in authoritative mode, past the
+flush_read_cache block that drops superseded entries. An entry here would
+therefore never be invalidated: the write goes to the alternative store,
+the write cache entry is dropped on flush, and a later read would be
+answered from the stale tier-two copy without the store being consulted at
+all. It would present as a diverged bank hash with no obvious cause, which
+is the most expensive failure class this seam has produced.
+
+It cannot happen because store_in_read_cache_if_newest needs an index entry
+to exist, and authoritative mode leaves the index empty -- which is where
+the memory saving comes from. Measured on a live replay rather than
+inferred:
+
+    accounts_index:            count=0  count_in_mem=0
+    read_only_accounts_cache:  entries=0  hits=0  misses=32547
+    num_loaded_from_read_cache=0   num_loaded_from_index_storage=0
+
+Zero entries, zero hits, every read answered by the store. So the call is a
+no-op and skipping it is free: 0.5579 slots/s against a 0.5569 control,
+inside a 0.2% three-run spread.
+
+The condition is is_authoritative(), not is_serving(). In observe or serve
+mode Agave's own tier three is still live, the index is populated, and the
+flush path does invalidate -- so the cache is legitimately useful there and
+is left alone.
+
+Worth guarding because the safety is emergent: it is a property of a
+different subsystem, and nothing at any of the three sites involved says
+"only while the index is empty". Anything that later put entries in the
+index under authoritative mode -- a partial index for some owners, an
+optimisation, a diagnostic -- would start the cache filling while the
+invalidation stayed bypassed. This makes the invariant hold by
+construction, at the cost of a branch that is already false.
+
+An earlier note in this investigation called this patch a latent
+correctness fix and raised the possibility that the deployed binary was
+serving stale accounts. That was wrong, and wrong in the direction that
+causes unnecessary alarm. See docs/the-read-cache-is-safe-by-accident.md.
+
+10 shadow-related tests pass across solana-accounts-db and
+agave-state-store-source.
+---
+ accounts-db/src/accounts_db.rs | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 1da886e..720ad2c 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -2746,9 +2746,42 @@ impl AccountsDb {
+                     load_filter(account.lamports(), account.owner(), account.data().len())
+                 })
+             });
++            // Not when the source is authoritative, because then this cache
++            // has no way to stay correct.
++            //
++            // Tier two is checked before tier three and its lookup asks only
++            // `ancestors.is_ancestor(slot)` -- never whether a newer version
++            // exists. What makes a hit trustworthy is invalidation on write,
++            // and `store_accounts_for_flush` returns early in authoritative
++            // mode, past the `flush_read_cache` block that drops superseded
++            // entries. So an entry here would never be invalidated: the write
++            // goes to the alternative store, the write cache entry is dropped
++            // on flush, and a later read would be answered from this stale
++            // copy without the store ever being consulted. It would surface as
++            // a diverged bank hash with no obvious cause.
++            //
++            // That cannot happen today, and the reason is not local to this
++            // code: `store_in_read_cache_if_newest` needs an index entry to
++            // exist, and authoritative mode leaves the index empty, which is
++            // where the memory saving comes from. Measured on a live replay --
++            // accounts_index count=0, read_only_accounts_cache entries=0,
++            // hits=0, misses=32547, num_loaded_from_read_cache=0 -- so the
++            // call below is a no-op and skipping it costs nothing: 0.5579
++            // slots/s against a 0.5569 control, inside a 0.2% three-run
++            // spread.
++            //
++            // It is a guard rather than a fix. The safety above is a property
++            // of a different subsystem, and nothing at any of the three sites
++            // involved says "only while the index is empty". Anything that
++            // later put entries in the index under authoritative mode -- a
++            // partial index for some owners, an optimisation, a diagnostic --
++            // would start this cache filling while the invalidation stayed
++            // bypassed. Enforcing it here costs a branch that is already
++            // false.
+             if let Some((account, slot)) = served.as_ref()
+                 && populate_read_cache == PopulateReadCache::True
+                 && !account.is_zero_lamport()
++                && !shadow.is_authoritative()
+             {
+                 self.store_in_read_cache_if_newest(pubkey, *slot, account);
+             }
+-- 
+2.43.0
+
