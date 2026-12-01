@@ -298,6 +298,35 @@ Three pieces, all in the fork:
 The crate takes this repo by relative path, assuming it sits beside the Agave
 checkout. Adjust it for your layout.
 
+### The fork checkout is not in this repo, and its base is not recorded
+
+Worth stating plainly, because it is a gap rather than a decision. These
+patches are the only copy of the fork's changes that this repository holds.
+The checkout they were produced from — `~/agave` on the build box, with
+`~/shadow-run` rsynced beside it, per `dist/assemble-bundle.sh` — is on
+neither the build box nor the validator any more, and nothing here records
+which upstream Agave commit the series applies on top of.
+
+What is recorded, and is what a reconstruction has to go on:
+
+| identifier | where | what it is |
+| --- | --- | --- |
+| `6633248` | `dist/DEPLOYED.blockchain3.txt` | fork commit for the `0005`–`0015` set |
+| `9ebce40` | `dist/MANIFEST.follower-lowmem-20261129-auth.txt` | fork commit at `0009` |
+| `src:e79c119a` | the running binary's own version line | fork commit of the deployed build |
+| `5.0.0-alpha.1` | same | upstream version the fork tracks |
+
+All four name the *fork*, not upstream, so none of them resolves without the
+fork repository. Reconstituting the tree therefore means cloning Agave at a
+`5.0.0-alpha.1` commit and applying `0005`–`0027` until they land, rather than
+checking out a recorded base.
+
+Until that is done, anything in the series can be read and reasoned about but
+not compiled, which is why
+`docs/the-ram-tier-lost-its-bound.md` carries a fix as code and not as a
+patch file: an untested `0028` in a series whose every other entry was built
+and measured would misrepresent what this directory is.
+
 ## Both halves
 
 **The write half** hooks `write_accounts_to_storage`, the single funnel through
