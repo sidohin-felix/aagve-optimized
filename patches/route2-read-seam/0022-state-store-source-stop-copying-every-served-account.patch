@@ -1,0 +1,246 @@
+From 0c578467139b69f32640489d712174595dcee931 Mon Sep 17 00:00:00 2001
+From: felix <felix@local>
+Date: Tue, 1 Dec 2026 09:12:26 +0000
+Subject: [PATCH] state-store-source: stop copying every served account twice
+
+Replay was spending 80% of its CPU in the kernel and 8% in validator code,
+and the reason was two memcpys per account read.
+
+serve() cloned the record out of the RAM tier (copying its Box<[u8]>) and
+then copied the data a second time into an Account. Agave never pays this:
+AccountSharedData holds its data in an Arc, so Agave passes accounts around
+as refcount bumps and its read cache hands out clones for free.
+
+The clone came from get_uncached, which has to return an owned record, and
+the comment that justified it asked only whether it was a regression -- it
+was not -- rather than whether it was the dominant cost. It was the dominant
+cost. The two branches are now spelled out separately, because get borrows
+and get_uncached owns, and unifying their types is exactly what forced the
+clone. The owned branch moves its buffer into the Arc, since
+Box<[u8]>::into_vec reuses the allocation.
+
+Found with a frame-pointer build, which is what made the stacks resolve:
+99.73% of the process's page faults arrived through
+load_transaction_accounts -> AccountLoader -> AccountsDb::do_load -> memcpy.
+The cost was not the copying but the kernel handing out and zeroing the pages
+underneath it -- clear_page_erms <- get_page_from_freelist <- __alloc_pages
+-- while memcpy itself was ~4% of cycles.
+
+Measured over the same 630 slots, same store rolled back to the same ZFS
+snapshot, one variable:
+
+                     rate          faults/slot   range
+  control (x3)   0.5566-0.5579       ~1.94M      1129-1132 s
+  this change        1.029            ~896K         612 s
+
+1.85x throughput and 54% fewer faults, with both halves moving together.
+Flat on a warm window too: slots 475888500-475890000 ran at 1.0197 slots/s.
+0 bank-hash mismatches and 0 dead slots across 3,354 banks.
+
+rent_epoch is passed explicitly through the deprecated
+create_from_existing_shared_data rather than using new_with_shared_data,
+which hardcodes Epoch::MAX. The stored value feeds the account lattice hash,
+so that constructor would silently change the hash of any record carrying a
+legacy epoch -- the slot-475287656 failure class. Being deprecated is a
+smaller problem than being wrong.
+
+The second copy is still there: Arc::new(r.data.to_vec()). Removing it needs
+AccountRecord.data to become Arc<Vec<u8>>, which reaches across
+colored-index, the codec, bulk_load and snapshot-reader.
+---
+ state-store-source/src/lib.rs | 129 +++++++++++++++++++++++++---------
+ 1 file changed, 97 insertions(+), 32 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 2eb5d76..89eb427 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -33,7 +33,7 @@
+ 
+ use {
+     shadow_store::{LoadedAccount, Pending, ReadVerifier},
+-    solana_account::{Account, AccountSharedData, ReadableAccount},
++    solana_account::{AccountSharedData, ReadableAccount},
+     solana_accounts_db::shadow_account_source::{ShadowAccountSource, ShadowIndexInfo},
+     solana_clock::Slot,
+     solana_pubkey::Pubkey,
+@@ -125,6 +125,13 @@ pub struct StateStoreSource {
+     stored: AtomicU64,
+     observed: AtomicU64,
+     served: AtomicU64,
++    /// Account bytes copied out on the read path.
++    ///
++    /// Here because the cost of this function was inferred from a page-fault
++    /// profile rather than measured: 7.75 GB of fresh anonymous memory touched
++    /// per slot, attributed to memcpy under `do_load`. A counter makes the
++    /// before and after of that claim checkable instead of arguable.
++    served_bytes: AtomicU64,
+     flushes: AtomicU64,
+     lost: AtomicBool,
+     report_every: u64,
+@@ -266,6 +273,7 @@ impl StateStoreSource {
+             stored: AtomicU64::new(0),
+             observed: AtomicU64::new(0),
+             served: AtomicU64::new(0),
++            served_bytes: AtomicU64::new(0),
+             flushes: AtomicU64::new(0),
+             lost: AtomicBool::new(false),
+             report_every: config.report_every,
+@@ -406,11 +414,12 @@ impl StateStoreSource {
+         let authoritative = self.authoritative.load(Ordering::Relaxed);
+         format!(
+             "serving={serving} authoritative={authoritative} stored={} served={} \
+-             flushes={} ram_full_fallbacks={} trustworthy={} {}",
++             flushes={} ram_full_fallbacks={} served_bytes={} trustworthy={} {}",
+             self.stored.load(Ordering::Relaxed),
+             self.served.load(Ordering::Relaxed),
+             self.flushes.load(Ordering::Relaxed),
+             self.ram_full_fallbacks.load(Ordering::Relaxed),
++            self.served_bytes.load(Ordering::Relaxed),
+             self.is_trustworthy(),
+             self.verifier.line(),
+         )
+@@ -530,21 +539,84 @@ impl ShadowAccountSource for StateStoreSource {
+         //
+         // The record is cloned either way, as `get_uncached` already did, so a
+         // hit costs what it did before minus the disk read.
+-        let record = match guard
+-            .get(&key)
+-            .map(|found| found.cloned())
+-            .or_else(|e| match e {
+-                // A full RAM tier is back-pressure, not a lost write. Answering
+-                // from the store uncached is still correct, and the fallback is
+-                // counted so the tier can be sized. Treating it as a lost write
+-                // would stop the node over a tuning mistake.
+-                state_store::StoreError::RamFull(_) | state_store::StoreError::IndexFull(_) => {
+-                    self.ram_full_fallbacks.fetch_add(1, Ordering::Relaxed);
+-                    guard.get_uncached(&key)
+-                }
+-                other => Err(other),
+-            })
+-        {
++        // Built under the read guard from a borrowed record, because the two
++        // lines this replaces copied the account's data twice on every single
++        // served read: `found.cloned()` copied the `Box<[u8]>`, and then
++        // `record.data.to_vec()` copied it again.
++        //
++        // Measured on mainnet replay with a frame-pointer build, which is what
++        // made the stacks resolve: 99.73% of the process's page faults arrived
++        // through `load_transaction_accounts` -> `AccountLoader` ->
++        // `AccountsDb::do_load` -> memcpy, at 1.94M minor faults per slot --
++        // about 7.75 GB of fresh anonymous memory touched per slot. The cost
++        // was not the copying but the kernel handing out and zeroing the pages
++        // underneath it (`clear_page_erms` <- `get_page_from_freelist` <-
++        // `__alloc_pages`); memcpy itself was ~4% of cycles. Agave's own path
++        // never pays this: `AccountSharedData` holds its data in an `Arc`, so
++        // Agave passes accounts around as refcount bumps.
++        //
++        // The clone was inherited from `get_uncached`, which has to return an
++        // owned record, and the comment that justified it asked only whether
++        // it was a *regression* -- it was not -- rather than whether it was the
++        // dominant cost. The two branches are spelled out separately here
++        // because `get` borrows and `get_uncached` owns, and unifying their
++        // types is exactly what forced the clone.
++        //
++        // `rent_epoch` is passed explicitly rather than using the newer
++        // `new_with_shared_data`, which hardcodes `Epoch::MAX`. The stored
++        // value feeds the account lattice hash, so a record carrying a legacy
++        // epoch would have its hash silently changed by that constructor --
++        // the same class of failure as the slot-475287656 divergence. Being
++        // deprecated is a smaller problem than being wrong.
++        #[allow(deprecated)]
++        let outcome: Result<Option<(AccountSharedData, Slot, usize)>, state_store::StoreError> =
++            match guard.get(&key) {
++                Ok(found) => Ok(found.map(|r| {
++                    (
++                        AccountSharedData::create_from_existing_shared_data(
++                            r.lamports,
++                            std::sync::Arc::new(r.data.to_vec()),
++                            Pubkey::new_from_array(r.owner),
++                            r.executable,
++                            r.rent_epoch,
++                        ),
++                        r.slot,
++                        r.data.len(),
++                    )
++                })),
++                Err(e) => match e {
++                    // A full RAM tier is back-pressure, not a lost write.
++                    // Answering from the store uncached is still correct, and
++                    // the fallback is counted so the tier can be sized.
++                    // Treating it as a lost write would stop the node over a
++                    // tuning mistake.
++                    state_store::StoreError::RamFull(_) | state_store::StoreError::IndexFull(_) => {
++                        self.ram_full_fallbacks.fetch_add(1, Ordering::Relaxed);
++                        guard.get_uncached(&key).map(|owned| {
++                            owned.map(|r| {
++                                // Already owned, so the buffer moves into the
++                                // `Arc`: `Box<[u8]>::into_vec` reuses the
++                                // allocation rather than copying it.
++                                let len = r.data.len();
++                                (
++                                    AccountSharedData::create_from_existing_shared_data(
++                                        r.lamports,
++                                        std::sync::Arc::new(r.data.into_vec()),
++                                        Pubkey::new_from_array(r.owner),
++                                        r.executable,
++                                        r.rent_epoch,
++                                    ),
++                                    r.slot,
++                                    len,
++                                )
++                            })
++                        })
++                    }
++                    other => Err(other),
++                },
++            };
++
++        let (account, slot, bytes) = match outcome {
+             Ok(found) => {
+                 // Traced including the MISS case, because "no such account" is
+                 // an answer the runtime acts on. A miss that should have been a
+@@ -552,13 +624,11 @@ impl ShadowAccountSource for StateStoreSource {
+                 let t = self.traced_reads.fetch_add(1, Ordering::Relaxed);
+                 if t < 12 || self.traced(&pubkey.to_bytes()) {
+                     match &found {
+-                        Some(r) => log::info!(
+-                            "state-store source: read #{t} key {pubkey} HIT slot {} \
+-                             lamports {} owner {} data {} bytes",
+-                            r.slot,
+-                            r.lamports,
+-                            solana_pubkey::Pubkey::new_from_array(r.owner),
+-                            r.data.len()
++                        Some((account, slot, len)) => log::info!(
++                            "state-store source: read #{t} key {pubkey} HIT slot {slot} \
++                             lamports {} owner {} data {len} bytes",
++                            account.lamports(),
++                            account.owner(),
+                         ),
+                         None => log::info!(
+                             "state-store source: read #{t} key {pubkey} MISS -- \
+@@ -578,18 +648,13 @@ impl ShadowAccountSource for StateStoreSource {
+             }
+         };
+         self.served.fetch_add(1, Ordering::Relaxed);
++        self.served_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
++        // Dropped before `bound_residency`, which takes the write lock.
+         drop(guard);
+         self.bound_residency();
+-        let account = AccountSharedData::from(Account {
+-            lamports: record.lamports,
+-            data: record.data.to_vec(),
+-            owner: Pubkey::new_from_array(record.owner),
+-            executable: record.executable,
+-            rent_epoch: record.rent_epoch,
+-        });
+         // The slot the account was last written at, which is why the record
+         // carries one. Agave's callers use it.
+-        Some((account, record.slot))
++        Some((account, slot))
+     }
+ 
+     fn observe(&self, pubkey: &Pubkey, authoritative: Option<(&AccountSharedData, Slot)>) {
+-- 
+2.43.0
+
