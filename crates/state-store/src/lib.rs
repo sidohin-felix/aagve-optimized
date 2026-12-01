@@ -784,6 +784,9 @@ impl StateStore {
             .collect();
         batch.sort_unstable_by_key(|(key, _)| *key);
 
+        // Sorted first, so the prefetch walks the tree in key order too.
+        self.prefetch_pre_images(&batch);
+
         match self.write_batch(&batch, slot) {
             Ok(outcome) => {
                 // Only now, with the transaction committed, does the in-memory
@@ -820,6 +823,66 @@ impl StateStore {
     /// every blind write into a disk read, since a non-resident account's
     /// absence from RAM says nothing about whether it exists on disk — and
     /// getting that wrong would silently omit the old state from the hash.
+    /// Warm the page cache for the records `write_batch` is about to read.
+    ///
+    /// The flush reads the *old* value of every dirty record -- for the
+    /// lattice-hash delta and the running totals -- and does it one key at a
+    /// time inside the write transaction. Measured on a mainnet follower, that
+    /// is what the flush spends its time on, and the cost is latency rather
+    /// than bandwidth:
+    ///
+    /// ```text
+    /// 236,519 records in 171.17s  =  1,382 records/s  (723.7 us/record)
+    /// device: r/s ~4,500  w/s ~1,400  util only ~35%
+    /// ARC: hits 39.26M  misses 1.24M  (96.9% hit rate)
+    /// ```
+    ///
+    /// 4,500 reads/s over 1,382 records/s is 3.3 reads per record, the ARC
+    /// misses match the device read rate exactly, and 3.4 misses at ~0.21ms
+    /// each predicts 720 us/record against the 723.7 measured. Utilisation
+    /// stays at 35% because the reads are issued serially at queue depth ~1 --
+    /// an NVMe that serves 4,800 serial reads/s serves far more in parallel.
+    ///
+    /// The same flush costs 42.4 us/record when the cache is already warm,
+    /// which happened once by accident: the first flush after `bulk_load`,
+    /// while the ARC still held the pages it had just written. 17x, from cache
+    /// residency alone.
+    ///
+    /// So this reads the same keys first, in parallel, and throws the values
+    /// away. Nothing is computed from them and nothing is written; the only
+    /// effect is that the pages are resident when the serial pass asks. A
+    /// failed prefetch is not an error -- the flush then reads from disk
+    /// exactly as it did before, which is the behaviour this replaces.
+    ///
+    /// Not worth its thread setup for a small batch, which is also the case
+    /// where the flush is already fast.
+    fn prefetch_pre_images(&self, batch: &[(Pubkey, u64)]) {
+        const THREADS: usize = 8;
+        const MIN_BATCH: usize = 8_192;
+        if batch.len() < MIN_BATCH {
+            return;
+        }
+        let chunk = batch.len().div_ceil(THREADS);
+        std::thread::scope(|scope| {
+            for part in batch.chunks(chunk) {
+                scope.spawn(move || {
+                    // Each thread needs its own read transaction: MDBX allows
+                    // concurrent readers, and one transaction is not shared
+                    // across threads.
+                    let Ok(txn) = self.db.begin_ro_txn() else {
+                        return;
+                    };
+                    let Ok(accounts) = txn.open_table(Some(TABLE_ACCOUNTS)) else {
+                        return;
+                    };
+                    for (key, _) in part {
+                        let _ = txn.get::<Vec<u8>>(&accounts, key);
+                    }
+                });
+            }
+        });
+    }
+
     fn write_batch(&self, batch: &[(Pubkey, u64)], slot: u64) -> Result<BatchOutcome, StoreError> {
         let txn = self.db.begin_rw_txn()?;
         let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;

@@ -1,0 +1,85 @@
+From be740428e5ba0754535502b69237f827e07dd067 Mon Sep 17 00:00:00 2001
+From: felix <felix@local>
+Date: Tue, 1 Dec 2026 18:26:44 +0000
+Subject: [PATCH] Wait for the fastboot snapshot before exiting, not 5 seconds
+
+Five seconds against a settle that takes 140 to 170 seconds, so the wait
+timed out every time, the exit flag went up, the packager thread broke out
+of its loop, and only then did the settle finish -- advancing the store's
+checkpoint to a slot whose bank had nowhere to be written.
+
+Measured on a mainnet follower with 0026 in place:
+
+    checkpoint 476160346, newest bank 476157945
+    settles = 9, banks written = 8
+
+The ninth settle was the exit path's. A collapsed store keyed by pubkey
+cannot be rolled back to meet a bank, so that costs a re-bootstrap -- and
+every graceful stop did it, deterministically. Only a crash left the pair
+coherent, which is the wrong way round for a node meant to be stopped and
+started.
+
+0026 made bank snapshots appear at each settle while the node runs, which
+is what makes a crash survivable, and it was tested that way: 8 settles, 8
+banks, checkpoint equal to the newest bank throughout. It did not cover
+shutdown, because the thread that writes the bank is gone by then. That was
+visible in the code before the measurement and was reasoned away as a
+narrow window. It is not narrow; it is certain.
+
+The ordering holds once the wait is long enough: the exit flag is set only
+after `request_fastboot_and_wait` returns, and the packager checks it at the
+top of its loop, so a bank write already in flight finishes.
+TimeoutStopSec is 300s in the unit, so 240s stays inside it with room for
+the rest of the stop.
+
+This is the whole of what was planned as a larger change -- inverting the
+bank/settle order and retaining several banks. Neither is needed. The
+measurement pointed at one constant.
+---
+ validator/src/admin_rpc_service.rs | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/validator/src/admin_rpc_service.rs b/validator/src/admin_rpc_service.rs
+index f3b39e6..52a5556 100644
+--- a/validator/src/admin_rpc_service.rs
++++ b/validator/src/admin_rpc_service.rs
+@@ -409,12 +409,34 @@ impl AdminRpc for AdminRpcImpl {
+             .spawn(move || {
+                 let start_time = Instant::now();
+ 
+-                // Trigger a fastboot snapshot before exiting
++                // Trigger a fastboot snapshot before exiting.
++                //
++                // Waits minutes, not seconds, because an alternative store
++                // that is the durable tier settles inside bank serialization
++                // and that settle is not quick -- 140 to 170 seconds for a
++                // quarter-million records on a mainnet follower.
++                //
++                // Five seconds guaranteed the worst outcome. The wait timed
++                // out, the exit flag went up, the packager thread broke out of
++                // its loop, and only then did the settle finish -- advancing
++                // the store's checkpoint to a slot whose bank had nowhere to
++                // be written. Measured: checkpoint 476160346 against a newest
++                // bank of 476157945, nine settles and eight banks. A collapsed
++                // store cannot be rolled back to meet a bank, so that costs a
++                // re-bootstrap. Every graceful stop did it, deterministically;
++                // only a crash left the pair coherent, which is the wrong way
++                // round for a node meant to be stopped and started.
++                //
++                // The ordering works once the wait is long enough: the exit
++                // flag is set only after this returns, and the packager checks
++                // it at the top of its loop, so a bank write already in flight
++                // finishes. TimeoutStopSec is 300s in the unit, so this stays
++                // inside it with room for the stop to complete.
+                 if let Some(snapshot_controller) = meta.snapshot_controller() {
+                     info!("Requesting fastboot snapshot before exit");
+                     request_fastboot_and_wait(
+                         &snapshot_controller,
+-                        Duration::from_secs(5),
++                        Duration::from_secs(240),
+                         "before exit",
+                     );
+                     info!(
+-- 
+2.43.0
+

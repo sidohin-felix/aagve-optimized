@@ -1092,24 +1092,6 @@ fn main() -> ExitCode {
             && newest_bank_snapshot_slot(bank_snapshots_parent.as_deref())
                 .is_none_or(|bank_slot| bank_slot != checkpoint)
         {
-            eprintln!(
-                "error: the store has moved past every bank this node can boot. Its \
-                 checkpoint is slot {checkpoint}; the newest snapshot archive is slot \
-                 {archive_slot}, and there is no bank snapshot at slot {checkpoint}. \
-                 It has to be that slot exactly: a bank carries the capitalization and \
-                 lattice hash of one moment, and the store holds the accounts of one \
-                 moment, so a bank from any other slot disagrees with it in one \
-                 direction or the other. Agave would rebuild the bank at \
-                 {archive_slot}, take the accounts index from the store at \
-                 {checkpoint}, and refuse to start on a capitalization mismatch.\n\
-                 \n\
-                 This is what \"no_snapshots\": true costs in authoritative mode: the \
-                 store advances on every flush and nothing ever writes a bank to match \
-                 it, so the node is unrestartable from its first flush onwards. Either \
-                 fetch a snapshot archive at slot {checkpoint} or later and re-bootstrap \
-                 the store from it, or let the node write bank snapshots so a restart \
-                 has something to fastboot from."
-            );
             // Recover rather than stop, when the archives to recover from are
             // right here.
             //
@@ -1162,6 +1144,24 @@ fn main() -> ExitCode {
                 eprintln!("error: could not re-run to rebuild the store: {err}");
                 return ExitCode::FAILURE;
             }
+            eprintln!(
+                "error: the store has moved past every bank this node can boot. Its \
+                 checkpoint is slot {checkpoint}; the newest snapshot archive is slot \
+                 {archive_slot}, and there is no bank snapshot at slot {checkpoint}. \
+                 It has to be that slot exactly: a bank carries the capitalization and \
+                 lattice hash of one moment, and the store holds the accounts of one \
+                 moment, so a bank from any other slot disagrees with it in one \
+                 direction or the other. Agave would rebuild the bank at \
+                 {archive_slot}, take the accounts index from the store at \
+                 {checkpoint}, and refuse to start on a capitalization mismatch.\n\
+                 \n\
+                 This is what \"no_snapshots\": true costs in authoritative mode: the \
+                 store advances on every flush and nothing ever writes a bank to match \
+                 it, so the node is unrestartable from its first flush onwards. Either \
+                 fetch a snapshot archive at slot {checkpoint} or later and re-bootstrap \
+                 the store from it, or let the node write bank snapshots so a restart \
+                 has something to fastboot from."
+            );
             set_phase(&store_path, Phase::Failed, |st| {
                 st.error = Some(format!(
                     "store at {checkpoint} is ahead of the newest bank at {archive_slot}"

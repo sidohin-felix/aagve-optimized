@@ -4,7 +4,7 @@ Patches against Agave (applying on top of `../tier2-follower`), putting an
 alternative accounts store at **tier three** of the load path and then letting
 it be the only thing there.
 
-`0005`–`0013` build the seam. `0014`–`0026` are what a mainnet node then taught
+`0005`–`0013` build the seam. `0014`–`0027` are what a mainnet node then taught
 it: two of them fix divergences from the cluster, two make the node restartable
 at all, one corrects messages that said the wrong thing, one repairs a build the
 series itself had broken without noticing, and one puts a budget on the
@@ -37,6 +37,7 @@ longer than executing the transactions they fed.
 | `0024` | do not populate Agave's read cache for an authoritative source -- a guard, not a fix: the staleness it prevents is unreachable only because the index is empty |
 | `0025` | let ledger-tool use the store as tier three, gated on a second env var, for offline replay benchmarking. **Not applied and not buildable here:** adding the dependency forces `librocksdb-sys` to rebuild and its build script cannot load libclang on this box, so `dev-bins` has never built from scratch. Kept so the work is not lost with the build host.** |
 | `0026` | write the fastboot bank snapshot at each settle instead of at teardown, so `checkpoint == newest bank` holds by construction rather than by winning a race at exit. **Validated on a live node:** 5 settles, 5 bank snapshots, `checkpoint == newest bank` (476149081 both). Also adds flush timing to the seam. |
+| `0027` | wait up to 240s for the fastboot snapshot before exiting, not 5s. The exit path's settle takes 140-170s, so it always timed out and the checkpoint advanced past every bank -- every graceful stop cost a re-bootstrap. **Validated:** 9 settles vs 8 banks before, equal after |
 
 ## What the node taught the seam
 
