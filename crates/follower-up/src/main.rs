@@ -1130,6 +1130,41 @@ fn main() -> ExitCode {
                 for f in ["mdbx.dat", "mdbx.lck", "follower-up.state"] {
                     let _ = std::fs::remove_file(store_path.join(f));
                 }
+                // The bank snapshots have to go too.
+                //
+                // They describe the store that is being thrown away. Leave
+                // them and Agave fastboots from the newest one -- which is
+                // ahead of the slot the rebuild lands on -- and refuses with a
+                // capitalization mismatch, in a restart loop, having just
+                // spent 80 minutes rebuilding. Seen exactly that: a rebuild to
+                // 476134701 against a leftover bank at 476157945, six
+                // restarts.
+                //
+                // A bank is only ever useful alongside a store at its own
+                // slot, so a bank from the discarded lineage is never useful
+                // again. The archive the rebuild uses carries its own.
+                if let Some(dir) = bank_snapshots_parent.as_deref() {
+                    let banks = dir.join("snapshots");
+                    match std::fs::read_dir(&banks) {
+                        Ok(entries) => {
+                            let mut dropped = 0usize;
+                            for e in entries.flatten() {
+                                if std::fs::remove_dir_all(e.path()).is_ok() {
+                                    dropped += 1;
+                                }
+                            }
+                            if dropped > 0 {
+                                say(
+                                    "store",
+                                    &format!(
+                                        "dropped {dropped} bank snapshot(s) of the discarded store"
+                                    ),
+                                );
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
                 say("store", "dropped the unbootable store, re-running to rebuild it");
                 let exe = match std::env::current_exe() {
                     Ok(e) => e,
