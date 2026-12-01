@@ -1087,6 +1087,57 @@ fn main() -> ExitCode {
             .as_ref()
             .map(PathBuf::from)
             .or_else(|| doc.validator.ledger.as_ref().map(PathBuf::from));
+        // A bank ahead of the store is unusable, so drop it.
+        //
+        // The guard below catches the store running past every bank. This
+        // is the same incoherence from the other side, and it was missing:
+        // Agave fastboots from the newest bank snapshot it finds, so a
+        // bank at a slot the store has not reached makes it load a moment
+        // the store cannot answer for and refuse:
+        //
+        //     failed to load bank from snapshot '.../476157945/476157945':
+        //     capitalization mismatch
+        //
+        // Seen after an automatic rebuild: the store came back at
+        // 476134701 and a bank at 476157945 was still on disk, so the node
+        // crash-looped six times until systemd gave up -- having just
+        // spent eighty minutes rebuilding correctly.
+        //
+        // Nothing is lost by removing it. A bank is only ever useful beside
+        // a store at its own slot; this store cannot roll forward to meet
+        // it, and no other store will be opened here. Reachable by any
+        // step that moves the store backwards while banks remain -- a
+        // rebuild, a filesystem rollback, a restore by hand -- which is
+        // why it belongs here rather than only in the rebuild path.
+        if let (Some(checkpoint), Some(dir)) = (checkpoint, bank_snapshots_parent.as_deref()) {
+            let banks = dir.join("snapshots");
+            if let Ok(entries) = std::fs::read_dir(&banks) {
+                let mut ahead: Vec<(u64, PathBuf)> = Vec::new();
+                for e in entries.flatten() {
+                    if let Some(slot) = e
+                        .file_name()
+                        .to_str()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        && slot > checkpoint
+                    {
+                        ahead.push((slot, e.path()));
+                    }
+                }
+                ahead.sort_unstable_by_key(|(slot, _)| *slot);
+                for (slot, path) in &ahead {
+                    if std::fs::remove_dir_all(path).is_ok() {
+                        say(
+                            "store",
+                            &format!(
+                                "dropped bank snapshot {slot}, which is ahead of the store at \
+                                 {checkpoint} and cannot be loaded with it"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
         if let (Some(checkpoint), Some(archive_slot)) = (checkpoint, archive_slot)
             && checkpoint > archive_slot
             && newest_bank_snapshot_slot(bank_snapshots_parent.as_deref())
