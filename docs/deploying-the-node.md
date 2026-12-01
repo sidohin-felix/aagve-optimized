@@ -26,10 +26,19 @@ compared, zero disagreements.
 
 - **Disk**: NVMe. The store is 187 GB and grows; the ledger and snapshot
   archives need another ~400 GB. Budget 1 TB, more if you keep archives.
-- **Memory**: 32 GB is comfortable for the validator alone (~20 GB resident).
-  It was developed on a 61 GB box shared with other services and ran, but
-  with 44 of 46 GB of swap consumed by the neighbours — which cost days of
-  chasing phantom performance problems. Give it its own box if you can.
+- **Memory**: ~20 GB resident in steady state, but **32 GB of anonymous
+  memory at startup** when the blockstore holds a large backlog to replay.
+  Measured: a 28,013-slot catch-up replay climbed to 32 GB and was OOM-killed
+  nine times in a row on a 61 GB box shared with other services. The resident
+  set in the seam's RAM tier has no bound until the first settle, and startup
+  is the one phase with no snapshot requests — see
+  `docs/the-ram-tier-lost-its-bound.md`. Until that is fixed, size for the
+  startup peak and not the steady state: 48 GB to the validator alone, or 64 GB
+  on a shared box, and check the backlog before starting (below).
+- **Swap**: real swap, and keep it free. The same box ran with 44 of 46 GB of
+  swap consumed by the neighbours, which cost days of chasing phantom
+  performance problems; and when swap reached 350 MB free the OOM killer had
+  nowhere to go.
 - **Cores**: 8+. Replay uses `--replay-transactions-threads 8`.
 
 ## Filesystem
@@ -47,6 +56,19 @@ slower on the bootstrap and cost 1.4x the space. See
 
 Keep `zfs_arc_max` modest if other services share the box. 8 GB was enough
 for a 96.9% ARC hit rate on the read path.
+
+ARC is also the emergency lever when startup is short of memory: it gives the
+whole cap back within seconds and costs only cache.
+
+```bash
+# free 6 GB now; restore it once the node is past startup
+echo $((2*1024*1024*1024)) | sudo tee /sys/module/zfs/parameters/zfs_arc_max
+echo $((8*1024*1024*1024)) | sudo tee /sys/module/zfs/parameters/zfs_arc_max
+```
+
+Restoring it is not optional — the flush reads its pre-images from ARC, and the
+difference between a warm and a cold cache there is 42.4 vs 723.7 µs per
+record.
 
 Raise the file-descriptor limit — Agave wants 1,000,000:
 
@@ -316,6 +338,21 @@ binary predates that.)
 
 What is worth watching, and what each thing means when it moves:
 
+**Count per run, not per file.** Every `grep -c` below is over a log that
+Agave appends to across restarts, so the counts only ever rise and a restart
+loop reads as one long run making steady progress. That cost three hours
+once. Start from the last start marker:
+
+```bash
+L=/data/solana/log/validator.log
+echo "starts: $(grep -c 'Starting validator with' $L)"      # rising = looping
+sed -n "$(grep -n 'Starting validator with' $L | tail -1 | cut -d: -f1),\$p" $L > /tmp/run
+dmesg -T | grep -i 'Killed process'                          # why it looped
+```
+
+and watch the *highest frozen slot*, not the count: a count that climbs while
+the maximum stands still is restarts being counted again, not progress.
+
 ```bash
 # correctness -- should always be zero
 grep -ci "bank hash mismatch" /data/solana/log/validator.log
@@ -349,6 +386,13 @@ diverged one. That is deliberate.
 
 ## Known limits
 
+- **Startup has no memory bound.** The seam's resident set is bounded only by
+  the eviction pass inside the settle, and nothing requests a snapshot during
+  startup ledger replay, so a long catch-up climbs without limit — 32 GB of
+  anonymous memory over 28,013 slots, nine OOM kills in a row.
+  `docs/the-ram-tier-lost-its-bound.md` has the mechanism and the fix. Until it
+  is fixed: size for the startup peak, keep ARC small while starting, and do
+  not let the blockstore backlog grow to tens of thousands of slots.
 - **Settling stalls replay.** A flush holds the store's write lock, and while
   it runs replay stops. Measured at ~150 s per settle on a 5-minute timer —
   roughly 44% of wall time, taking sustained throughput from ~16 slots/s down
