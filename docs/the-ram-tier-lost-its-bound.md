@@ -1,5 +1,15 @@
 # The RAM tier lost its bound, and startup replay is where that shows
 
+> **Superseded in its central claim.** The memory was not in the seam's RAM
+> tier. It was in Agave's accounts write cache, one tier upstream, and the seam
+> was never written to at all — which is why `flush_through` never ran. This
+> document was written against `patches/route2-read-seam/fork-crate/lib.rs`,
+> which predates `0017` and so lacks the `bound_residency` pass that already
+> bounds the resident set on the read path. See
+> `docs/startup-replay-cannot-settle.md`, which supersedes the diagnosis and the
+> fix here and lists what still stands — the OOM kills, the swap arithmetic, the
+> throughput finding and the watcher flaw all do.
+
 Nine OOM kills in three and a quarter hours. The node never reached
 `ReplayStage` once.
 
