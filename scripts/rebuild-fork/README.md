@@ -23,8 +23,8 @@ filename order.
 `git am` matches context, not blob SHAs. A patch applied in the wrong order can
 apply cleanly and leave a tree that is not the fork — applying this series in
 filename order does exactly that, silently. So `apply-series.sh` finishes by
-checking all 31 touched files against the final blob SHAs the series itself
-records. Nothing short of that check distinguishes a rebuild from a near miss.
+checking every file the series touches against the final blob SHAs the series
+itself records. Nothing short of that check distinguishes a rebuild from a near miss.
 
 ## Building it
 
