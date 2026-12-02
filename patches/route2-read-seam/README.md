@@ -297,35 +297,52 @@ Three pieces, all in the fork:
 
 The crate takes this repo by relative path, assuming it sits beside the Agave
 checkout. Adjust it for your layout.
+### The fork's base, and the order these apply in
 
-### The fork checkout is not in this repo, and its base is not recorded
+Recovered 2026-12-02, after the checkout was lost. The base is not a guess:
 
-Worth stating plainly, because it is a gap rather than a decision. These
-patches are the only copy of the fork's changes that this repository holds.
-The checkout they were produced from — `~/agave` on the build box, with
-`~/shadow-run` rsynced beside it, per `dist/assemble-bundle.sh` — is on
-neither the build box nor the validator any more, and nothing here records
-which upstream Agave commit the series applies on top of.
+| | |
+| --- | --- |
+| upstream base | `27e36edc8ae4a2af48a75fdfdda74b5e369b15c3` |
+| | `chore(deps): bump solana-address from 2.9.0 to 2.9.1 in /dev-bins (#17124)` |
+| committed | 2026-11-28 05:57:17 +0000, on `master` |
+| version | `5.0.0-alpha.1` |
 
-What is recorded, and is what a reconstruction has to go on:
+`git format-patch` writes the pre-image blob SHA of every file a patch touches
+into its `index` lines. The first patch to touch a file therefore carries that
+file's *upstream* blob, and across the series there are 25 such files. Exactly
+one commit in Agave's history matches all 25; the nearest other candidates miss
+five or more. `scripts/rebuild-fork/` finds it and replays the series.
 
-| identifier | where | what it is |
-| --- | --- | --- |
-| `6633248` | `dist/DEPLOYED.blockchain3.txt` | fork commit for the `0005`–`0015` set |
-| `9ebce40` | `dist/MANIFEST.follower-lowmem-20261129-auth.txt` | fork commit at `0009` |
-| `src:e79c119a` | the running binary's own version line | fork commit of the deployed build |
-| `5.0.0-alpha.1` | same | upstream version the fork tracks |
+Patch 0001 is dated 18:13 UTC the same day, twelve hours after that commit.
 
-All four name the *fork*, not upstream, so none of them resolves without the
-fork repository. Reconstituting the tree therefore means cloning Agave at a
-`5.0.0-alpha.1` commit and applying `0005`–`0027` until they land, rather than
-checking out a recorded base.
+**The filenames are not the apply order.** From `0017` on, the patches were
+exported one at a time rather than as a series — their subjects say `[PATCH]`
+where `0005`–`0013` say `[PATCH 05/13]` — and the numbering drifted away from
+the commit order. The blob chains give the real one:
 
-Until that is done, anything in the series can be read and reasoned about but
-not compiled, which is why
-`docs/the-ram-tier-lost-its-bound.md` carries a fix as code and not as a
-patch file: an untested `0028` in a series whose every other entry was built
-and measured would misrepresent what this directory is.
+```
+0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013
+0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027
+```
+
+`0018` and `0019` come before `0017`, which the prose above already says
+(`0017` "was held back"), and `0022` follows `0017` directly.
+
+**`0021` is not in the series.** It branches from the same point as `0017` and
+its own message ends "Not in the deployed binary. The series ships through
+0020." Applying it is what makes the replay fail; leaving it out is what makes
+the replay exact.
+
+Order matters more than it looks. `git am` matches *context*, not blob SHAs, so
+a patch applied out of order can report success while building a tree that is
+not the fork. Applying them in filename order does exactly that: `0017` lands
+clean and silently wrong. The check that catches it is the 31 expected final
+blobs, which `scripts/rebuild-fork/` verifies after the replay — all 31 match,
+which is what makes this a reconstitution rather than an approximation.
+
+The tier-two patches live in `patches/tier2-follower/` and are `0001`–`0004`;
+that is why this series starts at `0005`.
 
 ## Both halves
 
