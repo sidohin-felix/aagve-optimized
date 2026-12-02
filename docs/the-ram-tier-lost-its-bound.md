@@ -225,6 +225,48 @@ runs. From then on a settle every five minutes keeps the resident set bounded.
 The unbounded climb exists only in the window where nothing asks for a
 snapshot.
 
+### Three attempts, and why more swap can never win
+
+```
+run      banks replayed   reached        committed memory   short by
+run  9   27,890           476162634      32.7 GB            123
+run 10   31,123           476165886      ~83 GB             62
+run 11   36,065           476170813      ~131 GB            ~173
+```
+
+Run 11 is the one that settles it. With 126 GB of swap it replayed 36,065
+banks — five thousand further than run 10 — consumed all 101 GB of free swap,
+and still died. It replayed 29% more banks than run 10 and needed 94% more
+memory to do it. The cost per bank rose from 1.17 MB to over 2.7, because the
+resident set accumulates and each further bank arrives with more of it already
+in RAM. (The swap figures are upper bounds on the validator's own use: under
+that pressure the kernel also evicts erigon and the JVM. The superlinearity is
+in the ratio, which does not depend on the attribution.)
+
+So each increment of swap buys a longer replay that needs disproportionately
+more memory than the one before. There is no amount that wins.
+
+### The throughput is not the problem
+
+Worth stating because it decides what the fix has to achieve. Run 11:
+
+```
+replayed 36,112 slots in 2,040s      = 17.7 slots/s
+cluster advances                     =  2.5 slots/s
+net closure                          = 15.2 slots/s
+gap at start 31,185 / 15.2           = 2,052s = 34.2 minutes
+actual run length                    = 34 minutes
+```
+
+It needed 34.2 minutes and got 34. The node's replay is comfortably fast enough
+to catch the cluster from 31,000 slots behind, and it died within two minutes of
+the finish line — as it did on all three attempts, at a different finish line
+each time, because the line moves while the run is going.
+
+Which means a bounded resident set is sufficient on its own. No re-bootstrap
+nearer the tip is needed, and no faster replay: the chase is already won on
+throughput and lost only on memory.
+
 **Both of these are mitigations and both must be undone.** The flush measurement that
 `prefetch_pre_images` exists to improve depends on ARC residency — 96.9% hit
 rate, and the one warm-cache flush that ran at 42.4 us/record against 723.7
@@ -236,7 +278,23 @@ echo $((8*1024*1024*1024)) | sudo tee /sys/module/zfs/parameters/zfs_arc_max
 sudo swapoff /swap2 && sudo rm -f /swap2
 ```
 
-Neither is in a config file, so neither survives a reboot — `zfs_arc_max` goes
+Both were undone at 00:55 after the third attempt failed: swap back to its
+original 46 GB, `zfs_arc_max` back to 8 GiB, `/swap2` and `/swap3` deleted,
+`/` back to 44 GB used. `solana.service` was left stopped rather than looping,
+because a run that cannot finish still OOM-kills every 35 minutes and the
+kernel log shows `containerd` and `erigon` invoking the OOM killer themselves
+under that pressure — the loop was costing the neighbours more than it could
+ever gain.
+
+It was stopped with SIGKILL and not through `systemctl stop`'s own `ExecStop`,
+which runs `agave-validator exit` and can request a fastboot snapshot. That
+would settle a dirty set thirty-six thousand banks deep and advance the
+checkpoint past every bank on disk — the unbootable store of `0027`, reached
+deliberately. A crash is the case known to leave the pair coherent, and the
+checkpoint did stay at 476134701, still bit-identical to
+`data/solana/state-store@bootstrap-476134701`.
+
+Neither mitigation is in a config file, so neither survives a reboot — `zfs_arc_max` goes
 back to its 8 GiB module default and `/swap2` is not in `fstab`. That is
 deliberate while they are experiments. If the box is to keep running this node
 before the fix lands, the swapfile should be made permanent rather than left to
