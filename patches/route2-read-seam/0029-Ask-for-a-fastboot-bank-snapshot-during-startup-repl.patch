@@ -1,0 +1,141 @@
+From b9b4dd9148f2ab8ccdd9ab3ac92224c0e83e2a6a Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 08:38:36 +0100
+Subject: [PATCH] Ask for a fastboot bank snapshot during startup replay
+
+Startup replay had no memory bound, and the machinery to give it one was
+already running and already being asked -- just not reachably.
+
+handle_snapshot_requests flushes the accounts write cache, settles an
+alternative store, and has the packager write the bank snapshot at the root, in
+that order, which is what makes checkpoint == newest bank hold by construction.
+ABS and the packager are both constructed before process_blockstore_from_root
+runs, so all of that is live during replay and willing.
+
+solana-fastboot.timer asks every five minutes. But it asks through the admin
+RPC, and the admin RPC reads the controller out of
+AdminRpcRequestMetadataPostInit, which validator.rs does not populate until line
+1817 -- after replay has finished at 1165. So every firing during replay was
+refused with "snapshot controller unavailable: the validator may still be
+starting up". The journal has one of those failures every five minutes through
+all eleven runs that were OOM-killed.
+
+Asking from load_frozen_forks rather than fixing that plumbing is deliberate.
+The controller is already a parameter here, so this is ten lines with no
+signature changes and no test churn; and startup replay should bound its own
+memory rather than depend on an external timer unit being installed, since a
+node without that unit would otherwise still have no bound. The admin RPC gap
+remains, but with this in place it costs only a confusing error for an operator
+who runs fastboot-snapshot by hand during startup.
+
+The interval is a trade with no clean answer. A settle on a 187 GB store parks
+replay for a minute or more, so settling every few hundred roots would cost more
+in stalls than it saves. Replay holds roughly 1.4 MB per root on mainnet,
+measured across two runs, so 5,000 roots is on the order of 7 GB held.
+
+Why it is needed and not merely tidier: with 0028 alone, replay reached 5,692
+banks at 16.1 GB of heap, tracking ~1.4 MB/root toward ~45 GB by the
+blockstore's last root -- more than this box has even with swap. 0028 bounds the
+unrootable tail; this bounds the rootable part. Both are required.
+
+Opt-in alongside stop_when_root_cannot_advance and for the same reason:
+ledger-tool has no store to settle and no restart to survive.
+---
+ core/src/validator.rs              |  3 ++
+ ledger/src/blockstore_processor.rs | 52 ++++++++++++++++++++++++++++++
+ 2 files changed, 55 insertions(+)
+
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index 66a031a42..32fb2eaf5 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -2323,6 +2323,9 @@ fn load_blockstore(
+         // cannot, so there is nothing to gain by replaying banks that will
+         // never be rooted -- and RAM to lose.
+         stop_when_root_cannot_advance: true,
++        // Nothing else asks during startup replay: the fastboot timer's request
++        // goes through the admin RPC, whose post_init is not populated yet.
++        request_fastboot_snapshots_during_replay: true,
+         ..blockstore_processor::ProcessOptions::default()
+     };
+ 
+diff --git a/ledger/src/blockstore_processor.rs b/ledger/src/blockstore_processor.rs
+index dc067fd08..6e2e6a2b7 100644
+--- a/ledger/src/blockstore_processor.rs
++++ b/ledger/src/blockstore_processor.rs
+@@ -373,6 +373,12 @@ pub struct ProcessOptions {
+     /// replaying every block it has *is* the job, it is a supervised one-shot,
+     /// and `--halt-at-slot` is already there to bound it.
+     pub stop_when_root_cannot_advance: bool,
++    /// Ask for a fastboot bank snapshot periodically during startup replay.
++    ///
++    /// Opt-in for the same reason as the field above: this is what a validator
++    /// wants and what `ledger-tool` does not. A one-shot offline replay has no
++    /// store to settle and no restart to survive.
++    pub request_fastboot_snapshots_during_replay: bool,
+ }
+ 
+ pub(crate) fn process_blockstore_for_bank_0(
+@@ -2028,6 +2034,35 @@ fn load_frozen_forks(
+         let mut process_single_slot_us = 0;
+         let mut voting_us = 0;
+ 
++        // Ask for a fastboot bank snapshot every so many roots.
++        //
++        // This is what bounds memory during startup replay, and until now
++        // nothing did it. `handle_snapshot_requests` flushes the accounts write
++        // cache, settles an alternative store and has the packager write the
++        // bank snapshot at the root -- in that order, which is what makes
++        // `checkpoint == newest bank` hold by construction. ABS and the packager
++        // are both constructed before replay starts, so all of that machinery is
++        // live and willing. Nothing was asking it.
++        //
++        // `solana-fastboot.timer` asks every five minutes, but it goes through
++        // the admin RPC, and the admin RPC reads the controller out of
++        // `AdminRpcRequestMetadataPostInit`, which is not populated until replay
++        // has finished. So every firing during replay was refused with
++        // "snapshot controller unavailable: the validator may still be starting
++        // up" -- measured, every five minutes, through every one of the eleven
++        // runs that were OOM-killed. Asking from here rather than fixing that
++        // plumbing is deliberate: startup replay should bound its own memory,
++        // not depend on an external timer being installed.
++        //
++        // The interval is a trade with no clean answer. A settle on a 187 GB
++        // store parks replay for a minute or more, so settling every few
++        // hundred roots would cost more in stalls than it saves. Replay holds
++        // roughly 1.4 MB per root on mainnet, measured over two runs, so 5,000
++        // roots is on the order of 7 GB held -- enough to be bounded, cheap
++        // enough to be worth it.
++        const FASTBOOT_REQUEST_EVERY_ROOTS: Slot = 5_000;
++        let mut last_fastboot_request_root = root;
++
+         let mut async_verification = None;
+         while !pending_slots.is_empty() {
+             timing.details.per_program_timings.clear();
+@@ -2196,6 +2231,23 @@ fn load_frozen_forks(
+                 let mut m = Measure::start("set_root");
+                 root = new_root_bank.slot();
+ 
++                // Before `set_root`, because the flag is consumed by
++                // `handle_new_roots`, which `set_root` calls -- so asking here
++                // is served by this same root rather than the next one.
++                if opts.request_fastboot_snapshots_during_replay
++                    && let Some(snapshot_controller) = snapshot_controller
++                    && root.saturating_sub(last_fastboot_request_root)
++                        >= FASTBOOT_REQUEST_EVERY_ROOTS
++                {
++                    last_fastboot_request_root = root;
++                    info!(
++                        "requesting a fastboot bank snapshot at root {root} to bound startup \
++                         replay's memory; {} roots since the last request",
++                        FASTBOOT_REQUEST_EVERY_ROOTS,
++                    );
++                    snapshot_controller.request_fastboot_snapshot();
++                }
++
+                 leader_schedule_cache.set_root(new_root_bank);
+                 new_root_bank.root_program_cache(&bank_forks.read().unwrap());
+                 let _ = bank_forks
+-- 
+2.43.0
+

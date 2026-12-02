@@ -103,12 +103,52 @@ Patch `0028`. Three pieces:
 - the break itself, at the loop's existing "fetch more work?" point, beside the
   `halt_at_slot` break that already leaves `pending_slots` non-empty.
 
-What it does not do is let the store settle during startup replay. It still
-cannot: a settle is only legal at a slot with a bank snapshot, and startup
-replay writes none. That constraint is real and `0026` is what holds it. It just
-is not what killed this node — with the fix, startup replay stops close enough
-to the last root that the cache never grows far, which is how a node with no
-backlog has always behaved.
+`0028` bounds the unrootable tail. It does not bound the rootable part, and that
+turned out to matter: deployed on its own, replay reached 5,692 banks at 16.1 GB
+of heap and was tracking ~1.4 MB per root toward roughly 45 GB by the
+blockstore's last root — more than this box has even with swap. So it was
+stopped by hand before it could prove the point the slow way.
+
+## The other half: nothing was asking for a settle
+
+The rootable part is held memory, not leaked memory. It is released by a settle,
+and a settle needs a bank snapshot at the root. The machinery for that is not
+missing and is not even idle:
+
+```
+1038  SnapshotPackagerService::new      constructed before replay
+1056  AccountsBackgroundService::new    constructed before replay
+1165  process_blockstore.process()      replay runs here
+```
+
+`handle_snapshot_requests` flushes the write cache, settles the store and has
+the packager write the bank snapshot at the root, in that order — which is the
+`checkpoint == newest bank` invariant, held by construction, and what `0026` was
+for. All of it was live and willing throughout every OOM.
+
+Nothing was asking. `solana-fastboot.timer` asks every five minutes, but it asks
+through the admin RPC, and the admin RPC reads the controller out of
+`AdminRpcRequestMetadataPostInit`, which `validator.rs` populates at **line
+1817** — after replay has finished at 1165. The journal for last night shows the
+consequence once every five minutes, through all eleven runs:
+
+```
+admin rpc error: snapshot controller unavailable:
+the validator may still be starting up, in which case retry
+```
+
+Which is exactly what the seam's own settle-budget message predicted would be
+wrong: "something should be asking for a fastboot snapshot and is not."
+
+`0029` asks from `load_frozen_forks`, every 5,000 roots. The controller is
+already a parameter there, so it is ten lines and no signature changes — and
+startup replay then bounds its own memory instead of depending on a systemd
+timer being installed, which a node without that unit would not have.
+
+An earlier revision of this document said a settle was illegal during startup
+replay because nothing writes bank snapshots then. That was wrong in the same
+way the rest of this file's history was wrong: it reasoned from what was not
+happening instead of checking what was wired up.
 
 ## Still true, and still worth doing
 

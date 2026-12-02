@@ -39,6 +39,7 @@ longer than executing the transactions they fed.
 | `0026` | write the fastboot bank snapshot at each settle instead of at teardown, so `checkpoint == newest bank` holds by construction rather than by winning a race at exit. **Validated on a live node:** 5 settles, 5 bank snapshots, `checkpoint == newest bank` (476149081 both). Also adds flush timing to the seam. |
 | `0027` | wait up to 240s for the fastboot snapshot before exiting, not 5s. The exit path's settle takes 140-170s, so it always timed out and the checkpoint advanced past every bank -- every graceful stop cost a re-bootstrap. **Validated:** 9 settles vs 8 banks before, equal after |
 | `0028` | stop startup replay when the root can no longer advance. Past the blockstore's last root, `supermajority_root_from_vote_accounts` cannot infer one in the Alpenglow phases, and an unrooted slot is never flushed out of Agave's write cache -- so replay held every further slot's writes in RAM. **Measured:** rooting stopped after 25,591 slots with the heap at 32 GB, replay carried on ~10,500 more and the heap reached 135.9 GB before the kernel killed it, eleven times. Not specific to this fork. **Builds and unit-tested; not yet validated on a node.** |
+| `0029` | ask for a fastboot bank snapshot every 5,000 roots during startup replay, which is what bounds the memory it holds. The machinery was live the whole time -- ABS and the packager are built before replay -- but the only thing asking was `solana-fastboot.timer`, through the admin RPC, whose `post_init` is not populated until after replay. Every firing during all eleven OOM runs was refused. **Builds and unit-tested; validation run in progress.** |
 
 ## What the node taught the seam
 
@@ -324,7 +325,7 @@ the commit order. The blob chains give the real one:
 
 ```
 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013
-0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027 0028
+0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027 0028 0029
 ```
 
 `0018` and `0019` come before `0017`, which the prose above already says
