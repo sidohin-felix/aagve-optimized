@@ -54,8 +54,23 @@ that it would reduce read amplification for an 8 KB page store; it was 23%
 slower on the bootstrap and cost 1.4x the space. See
 `docs/zfs-for-the-state-store.md`.
 
-Keep `zfs_arc_max` modest if other services share the box. 8 GB was enough
-for a 96.9% ARC hit rate on the read path.
+Size `zfs_arc_max` for the store's working set, not modestly. **16 GiB is the
+knee on a 190 GB store**; see `docs/the-settle-is-the-constraint.md`.
+
+| `zfs_arc_max` | demand-data hit rate | result |
+| --- | --- | --- |
+| 8 GiB | 75% | node falls behind the cluster ~1.7 slots/s |
+| 16 GiB | 99% | converges at +2.17 slots/s |
+| 20 GiB | 97.6% | worse — evicts the validator's heap to swap |
+
+An earlier version of this file said "8 GB was enough for a 96.9% ARC hit
+rate". That number is *overall* ARC hits including metadata. The figure that
+governs replay is `demand_data_hits` against `demand_data_misses`, and at 8 GiB
+that is 75% — one read in four going to disk. A node sized by the 96.9% figure
+runs below cluster pace with nothing visibly wrong.
+
+Persist it in `/etc/modprobe.d/zfs.conf` (`dist/zfs.conf`), not just at
+runtime: a runtime write reverts on reboot and the regression is silent.
 
 ARC is also the emergency lever when startup is short of memory: it gives the
 whole cap back within seconds and costs only cache.
