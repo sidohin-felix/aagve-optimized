@@ -1,0 +1,273 @@
+From ce109043281e917be6ccc167a72b89d463f8a039 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 07:46:56 +0100
+Subject: [PATCH] Stop startup replay when the root can no longer advance
+
+Eleven OOM kills in a row on a mainnet follower, and the memory was never in
+the alternative store. It was in Agave's accounts write cache, and it grew
+because startup replay kept replaying slots it could not root.
+
+load_frozen_forks has two sources of roots: follow the blockstore's own roots
+while root() < max_root, and past that infer one from vote state with
+supermajority_root_from_vote_accounts. The second cannot return anything in the
+Alpenglow phases, because it filters what it finds through
+should_report_commitment_or_root, which answers false at every slot for
+ReadyToEnable, AlpenglowEnabled and FullAlpenglowEpoch. Vote state identifies a
+root by slot alone and so can only describe a TowerBFT root; Alpenglow roots
+come from certificates, and this loop has none.
+
+So past the blockstore's last root the root can never advance again. And only a
+rooted slot is flushed out of the write cache, so every further slot replayed
+holds its account writes in RAM for the life of the process. Nothing else
+bounds it: the cache's own 15 GB limit is enforced by flushing and there is
+nothing flushable, and the store's settle budget is never approached because
+the writes never reach the store.
+
+Measured on a follower whose blockstore ran ~10,500 slots past its last root.
+Rooting followed the blockstore for 25,591 slots, flushing ~210 roots and
+~180 MB every few seconds, and stopped dead with the heap at 32 GB. Replay
+carried on for another eighteen minutes, flushing nothing, until the heap was
+135.9 GB and the kernel killed it. Then it restarted and replayed the same
+unrootable tail again, eleven times.
+
+ReplayStage replays these slots afterwards with the certificates needed to root
+them, so stopping costs nothing -- the blocks stay in the blockstore. Replaying
+them first gains nothing, because the banks it builds cannot be rooted, flushed
+or snapshotted.
+
+The option is opt-in because the two callers of load_frozen_forks want opposite
+things. A validator wants to stop. ledger-tool wants to replay every block it
+has, which is its whole job, and it already has --halt-at-slot.
+
+can_infer_root_from_vote_state takes no slot on purpose: a caller deciding
+whether to keep replaying needs to know whether the root can ever advance
+again, not whether one particular slot would be reportable. A test pins it to
+the predicate it summarises so the two cannot drift apart.
+
+This is not specific to this fork or to authoritative mode. Any Agave node in
+the Alpenglow era whose blockstore runs far enough past its last root will do
+the same thing.
+---
+ core/src/validator.rs              |   4 ++
+ ledger/src/blockstore_processor.rs |  52 ++++++++++++++
+ votor-messages/src/migration.rs    | 108 +++++++++++++++++++++++++++++
+ 3 files changed, 164 insertions(+)
+
+diff --git a/core/src/validator.rs b/core/src/validator.rs
+index 3beb72de4..66a031a42 100644
+--- a/core/src/validator.rs
++++ b/core/src/validator.rs
+@@ -2319,6 +2319,10 @@ fn load_blockstore(
+         accounts_db_config: config.accounts_db_config.clone(),
+         runtime_config: config.runtime_config.clone(),
+         use_snapshot_archives_at_startup: config.use_snapshot_archives_at_startup,
++        // Startup replay hands over to `ReplayStage`, which can root what this
++        // cannot, so there is nothing to gain by replaying banks that will
++        // never be rooted -- and RAM to lose.
++        stop_when_root_cannot_advance: true,
+         ..blockstore_processor::ProcessOptions::default()
+     };
+ 
+diff --git a/ledger/src/blockstore_processor.rs b/ledger/src/blockstore_processor.rs
+index de2b94712..dc067fd08 100644
+--- a/ledger/src/blockstore_processor.rs
++++ b/ledger/src/blockstore_processor.rs
+@@ -362,6 +362,17 @@ pub struct ProcessOptions {
+     pub use_snapshot_archives_at_startup: UseSnapshotArchivesAtStartup,
+     pub abort_on_invalid_block: bool,
+     pub no_block_cost_limits: bool,
++    /// Stop startup replay once the root can no longer advance.
++    ///
++    /// Opt-in rather than always-on because the two callers of
++    /// `load_frozen_forks` want opposite things. A validator wants to stop: a
++    /// bank it cannot root is a bank it cannot flush out of the accounts write
++    /// cache, so replaying past that point costs RAM with no bound and no
++    /// benefit, and `ReplayStage` replays the same slots afterwards with the
++    /// certificates needed to root them. `ledger-tool` wants to keep going:
++    /// replaying every block it has *is* the job, it is a supervised one-shot,
++    /// and `--halt-at-slot` is already there to bound it.
++    pub stop_when_root_cannot_advance: bool,
+ }
+ 
+ pub(crate) fn process_blockstore_for_bank_0(
+@@ -2235,6 +2246,47 @@ fn load_frozen_forks(
+                 break;
+             }
+ 
++            // Stop once the root can no longer advance.
++            //
++            // Past `max_root` the blockstore has no root left to follow, so the
++            // only remaining source is `supermajority_root_from_vote_accounts`
++            // -- and in the Alpenglow phases that cannot return anything at any
++            // slot. Alpenglow roots come from certificates, which this loop has
++            // no access to; `ReplayStage` does.
++            //
++            // Replaying on anyway is not merely wasted work, it is unbounded.
++            // Only a rooted slot is flushed out of the accounts write cache, so
++            // a bank that can never be rooted holds its writes in RAM for the
++            // rest of the process's life. Nothing else bounds that: the cache's
++            // own 15 GB limit is enforced by flushing, and there is nothing
++            // flushable; the alternative store's settle budget is never reached
++            // because the writes never reach the store.
++            //
++            // Measured on a mainnet follower whose blockstore ran 10,500 slots
++            // past its last root: rooting stopped 25,591 slots in, with the
++            // heap at 32 GB, and replay carried on for another eighteen minutes
++            // until it was 136 GB and the kernel killed it. Then it restarted
++            // and replayed the same unrootable tail again, eleven times.
++            //
++            // Breaking here leaves those slots in the blockstore for
++            // `ReplayStage`, which is where they could always have been rooted.
++            // `pending_slots` is left non-empty on purpose, exactly as the
++            // `halt_at_slot` break above leaves it.
++            if opts.stop_when_root_cannot_advance
++                && bank_forks.read().unwrap().root() >= max_root
++                && !migration_status.can_infer_root_from_vote_state()
++            {
++                info!(
++                    "startup replay stopping at slot {slot}: root is {}, the blockstore has \
++                     no root above it, and this migration phase cannot infer one from vote \
++                     state. {} slots stay in the blockstore for ReplayStage, which roots \
++                     from certificates.",
++                    bank_forks.read().unwrap().root(),
++                    pending_slots.len(),
++                );
++                break;
++            }
++
+             process_next_slots(
+                 &bank,
+                 &meta,
+diff --git a/votor-messages/src/migration.rs b/votor-messages/src/migration.rs
+index cc8bbce3d..f04db512a 100644
+--- a/votor-messages/src/migration.rs
++++ b/votor-messages/src/migration.rs
+@@ -226,6 +226,29 @@ impl MigrationPhase {
+         }
+     }
+ 
++    /// Can a root still be inferred from TowerBFT vote state at all?
++    ///
++    /// Startup replay has exactly two sources of roots: the blockstore's own
++    /// roots, and `supermajority_root_from_vote_accounts` once those run out.
++    /// The second reads `root_slot` out of vote state and filters what it finds
++    /// through `should_report_commitment_or_root`, which the three phases below
++    /// answer `false` for at every slot -- Alpenglow does not write a TowerBFT
++    /// root, and the function's own comment says so.
++    ///
++    /// So this is not "unlikely to find a root", it is "cannot, at any slot".
++    /// Unlike `should_report_commitment_or_root` it takes no slot, which is the
++    /// point: a caller deciding whether to keep replaying needs to know whether
++    /// the root can ever advance again, not whether one particular slot would
++    /// be reportable.
++    fn can_infer_root_from_vote_state(&self) -> bool {
++        match self {
++            MigrationPhase::PreFeatureActivation | MigrationPhase::Migration { .. } => true,
++            MigrationPhase::ReadyToEnable { .. }
++            | MigrationPhase::AlpenglowEnabled { .. }
++            | MigrationPhase::FullAlpenglowEpoch { .. } => false,
++        }
++    }
++
+     /// Should we publish epoch slots for this slot?
+     /// We publish epoch slots for all slots until we enable alpenglow.
+     /// Once alpenglow is enabled in the mixed migration epoch we should still be publishing for TowerBFT slots
+@@ -414,6 +437,7 @@ impl MigrationStatus {
+     dispatch!(pub fn qualifies_for_genesis_discovery(&self, slot: Slot) -> bool);
+     dispatch!(pub fn should_report_commitment_or_root(&self, slot: Slot) -> bool);
+     dispatch!(pub fn should_root_during_startup(&self, slot: Slot) -> bool);
++    dispatch!(pub fn can_infer_root_from_vote_state(&self) -> bool);
+     dispatch!(pub fn should_publish_epoch_slots(&self, slot: Slot) -> bool);
+     dispatch!(pub fn should_send_votor_event(&self, slot: Slot) -> bool);
+     dispatch!(pub fn should_respond_to_ancestor_hashes_requests(&self, slot: Slot) -> bool);
+@@ -679,3 +703,87 @@ impl MigrationStatus {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn cert() -> Arc<GenesisCert> {
++        Arc::new(GenesisCert {
++            block: Block {
++                slot: 0,
++                block_id: BlockId::default(),
++            },
++            signature: CertSignature {
++                signature: BLSSignature([0; BLS_SIGNATURE_AFFINE_SIZE]),
++                bitmap: vec![],
++            },
++        })
++    }
++
++    const MIGRATION_SLOT: Slot = 100;
++
++    fn every_phase() -> Vec<MigrationPhase> {
++        vec![
++            MigrationPhase::PreFeatureActivation,
++            MigrationPhase::Migration {
++                migration_slot: MIGRATION_SLOT,
++                genesis_block: None,
++                genesis_cert: None,
++            },
++            MigrationPhase::ReadyToEnable {
++                genesis_cert: cert(),
++            },
++            MigrationPhase::AlpenglowEnabled {
++                genesis_cert: cert(),
++            },
++            MigrationPhase::FullAlpenglowEpoch {
++                full_alpenglow_epoch: 1,
++                genesis_cert: cert(),
++            },
++        ]
++    }
++
++    /// `can_infer_root_from_vote_state` answers, without being given a slot,
++    /// whether `should_report_commitment_or_root` could say yes about any slot
++    /// at all. Startup replay stops when it answers no, so if the two drift
++    /// apart the loop either gives up while it could still root, or keeps
++    /// replaying banks it can never root -- which is the OOM this exists to
++    /// prevent. Pin them to each other.
++    #[test]
++    fn root_inference_matches_the_filter_it_summarises() {
++        const SLOTS: [Slot; 6] = [0, 1, MIGRATION_SLOT - 1, MIGRATION_SLOT, MIGRATION_SLOT + 1, Slot::MAX];
++        for phase in every_phase() {
++            let reportable_somewhere = SLOTS
++                .iter()
++                .any(|slot| phase.should_report_commitment_or_root(*slot));
++            assert_eq!(
++                phase.can_infer_root_from_vote_state(),
++                reportable_somewhere,
++                "{phase:?} disagrees with should_report_commitment_or_root"
++            );
++        }
++    }
++
++    /// The case that matters in practice: a node restarting on a cluster that
++    /// has finished migrating cannot root from vote state at any slot, so
++    /// startup replay must not continue past the blockstore's last root.
++    #[test]
++    fn alpenglow_phases_cannot_infer_a_root() {
++        assert!(MigrationPhase::PreFeatureActivation.can_infer_root_from_vote_state());
++        let mut checked = 0;
++        for phase in every_phase() {
++            if phase.is_ready_to_enable()
++                || phase.is_alpenglow_enabled()
++                || phase.is_full_alpenglow_epoch()
++            {
++                assert!(
++                    !phase.can_infer_root_from_vote_state(),
++                    "{phase:?} claims it can infer a root"
++                );
++                checked += 1;
++            }
++        }
++        assert_eq!(checked, 3, "expected three post-migration phases");
++    }
++}
+-- 
+2.43.0
+

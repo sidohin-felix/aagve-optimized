@@ -6,8 +6,8 @@
 > document was written against `patches/route2-read-seam/fork-crate/lib.rs`,
 > which predates `0017` and so lacks the `bound_residency` pass that already
 > bounds the resident set on the read path. See
-> `docs/startup-replay-cannot-settle.md`, which supersedes the diagnosis and the
-> fix here and lists what still stands — the OOM kills, the swap arithmetic, the
+> `docs/startup-replay-stops-rooting.md`, which supersedes the diagnosis and
+> the fix here and lists what still stands — the OOM kills, the swap arithmetic, the
 > throughput finding and the watcher flaw all do.
 
 Nine OOM kills in three and a quarter hours. The node never reached
