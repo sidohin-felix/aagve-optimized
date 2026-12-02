@@ -150,6 +150,61 @@ replay because nothing writes bank snapshots then. That was wrong in the same
 way the rest of this file's history was wrong: it reasoned from what was not
 happening instead of checking what was wired up.
 
+## Validated on the node, 2026-12-02
+
+Both fixes deployed together. The node reached `ReplayStage` for the first time.
+
+Startup replay, with `0029` asking every 5,000 roots:
+
+```
+requesting a fastboot bank snapshot at root 476139701   settled, bank written
+requesting a fastboot bank snapshot at root 476144701   settled, bank written
+requesting a fastboot bank snapshot at root 476149701   settled, bank written
+requesting a fastboot bank snapshot at root 476154701   settled, bank written
+requesting a fastboot bank snapshot at root 476159701   settled, bank written
+```
+
+Five requests at exactly the interval, five settles committed, and a bank
+snapshot at precisely each settled slot — so `checkpoint == newest bank` held
+five times running. The heap sawtoothed between 11 and 17 GB instead of
+climbing; the first settle took it from 18.0 down to 12.0 GB, the first time
+memory had ever gone down on this node. Zero bank hash mismatches throughout.
+
+Then `0028`:
+
+```
+startup replay stopping at slot 476160349: root is 476160349, the blockstore
+has no root above it, and this migration phase cannot infer one from vote state.
+```
+
+`ReplayStage has started` twenty seconds later, and it was freezing banks above
+476160349 within the minute — which is what `0030` is about, because `0028`'s
+line claimed "0 slots stay in the blockstore" while roughly 10,400 did.
+
+Steady state closes the loop too: once `post_init` is populated the fastboot
+timer's request is accepted instead of refused, and a settle landed under
+`ReplayStage` at slot 476163706 with its bank snapshot. Catch-up measured at
+19.7 slots/s against a cluster advancing ~2.5, so net +17.2.
+
+### What this did not fix
+
+The settle itself is slow and got slower:
+
+```
+476139701  337190 records   34.6 s  102.5 us/record
+476144701  326135 records  176.0 s  539.8 us/record
+476149701  333501 records  145.5 s  436.2 us/record
+476154701  322362 records  169.5 s  525.8 us/record
+```
+
+The first was fast only because the snapshot load had just warmed those pages.
+About 500 µs/record is the honest figure, against a 723.7 µs cold baseline and a
+42.4 µs warm one — the ARC is at its full 8 GB cap against a 187 GB store, so
+most of a settle's random pre-image reads miss. At ~150 s per settle and a
+five-minute timer, steady state spends a large fraction of its time settling.
+That is a throughput problem, not a correctness one, and it is the next thing
+worth measuring rather than guessing at.
+
 ## Still true, and still worth doing
 
 `docs/deploying-the-node.md` says the blockstore must not overlap the

@@ -1,0 +1,59 @@
+From f9edeef9b04ce6c56f7a768514939007c2f53dae Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 09:15:18 +0100
+Subject: [PATCH] Say accurately what remains in the blockstore
+
+0028's stop line reported pending_slots.len() as "slots stay in the blockstore
+for ReplayStage". On the validation run it printed "0 slots stay in the
+blockstore", which is wrong twice over.
+
+The break precedes process_next_slots, so pending_slots is empty at that point
+by construction -- it has just been drained and not yet refilled. And the
+blockstore did still hold roughly 10,400 slots above the stop point:
+ReplayStage started twenty seconds later and was freezing banks above that slot
+within the minute.
+
+A count that reads as "nothing remains" when ten thousand slots do is the kind
+of line that sends someone looking in the wrong place for an hour, which is
+what 0018 was about. So it says what it knows -- that ReplayStage continues
+from here and roots from certificates -- and stops counting the wrong thing.
+
+The comment above the break said pending_slots was "left non-empty on purpose",
+which was the same mistake in prose.
+---
+ ledger/src/blockstore_processor.rs | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/ledger/src/blockstore_processor.rs b/ledger/src/blockstore_processor.rs
+index 6e2e6a2b7..31d83454e 100644
+--- a/ledger/src/blockstore_processor.rs
++++ b/ledger/src/blockstore_processor.rs
+@@ -2322,8 +2322,10 @@ fn load_frozen_forks(
+             //
+             // Breaking here leaves those slots in the blockstore for
+             // `ReplayStage`, which is where they could always have been rooted.
+-            // `pending_slots` is left non-empty on purpose, exactly as the
+-            // `halt_at_slot` break above leaves it.
++            // Note the break precedes `process_next_slots`, so `pending_slots`
++            // is empty at this point by construction. It says nothing about what
++            // the blockstore still holds above this slot, which is what
++            // `ReplayStage` goes on to replay.
+             if opts.stop_when_root_cannot_advance
+                 && bank_forks.read().unwrap().root() >= max_root
+                 && !migration_status.can_infer_root_from_vote_state()
+@@ -2331,10 +2333,9 @@ fn load_frozen_forks(
+                 info!(
+                     "startup replay stopping at slot {slot}: root is {}, the blockstore has \
+                      no root above it, and this migration phase cannot infer one from vote \
+-                     state. {} slots stay in the blockstore for ReplayStage, which roots \
+-                     from certificates.",
++                     state. ReplayStage continues from here and roots from certificates; \
++                     whatever the blockstore holds above this slot is replayed there.",
+                     bank_forks.read().unwrap().root(),
+-                    pending_slots.len(),
+                 );
+                 break;
+             }
+-- 
+2.43.0
+
