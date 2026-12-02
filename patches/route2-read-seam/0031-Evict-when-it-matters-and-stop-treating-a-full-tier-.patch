@@ -1,0 +1,237 @@
+From 418156baea228f61fab91d93dd559c00688d1842 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 13:48:13 +0100
+Subject: [PATCH] Evict when it matters, and stop treating a full tier as a
+ lost write
+
+The RAM index filled twice today and took the node out of authoritative mode
+both times: at 8,388,608 entries after ~17 minutes of catch-up, and again at
+16,777,216 after ~100 minutes.
+
+    put failed at slot 476522054: the index is full: TableFull
+      -> lose_track -> no longer serving and no longer reporting verdicts
+
+Doubling active_accounts between those two runs bought 83 minutes and was never
+a fix. The arithmetic says why: the dirty set at the time of each failure was
+71k-358k records, measured from the flush lines, against an index of 16.8M. So
+roughly 16.6M of those entries were CLEAN -- `serve` makes an account resident
+on every read miss -- and clean entries are exactly what eviction exists to
+shed. The tier was full of evictable records and nothing evicted them.
+
+bound_residency is why. It used try_write, documented as "a reader must never
+block behind eviction; if the lock is busy the next check does it". That
+reasoning fails in the one state that matters. While the node catches up,
+replay holds read guards continuously and a settle holds the write lock for
+43-261 seconds, so try_write loses essentially every race -- and each loss cost
+another 50,000 reads of growth, because the interval had already been consumed.
+
+So the lock policy is now asymmetric, which is the whole point:
+
+  - below 95% of active_accounts, try_write as before, and a failed attempt
+    hands the interval back so the retry is the next read rather than 50,000
+    reads later;
+  - at or above 95%, block on write(). Blocking a reader for one eviction is
+    strictly better than refusing an insert, because a refused insert used to
+    end authoritative mode for the life of the process. The decision itself is
+    made under a read lock, so the common case still costs no exclusion.
+
+Second half: a refused put is back-pressure, not a lost write. `serve` has
+always treated RamFull and IndexFull that way -- it falls back to an uncached
+read and counts it in ram_full_fallbacks -- while `store` called lose_track on
+the identical errors. Now it evicts, retries once, and counts it the same way.
+Only a put that fails after room was made for it is a real lost write.
+
+shrink() is factored out so both paths cannot drift apart. It also ages and
+re-evicts if the first pass frees nothing: CLOCK's second chance is the reason
+not to age up front, but when every entry the hand reached was referenced,
+declining to age is how a full tier stays full and the retry fails anyway.
+
+Tests: agave-state-store-source 5 passed. Builds on the recovered base.
+
+Not yet validated on a node. What would show it working: ram_full_fallbacks
+rising instead of a "lost a write" line, and the node staying in authoritative
+mode through a full catch-up.
+---
+ state-store-source/src/lib.rs | 134 ++++++++++++++++++++++++++++++----
+ 1 file changed, 118 insertions(+), 16 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 19f8c5de9..8a3c8173e 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -316,21 +316,72 @@ impl StateStoreSource {
+ 
+     /// Keep the RAM tier inside the size it was configured for.
+     ///
+-    /// Checked every `BOUND_EVERY` reads rather than on each one, and with
+-    /// `try_write` rather than `write`: a reader must never block behind
+-    /// eviction. If the lock is busy the next check does it.
++    /// Checked every `BOUND_EVERY` reads rather than on each one. The lock
++    /// policy is the point of this function and it is deliberately asymmetric.
++    ///
++    /// Below the hard threshold: `try_write`, because a reader must never block
++    /// behind routine eviction, and if the lock is busy the next check does it.
++    ///
++    /// At or above it: `write`, and it blocks. "The next check does it" was
++    /// wrong in exactly the case that matters. While the node catches up,
++    /// replay holds read guards continuously and a settle holds the *write*
++    /// lock for 43-261 seconds, so `try_write` fails essentially every time.
++    /// Residency then grows unbounded -- `serve` makes an account resident on
++    /// every read miss, and those entries are clean, so nothing else sheds
++    /// them -- until the index refuses an insert. A refused insert in `store`
++    /// used to be a lost write, which drops the node out of authoritative mode
++    /// permanently.
++    ///
++    /// Measured twice: the index filled at 8.4M entries after ~17 minutes of
++    /// catch-up, and again at 16.8M after ~100 minutes. The dirty set at the
++    /// time was 71k-358k records, so ~16.6M of those entries were clean and
++    /// evictable. Doubling `active_accounts` bought time and was never a fix;
++    /// blocking for the lock when the alternative is losing a write is.
+     fn bound_residency(&self) {
+         const BOUND_EVERY: u64 = 50_000;
+         if self.reads_since_bound.fetch_add(1, Ordering::Relaxed) % BOUND_EVERY != 0 {
+             return;
+         }
+-        let Ok(mut guard) = self.store.try_write() else {
+-            return;
++        // Decide under a read lock, so the common case costs no exclusion.
++        let (active, resident) = {
++            let Ok(guard) = self.store.read() else { return };
++            (guard.config().active_accounts, guard.resident())
+         };
+-        let active = guard.config().active_accounts;
+-        if active == 0 || guard.resident() <= active * 75 / 100 {
++        if active == 0 || resident <= active * 75 / 100 {
+             return;
+         }
++        let mut guard = if resident >= active * 95 / 100 {
++            match self.store.write() {
++                Ok(guard) => guard,
++                Err(_) => return,
++            }
++        } else {
++            match self.store.try_write() {
++                Ok(guard) => guard,
++                Err(_) => {
++                    // Hand the interval back, so the retry is the next read
++                    // rather than 50,000 reads from now. Under contention that
++                    // difference is the whole failure: every attempt lost the
++                    // race and each one cost another 50,000 reads of growth.
++                    self.reads_since_bound.fetch_sub(1, Ordering::Relaxed);
++                    return;
++                }
++            }
++        };
++        let freed = Self::shrink(&mut guard);
++        log::debug!(
++            "state-store source: bounded the RAM tier, evicted {freed} of {} resident",
++            guard.resident()
++        );
++    }
++
++    /// Evict the RAM tier back to half the configured size, and report how
++    /// many entries that freed.
++    ///
++    /// Factored out because `store` needs exactly this when a `put` is refused
++    /// for want of space, and the two must not drift apart.
++    fn shrink(guard: &mut StateStore) -> usize {
++        let active = guard.config().active_accounts;
+         let want = guard.resident().saturating_sub(active / 2);
+         // No `age` first. `evict` is already CLOCK: it clears a referenced
+         // entry's bit and gives it a second chance, taking it only if a later
+@@ -341,17 +392,23 @@ impl StateStoreSource {
+         // working set in RAM, pre-aging would throw the working set away every
+         // time residency crossed the threshold, and the counters would show a
+         // populated tier that still missed on everything that mattered.
+-        let freed = guard.evict(want);
++        let mut freed = guard.evict(want);
++        if freed == 0 {
++            // Every entry the hand reached was referenced on this pass, so
++            // CLOCK has nothing it is willing to take. Aging is what gives it
++            // something; declining to age here is how a full tier stays full
++            // and the next `put` fails anyway. This is the second chance, not
++            // a substitute for it.
++            guard.age();
++            freed = guard.evict(want);
++        }
+         if freed > 0 {
+             // Eviction leaves tombstones and an insert is refused on probe
+             // length rather than on free space, so not compacting here would
+             // turn a full tier into a permanently failing one.
+             guard.compact_index();
+         }
+-        log::debug!(
+-            "state-store source: bounded the RAM tier, evicted {freed} of {} resident",
+-            guard.resident()
+-        );
++        freed
+     }
+ 
+     /// Whether this account is on the watch list.
+@@ -807,14 +864,59 @@ impl ShadowAccountSource for StateStoreSource {
+             data: std::sync::Arc::new(data.to_vec()),
+             slot,
+         };
++        // Kept for one retry. `data` is an `Arc`, so this clone is a refcount
++        // bump rather than a copy of the account.
++        let retry = record.clone();
+         let Ok(guard) = self.store.read() else {
+             self.lose_track("the store lock is poisoned");
+             return;
+         };
+-        if let Err(e) = guard.put(record) {
+-            drop(guard);
+-            self.lose_track(&format!("put failed at slot {slot}: {e}"));
+-            return;
++        match guard.put(record) {
++            Ok(()) => drop(guard),
++            Err(e @ (state_store::StoreError::RamFull(_) | state_store::StoreError::IndexFull(_))) => {
++                // A full tier is back-pressure, not a lost write, and `serve`
++                // has always treated these same two errors that way -- it
++                // falls back to an uncached read and counts it. Here the same
++                // condition was fatal: it called `lose_track`, which stops the
++                // node serving and reporting for the rest of the process. That
++                // cost two runs today, at 8.4M and 16.8M index entries, in both
++                // cases with a tier full of clean entries that were there to be
++                // evicted.
++                //
++                // So evict and retry once. Only a `put` that fails with room
++                // made for it is a real lost write.
++                drop(guard);
++                log::warn!(
++                    "state-store source: RAM tier full at slot {slot} ({e}); evicting and retrying"
++                );
++                let freed = match self.store.write() {
++                    Ok(mut guard) => Self::shrink(&mut guard),
++                    Err(_) => {
++                        self.lose_track("the store lock is poisoned");
++                        return;
++                    }
++                };
++                let Ok(guard) = self.store.read() else {
++                    self.lose_track("the store lock is poisoned");
++                    return;
++                };
++                if let Err(e) = guard.put(retry) {
++                    drop(guard);
++                    self.lose_track(&format!(
++                        "put failed at slot {slot} after evicting {freed} entries: {e}"
++                    ));
++                    return;
++                }
++                drop(guard);
++                // Same counter `serve` uses for the same condition: the tier
++                // was full and the node coped rather than lost anything.
++                self.ram_full_fallbacks.fetch_add(1, Ordering::Relaxed);
++            }
++            Err(e) => {
++                drop(guard);
++                self.lose_track(&format!("put failed at slot {slot}: {e}"));
++                return;
++            }
+         }
+         self.stored.fetch_add(1, Ordering::Relaxed);
+     }
+-- 
+2.43.0
+

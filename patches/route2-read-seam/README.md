@@ -41,6 +41,7 @@ longer than executing the transactions they fed.
 | `0028` | stop startup replay when the root can no longer advance. Past the blockstore's last root, `supermajority_root_from_vote_accounts` cannot infer one in the Alpenglow phases, and an unrooted slot is never flushed out of Agave's write cache -- so replay held every further slot's writes in RAM. **Measured:** rooting stopped after 25,591 slots with the heap at 32 GB, replay carried on ~10,500 more and the heap reached 135.9 GB before the kernel killed it, eleven times. Not specific to this fork. **Validated on a node:** fired at slot 476160349 (`root is 476160349, the blockstore has no root above it`), ReplayStage started twenty seconds later and went on to replay the slots above it. |
 | `0029` | ask for a fastboot bank snapshot every 5,000 roots during startup replay, which is what bounds the memory it holds. The machinery was live the whole time -- ABS and the packager are built before replay -- but the only thing asking was `solana-fastboot.timer`, through the admin RPC, whose `post_init` is not populated until after replay. Every firing during all eleven OOM runs was refused. **Validated on a node:** five requests at exactly 5,000-root intervals, five settles committed, five bank snapshots at precisely those slots, heap sawtoothing 11-17 GB instead of climbing, and the node reached ReplayStage. |
 | `0030` | say accurately what remains in the blockstore. `0028`'s stop line reported `pending_slots.len()`, which the break drains before reading, so it printed "0 slots stay in the blockstore" while ~10,400 slots did -- and ReplayStage replayed them a minute later. |
+| `0031` | evict when it matters, and stop treating a full tier as a lost write. `bound_residency` used `try_write`, which loses essentially every race during catch-up (replay holds read guards; a settle holds the write lock 43-261s), so clean residents grew until the index refused an insert -- and `store` called `lose_track` on the same error `serve` has always treated as back-pressure. **Measured:** filled at 8.4M after ~17 min and 16.8M after ~100 min, with only 71k-358k dirty, so ~16.6M evictable entries sat there. **Builds and unit-tested; not yet validated on a node.** |
 
 ## What the node taught the seam
 
@@ -326,7 +327,7 @@ the commit order. The blob chains give the real one:
 
 ```
 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013
-0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027 0028 0029 0030
+0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027 0028 0029 0030 0031
 ```
 
 `0018` and `0019` come before `0017`, which the prose above already says
