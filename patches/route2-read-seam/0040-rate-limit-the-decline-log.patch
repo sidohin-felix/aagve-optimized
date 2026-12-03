@@ -1,0 +1,64 @@
+From 6a07900fc21ff33a5f128c2bf1bdc2847f210266 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 22:01:52 +0100
+Subject: [PATCH] Rate-limit the decline log on something that increments
+
+The decline line was gated on `target % 2_048 == 0`. The switch target
+advances about four slots per call, so it almost never lands on a multiple:
+the decline path ran constantly and logged nothing. The bound was confirmed
+by the *absence* of probe lines rather than by anything it said, which is
+luck rather than instrumentation.
+
+0030 in this series exists because 0028's stop line reported a value that was
+always zero. This is the same mistake, in the same file, made while writing
+the comment that cites it. Counting the calls instead.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/replay_stage.rs | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 07fde5f85..2d472b7c3 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -431,6 +431,10 @@ pub struct ReplayStage {
+ /// short -- which is also when the switch could actually do something.
+ const MAX_SWITCH_ANCESTORS: u64 = 1_024;
+ 
++/// Switch attempts declined for being too far ahead, so the log line can be
++/// rate-limited on something that actually increments once per decline.
++static SWITCHES_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
+ /// Where `process_switch_bank_events` spends its time.
+ ///
+ /// It is 43-95% of the replay loop on a node that is behind -- twenty
+@@ -485,14 +489,23 @@ impl Drop for SwitchProbe {
+             // every loop is something an operator should be able to see, and
+             // `0030` is this repo's reminder that a quiet code path tells you
+             // nothing about what it is doing.
+-            if self.target % 2_048 == 0 {
++            //
++            // This counted `target % 2_048` first, which is the same mistake
++            // `0030` records, made in the same file. The switch target advances
++            // about four slots per call, so it almost never lands on a multiple
++            // and the decline path ran constantly while logging nothing -- the
++            // bound was confirmed by the *absence* of probe lines rather than by
++            // anything it said. Count the calls instead.
++            let n = SWITCHES_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            if n % 256 == 0 {
+                 info!(
+                     "declining a switch to block {} -- {} slots above the root {}, \
+                      which is more than {MAX_SWITCH_ANCESTORS} ancestors to walk; \
+-                     keeping the request",
++                     keeping the request ({} declined so far)",
+                     self.target,
+                     self.target.saturating_sub(self.root),
+                     self.root,
++                    n + 1,
+                 );
+             }
+             return;
+-- 
+2.43.0
+

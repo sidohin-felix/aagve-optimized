@@ -1,0 +1,243 @@
+From d2b8d0d0ac9c45345fa43ab9f243b5778b400534 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 21:12:38 +0100
+Subject: [PATCH] Instrument process_switch_bank_events, which is most of the
+ replay loop
+
+Twenty consecutive replay-loop samples on a node 30,000 slots behind:
+
+  19:55:04  loops=5   switch=78.7%  replay=21.0%  wait=0
+  19:55:13  loops=3   switch=94.2%  replay= 5.7%  wait=0
+  19:55:18  loops=2   switch=94.0%  replay= 5.9%  wait=0
+  19:55:21  loops=24  switch=42.8%  replay=56.3%  wait=0
+  19:55:31  loops=2   switch=93.4%  replay= 6.5%  wait=0
+
+43-95% of the loop, sustained, with wait_receive_elapsed_us zero in every
+sample -- so replay is not short of shreds, and there are ~30,000 complete
+slots in front of it. Meanwhile perf puts the whole function at 0.23% of
+that thread's cycles. It blocks rather than computes, and nothing in the
+code says on what.
+
+The ancestry walk is the obvious suspect: a node N slots behind the switch
+target walks N ancestors, one get_slot_meta_for_block_id at a time. But perf
+also put that function at 0.72% inclusive, which argues against it. Guessing
+between the two has already produced four wrong diagnoses today -- the settle
+stall, shred acquisition, this function's walk, and get_best_shreds being
+CPU-bound -- every one refuted by a measurement that cost twenty seconds and
+had not been taken.
+
+So: measure first. The probe reports the switch target against the root and
+how far ahead it is, how many ancestors the walk visited, and the time split
+between get_slot_meta_for_block_id, the bank_forks read locks, and
+clear_slots -- plus whatever is left unaccounted, which is the number that
+says the suspect list is incomplete.
+
+Drop does the reporting, so all six of the function's early returns are
+covered without a log line at each, and `outcome` names which one was taken.
+It logs only above 20 ms, because the function runs several times a second
+and the cheap calls are not the question.
+
+No behaviour change. This picks the fix rather than being one:
+the walk dominating means bound it, as 0028 bounds startup replay; the locks
+dominating means contention with replay's own writers and a different change;
+clear_slots dominating means asking why it runs 16,000 times with an empty
+set.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/replay_stage.rs | 117 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 515d0c1ed..477757e9b 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -393,6 +393,94 @@ pub struct ReplayStage {
+     t_replay: JoinHandle<()>,
+ }
+ 
++/// Where `process_switch_bank_events` spends its time.
++///
++/// It is 43-95% of the replay loop on a node that is behind -- twenty
++/// consecutive samples, `wait_receive_elapsed_us` zero in every one, so replay
++/// is not short of shreds -- and `perf` puts the whole function at 0.23% of
++/// that thread's cycles. So it blocks rather than computes, and nothing says on
++/// what. The ancestry walk is the obvious suspect, because a node N slots
++/// behind the switch target walks N ancestors one `get_slot_meta_for_block_id`
++/// at a time; but perf also put that function at 0.72% inclusive, which argues
++/// against it, and guessing between the two has already produced four wrong
++/// diagnoses today.
++///
++/// `Drop` does the reporting so that every one of the function's six early
++/// returns is covered without a log line at each, and the outcome string says
++/// which one was taken.
++struct SwitchProbe {
++    start: std::time::Instant,
++    root: Slot,
++    target: Slot,
++    /// Ancestors visited before the walk broke or gave up.
++    ancestors: u64,
++    /// Time inside `get_slot_meta_for_block_id`, the per-ancestor blockstore read.
++    meta_us: u64,
++    /// Time acquiring `bank_forks` read locks, which is where contention with
++    /// replay's own writers would show up.
++    forks_us: u64,
++    /// Time in `clear_slots`, which is the only part that does real work.
++    clear_us: u64,
++    outcome: &'static str,
++}
++
++impl SwitchProbe {
++    fn new(root: Slot) -> Self {
++        Self {
++            start: std::time::Instant::now(),
++            root,
++            target: 0,
++            ancestors: 0,
++            meta_us: 0,
++            forks_us: 0,
++            clear_us: 0,
++            outcome: "no-pending-switch",
++        }
++    }
++}
++
++impl Drop for SwitchProbe {
++    fn drop(&mut self) {
++        let total_us = self.start.elapsed().as_micros() as u64;
++        // Only the expensive calls. At several per second an unconditional line
++        // would bury the log, and the cheap calls are not the question.
++        if total_us < 20_000 {
++            return;
++        }
++        let other_us = total_us
++            .saturating_sub(self.meta_us)
++            .saturating_sub(self.forks_us)
++            .saturating_sub(self.clear_us);
++        info!(
++            "switch probe: {total_us}us total -- outcome {}, target {} root {} \
++             (ahead by {}), {} ancestors walked; meta {}us forks {}us clear {}us \
++             unaccounted {}us",
++            self.outcome,
++            self.target,
++            self.root,
++            self.target.saturating_sub(self.root),
++            self.ancestors,
++            self.meta_us,
++            self.forks_us,
++            self.clear_us,
++            other_us,
++        );
++        datapoint_info!(
++            "replay-switch-probe",
++            ("total_us", total_us as i64, i64),
++            ("outcome", self.outcome, String),
++            ("target", self.target as i64, i64),
++            ("root", self.root as i64, i64),
++            ("ahead", self.target.saturating_sub(self.root) as i64, i64),
++            ("ancestors", self.ancestors as i64, i64),
++            ("meta_us", self.meta_us as i64, i64),
++            ("forks_us", self.forks_us as i64, i64),
++            ("clear_us", self.clear_us as i64, i64),
++            ("unaccounted_us", other_us as i64, i64),
++        );
++    }
++}
++
+ impl ReplayStage {
+     fn has_active_leader_bank(
+         bank_forks: &RwLock<BankForks>,
+@@ -790,7 +878,10 @@ impl ReplayStage {
+         async_verification_freelist: &mut Vec<AsyncVerificationProgress>,
+         transaction_status_sender: Option<&TransactionStatusSender>,
+     ) -> Result<(), ReplayStageError> {
++        let t_probe = std::time::Instant::now();
+         let root = bank_forks.read().unwrap().root();
++        let mut probe = SwitchProbe::new(root);
++        probe.forks_us += t_probe.elapsed().as_micros() as u64;
+ 
+         if let Some(event) = latest_switch_request
+             .take()
+@@ -820,8 +911,13 @@ impl ReplayStage {
+         };
+         let block = event.block();
+ 
+-        if bank_forks.read().unwrap().block_id(block.slot) == Some(block.block_id) {
++        probe.target = block.slot;
++        let t_forks = std::time::Instant::now();
++        let already_there = bank_forks.read().unwrap().block_id(block.slot) == Some(block.block_id);
++        probe.forks_us += t_forks.elapsed().as_micros() as u64;
++        if already_there {
+             // Nothing to switch
++            probe.outcome = "already-there";
+             *pending_switch = None;
+             return Ok(());
+         }
+@@ -833,22 +929,27 @@ impl ReplayStage {
+         let mut blocks_to_switch = vec![];
+         let mut original_dead_slots_to_clear = BTreeSet::new();
+         loop {
++            probe.ancestors += 1;
+             if ancestor_slot <= root {
+                 // This is either (1) an outdated attempt to switch out the
+                 // root or (2) attempt to switch to a fork that would end up
+                 // switching out the root, so we should ignore
++                probe.outcome = "would-switch-out-root";
+                 *pending_switch = None;
+                 return Ok(());
+             }
+ 
+-            let Some((slot_meta, location)) =
+-                blockstore.get_slot_meta_for_block_id(ancestor_slot, ancestor_block_id)?
++            let t_meta = std::time::Instant::now();
++            let found = blockstore.get_slot_meta_for_block_id(ancestor_slot, ancestor_block_id)?;
++            probe.meta_us += t_meta.elapsed().as_micros() as u64;
++            let Some((slot_meta, location)) = found
+             else {
+                 trace!(
+                     "{my_pubkey}: Waiting for repair, deferring switch to block {ancestor_slot} \
+                      {ancestor_block_id}"
+                 );
+                 // Still waiting on repair to finish - keep pending request
++                probe.outcome = "waiting-for-repair";
+                 return Ok(());
+             };
+ 
+@@ -865,7 +966,10 @@ impl ReplayStage {
+                 .expect("Full slots must have a parent");
+             let parent_block_id = BlockId::from(slot_meta.parent_block_id);
+ 
+-            if bank_forks.read().unwrap().block_id(parent_slot) == Some(parent_block_id)
++            let t_forks = std::time::Instant::now();
++            let parent_known = bank_forks.read().unwrap().block_id(parent_slot) == Some(parent_block_id);
++            probe.forks_us += t_forks.elapsed().as_micros() as u64;
++            if parent_known
+                 // Genesis cannot be duplicate
+                 || parent_slot == 0
+             {
+@@ -902,10 +1006,13 @@ impl ReplayStage {
+                 "{my_pubkey}: Waiting for leader bank {slot} shreds to be persisted before \
+                  switching"
+             );
++            probe.outcome = "leader-shreds-pending";
+             return Ok(());
+         }
+ 
+         info!("{my_pubkey}: Clearing banks for switching: {slots_to_clear:?}");
++        probe.outcome = "switched";
++        let t_clear = std::time::Instant::now();
+         Self::clear_slots(
+             slots_to_clear,
+             bank_forks,
+@@ -920,6 +1027,8 @@ impl ReplayStage {
+             }),
+         )?;
+ 
++        probe.clear_us += t_clear.elapsed().as_micros() as u64;
++
+         // Banks are clear, move shreds in blockstore
+         for (slot, location) in blocks_to_switch {
+             info!("{my_pubkey}: Switching {slot} from {location:?}");
+-- 
+2.43.0
+

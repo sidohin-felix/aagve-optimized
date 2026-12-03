@@ -1,0 +1,149 @@
+From d05af0debce1e25ee677371614f0cc356b42ea45 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 21:37:04 +0100
+Subject: [PATCH] Bound the switch-bank ancestry walk, which was most of the
+ replay loop
+
+process_switch_bank_events descends from the switch target through
+next_slots until it finds an ancestor already in bank_forks, one
+get_slot_meta_for_block_id per step. On a node at the tip that is a handful
+of slots. On a node that is behind it is the whole distance.
+
+Measured by the probe in the previous commit, 31 consecutive samples on a
+mainnet follower 29,700 slots behind:
+
+  mean total 362,453us | ahead 29,678 slots | ancestors walked 29,649
+    get_slot_meta_for_block_id  86.5%
+    bank_forks locks             0.0%   (4-30us)
+    clear_slots                  0.0%   (0-1us, the set is always empty)
+                 unaccounted    13.5%
+
+Every one of those calls ended in "outcome switched" having cleared nothing:
+0.36 s of blockstore reads, several times a second, to establish that 29,649
+ancestors exist. It was 43-95% of the replay loop, with
+wait_receive_elapsed_us zero throughout -- replay had ~30,000 complete slots
+in front of it and no time to replay them.
+
+So the walk is bounded at 1,024 ancestors: an order of magnitude above any
+legitimate walk, since the nearest ancestor in bank_forks is within the fork
+depth on a node that is keeping up, and 29x below the distance measured
+here. At the limit the walk costs ~12 ms rather than ~360 ms. The pending
+request is kept rather than dropped, so it is reattempted once the root is
+close enough for the walk to be short -- which is also the first moment the
+switch could accomplish anything.
+
+This is 0028's shape: Alpenglow machinery whose cost scales with how far
+behind the node is, written for a node that is not. Not specific to this
+fork.
+
+perf was what delayed finding it. It put get_slot_meta_for_block_id at 0.72%
+*of cycles*, which is true and was read as though it were a share of wall
+clock -- the function burns almost no CPU and 86.5% of the time, because
+every read blocks. That is why the probe measures elapsed time per section
+instead of sampling cycles.
+
+Tested: test_switch_bank_purges_cleared_descendants still passes, which
+covers the short-walk path the bound must not disturb, and the 35
+replay_stage tests pass. There is no unit test for the bound itself --
+exercising it needs 1,024 chained slot metas, and the node this was measured
+on reproduces the condition exactly with a 29,600-slot gap, so it is
+verified there instead. The probe reports `outcome too-far-ahead` and an
+ancestor count capped at 1,025, which is what to look for.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/replay_stage.rs | 64 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 477757e9b..07fde5f85 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -393,6 +393,44 @@ pub struct ReplayStage {
+     t_replay: JoinHandle<()>,
+ }
+ 
++/// How many ancestors a switch attempt may walk before giving up.
++///
++/// `process_switch_bank_events` descends from the switch target through
++/// `next_slots` until it finds an ancestor already in `bank_forks`, one
++/// `get_slot_meta_for_block_id` per step. On a node at the tip that is a
++/// handful of slots, bounded by the fork depth. On a node that is behind it is
++/// the whole distance, and the walk is then the single largest consumer of the
++/// replay loop while producing nothing.
++///
++/// Measured on a mainnet follower 29,700 slots behind, 31 consecutive probe
++/// samples:
++///
++/// ```text
++/// mean total 362,453us | ahead 29,678 slots | ancestors walked 29,649
++///   get_slot_meta_for_block_id  86.5%
++///   bank_forks locks             0.0%   (4-30us)
++///   clear_slots                  0.0%   (0-1us, the set is always empty)
++/// ```
++///
++/// Every one of those 31 calls ended in `outcome switched` having cleared
++/// nothing: 0.36 s of blockstore reads, several times a second, to establish
++/// that 29,649 ancestors exist. It is 43-95% of the replay loop, and
++/// `wait_receive_elapsed_us` is zero throughout, so replay is not short of
++/// shreds -- it is short of time.
++///
++/// 1,024 is an order of magnitude above any legitimate walk, since a switch
++/// target's nearest ancestor in `bank_forks` is within the fork depth on a node
++/// that is keeping up, and 29x below the distance measured here. At the limit
++/// the walk costs ~12 ms rather than ~360 ms.
++///
++/// This is `0028`'s shape: Alpenglow machinery whose cost scales with how far
++/// behind the node is, written for a node that is not. `0028` stopped startup
++/// replay once the root could no longer advance; this stops a switch attempt
++/// whose target is unreachably far ahead. The request is kept, not dropped, so
++/// it is reattempted once the root has caught up enough for the walk to be
++/// short -- which is also when the switch could actually do something.
++const MAX_SWITCH_ANCESTORS: u64 = 1_024;
++
+ /// Where `process_switch_bank_events` spends its time.
+ ///
+ /// It is 43-95% of the replay loop on a node that is behind -- twenty
+@@ -442,6 +480,23 @@ impl SwitchProbe {
+ impl Drop for SwitchProbe {
+     fn drop(&mut self) {
+         let total_us = self.start.elapsed().as_micros() as u64;
++        if self.outcome == "too-far-ahead" {
++            // Rate-limited rather than silent: a switch that is being declined
++            // every loop is something an operator should be able to see, and
++            // `0030` is this repo's reminder that a quiet code path tells you
++            // nothing about what it is doing.
++            if self.target % 2_048 == 0 {
++                info!(
++                    "declining a switch to block {} -- {} slots above the root {}, \
++                     which is more than {MAX_SWITCH_ANCESTORS} ancestors to walk; \
++                     keeping the request",
++                    self.target,
++                    self.target.saturating_sub(self.root),
++                    self.root,
++                );
++            }
++            return;
++        }
+         // Only the expensive calls. At several per second an unconditional line
+         // would bury the log, and the cheap calls are not the question.
+         if total_us < 20_000 {
+@@ -930,6 +985,15 @@ impl ReplayStage {
+         let mut original_dead_slots_to_clear = BTreeSet::new();
+         loop {
+             probe.ancestors += 1;
++            if probe.ancestors > MAX_SWITCH_ANCESTORS {
++                // Unreachably far ahead. Keep the pending request: the node has
++                // to replay these slots in order anyway, and once the root is
++                // close enough the walk is short and the switch can do
++                // something. Walking it now accomplishes nothing except
++                // spending the replay loop -- see MAX_SWITCH_ANCESTORS.
++                probe.outcome = "too-far-ahead";
++                return Ok(());
++            }
+             if ancestor_slot <= root {
+                 // This is either (1) an outdated attempt to switch out the
+                 // root or (2) attempt to switch to a fork that would end up
+-- 
+2.43.0
+
