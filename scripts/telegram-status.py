@@ -26,11 +26,20 @@ Stdlib only, so there is nothing to install. Runs as root for the log and the
 store; see solana-telegram.service.
 
 Config, from the environment or an env file systemd passes in:
-  TELEGRAM_BOT_TOKEN   from @BotFather
-  TELEGRAM_CHAT_ID     your chat id
+  TELEGRAM_BOT_TOKEN   from @BotFather. The only value you have to supply.
+  TELEGRAM_CHAT_ID     optional. Left unset, the bot discovers it: press
+                       /start in the chat and it reads the id off getUpdates
+                       and caches it in CHAT_ID_FILE, so it survives restarts
+                       and Telegram's ~24h update retention. Set it explicitly
+                       to pin a particular chat or group.
+  CHAT_ID_FILE         where the discovered id is cached
+                       (default /var/lib/solana-telegram/chat_id)
   INTERVAL             seconds between updates (default 60)
-  EDIT_IN_PLACE        1 to keep editing one message instead of sending a new
-                       one each minute. 1440 messages a day is a lot of phone.
+  EDIT_IN_PLACE        1 (the default) keeps editing one message instead of
+                       sending 1440 a day. 0 sends a new message each time.
+
+  --get-chat-id        print the discovered chat id and exit
+  --dry-run            print one report instead of sending
 """
 
 import json
@@ -268,6 +277,72 @@ class Reporter:
         return "\n".join(L)
 
 
+def chat_id_path():
+    return os.environ.get("CHAT_ID_FILE", "/var/lib/solana-telegram/chat_id")
+
+
+def cached_chat_id():
+    try:
+        with open(chat_id_path()) as f:
+            v = f.read().strip()
+            return v or None
+    except Exception:
+        return None
+
+
+def cache_chat_id(chat):
+    path = chat_id_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(str(chat))
+        os.chmod(path, 0o600)
+    except Exception as e:
+        print(f"could not cache chat id: {e}", file=sys.stderr)
+
+
+def discover_chat_id(token):
+    """Read the chat id off the most recent update.
+
+    Telegram will not let a bot message someone who has not written to it
+    first, so there is always a /start to read. Updates are kept about 24
+    hours, which is why the result is cached rather than looked up each time.
+
+    Takes the NEWEST update, so if several people have written, the last one
+    wins -- set TELEGRAM_CHAT_ID explicitly to pin a specific chat.
+    """
+    try:
+        res = tg(token, "getUpdates", {"limit": 100, "timeout": 0})
+    except Exception as e:
+        print(f"getUpdates failed: {e}", file=sys.stderr)
+        return None
+    for upd in reversed(res.get("result") or []):
+        for key in ("message", "edited_message", "channel_post", "my_chat_member"):
+            chat = (upd.get(key) or {}).get("chat") or {}
+            if chat.get("id") is not None:
+                kind = chat.get("type", "?")
+                who = chat.get("title") or chat.get("username") or chat.get("first_name") or ""
+                print(f"discovered chat id {chat['id']} ({kind}{' ' + who if who else ''})",
+                      file=sys.stderr)
+                return chat["id"]
+    return None
+
+
+def resolve_chat_id(token):
+    """Explicit setting, then cache, then discovery."""
+    explicit = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if explicit:
+        return explicit
+    cached = cached_chat_id()
+    if cached:
+        return cached
+    found = discover_chat_id(token)
+    if found is not None:
+        cache_chat_id(found)
+        return str(found)
+    return None
+
+
 def tg(token, method, params):
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(f"{API}/bot{token}/{method}", data=data)
@@ -277,15 +352,30 @@ def tg(token, method, params):
 
 def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
     interval = int(os.environ.get("INTERVAL", "60"))
-    edit = os.environ.get("EDIT_IN_PLACE", "") == "1"
+    # Defaults ON: a message a minute is 1440 a day, and one that updates in
+    # place says the same thing without the thread.
+    edit = os.environ.get("EDIT_IN_PLACE", "1") != "0"
     dry = "--dry-run" in sys.argv
 
-    if not dry and (not token or not chat):
-        print("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set "
+    if "--get-chat-id" in sys.argv:
+        if not token:
+            print("TELEGRAM_BOT_TOKEN must be set", file=sys.stderr)
+            return 2
+        chat = resolve_chat_id(token)
+        if chat is None:
+            print("no chat id yet -- press /start in the chat, then run this again",
+                  file=sys.stderr)
+            return 1
+        print(chat)
+        return 0
+
+    if not dry and not token:
+        print("TELEGRAM_BOT_TOKEN must be set "
               "(or pass --dry-run to print instead of send)", file=sys.stderr)
         return 2
+
+    chat = None if dry else resolve_chat_id(token)
 
     r = Reporter()
     msg_id = None
@@ -299,6 +389,14 @@ def main():
 
     while True:
         try:
+            if not chat:
+                # Nothing to send to yet. Keep looking rather than exiting, so
+                # the unit can be enabled before the /start is pressed.
+                chat = resolve_chat_id(token)
+                if not chat:
+                    print("waiting for /start in the chat...", file=sys.stderr)
+                    time.sleep(interval)
+                    continue
             text = r.render(r.collect())
             if edit and msg_id:
                 try:

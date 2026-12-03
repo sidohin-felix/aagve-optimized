@@ -6,15 +6,28 @@ After=network-online.target
 [Service]
 Type=simple
 User=root
-# The token lives here, 0600, and is not in the repo. Create it with:
-#   printf 'TELEGRAM_BOT_TOKEN=...\nTELEGRAM_CHAT_ID=...\n' \
-#     | sudo tee /etc/solana-telegram.env >/dev/null
+
+# Only the token is required. The chat id is discovered from getUpdates the
+# first time you press /start, and cached in the state directory below, so it
+# survives restarts and Telegram's ~24h update retention.
+#
+#   printf 'TELEGRAM_BOT_TOKEN=...\n' | sudo tee /etc/solana-telegram.env >/dev/null
 #   sudo chmod 600 /etc/solana-telegram.env
+#
+# Set TELEGRAM_CHAT_ID explicitly to pin one chat or group; otherwise the most
+# recent person to write to the bot wins.
 EnvironmentFile=/etc/solana-telegram.env
+
+# EDIT_IN_PLACE defaults to 1: one message that updates, rather than 1440 a
+# day. Set EDIT_IN_PLACE=0 in the env file for a separate message each time.
+StateDirectory=solana-telegram
+Environment=CHAT_ID_FILE=/var/lib/solana-telegram/chat_id
+
 ExecStart=/usr/bin/python3 /data/solana/bin/telegram-status.py
 Restart=always
 RestartSec=30
-# It only reads; nothing it does should ever be able to disturb the validator.
+
+# It only reads; nothing it does should be able to disturb the validator.
 Nice=10
 IOSchedulingClass=idle
 
