@@ -233,6 +233,69 @@ knobs, and tuning the first while ignoring the second is how an ARC at a
 measured 99.6% demand-data hit rate can still sit above a node that is
 read-starved.
 
+### The measurement that reorders this whole document
+
+Asked to justify 16K, I benchmarked recordsize on a quiet pool. The right answer
+turned out to be a question I had not asked: what does the device do if you ask
+it for more than one thing at a time?
+
+Same dataset, same 16K records, same random 4 KiB reads, `primarycache=metadata`
+so every read reaches the device. Only the thread count changes:
+
+```
+ 1 thread:     8,477 IOPS   118.0 us/read    1.00x
+ 2 threads:   17,974 IOPS   111.3 us/read    2.12x
+ 4 threads:   39,171 IOPS   102.1 us/read    4.62x
+ 8 threads:   82,185 IOPS    97.3 us/read    9.70x
+16 threads:  125,075 IOPS   127.9 us/read   14.75x
+32 threads:  140,231 IOPS   228.2 us/read   16.54x
+```
+
+Nearly linear to 8 threads, and **per-read latency improves** on the way --
+118 us at one thread, 97 us at eight -- because a single thread cannot keep the
+device busy enough to benefit from its own readahead and queueing.
+
+The pool does **140,000 IOPS**. Every serial reader in this node gets **8,477**.
+Six percent.
+
+Set the two levers side by side:
+
+```
+recordsize  32K -> 16K        130.1 -> 113.3 us/read        13%
+queue depth   1 -> 8        8,477 -> 82,185 IOPS           870%
+```
+
+**Parallelism is worth roughly 70x more than recordsize here**, and the
+recordsize migration that this document was named for is the smaller of the two
+by a wide margin. The "serial reads" half of the title was the real finding; the
+"records are too big" half was worth 13%.
+
+It also explains why recordsize moves so little. At 2.6% device utilisation a
+4 KiB read costs ~118 us, which is three to five times what the NVMe itself
+needs. That time is the ZFS read path -- checksum, decompress, ARC bookkeeping --
+and it is **per read, not per byte**. Halving the bytes cannot halve a cost that
+does not scale with bytes. Only overlapping the reads can hide it.
+
+### What that means for the three serial readers
+
+All three issue dependent random reads one at a time, and all three are
+therefore running at ~6% of what the hardware offers:
+
+* **`get_best_shreds`** -- 1,955 ms of every ~1,900 ms repair cycle, which this
+  document already established is reads rather than computation (58.8% of
+  `solRepairSvc` in `pread`). Eight-way would be ~200 ms, and the repair service
+  would stop being a bottleneck at all.
+* **replay's blockstore walk** -- 23% of `solReplayStage` in `zfs_read`, serial.
+* **the settle's pre-image reads** -- 650 us/record against 42 us warm.
+  `prefetch_pre_images` already spawns 8 threads for exactly this reason, and the
+  650 us says it is not delivering. That is now a sharper question than it was:
+  the hardware demonstrably gives 9.7x for 8 threads, so if the prefetch is not
+  getting it, the prefetch is wrong rather than the idea being wrong.
+
+This is the first measurement today that points at a fix worth more than a
+fraction. It is also, notably, the one that came from being asked to justify a
+decision rather than from investigating a symptom.
+
 ### The other sizes, for completeness
 
 They were all set deliberately and they are all worth writing down, because
@@ -403,23 +466,28 @@ the thread before theorising about the function**, and it costs twenty seconds.
 
 ## What to do, in order of evidence
 
-1. **DONE -- the ledger has its own dataset at `recordsize=16K`.** The only
-   change with a measured multiple behind it. `recordsize` applies to newly
-   written data, so it was copied file by file into a fresh dataset with the
-   node stopped, and verified: 978 files, 951 SSTs, every one present at the
-   same size. **Not yet measured in effect** -- the verdict is `rareq-sz`
-   falling from 24.56 KB, and replay's share of `zfs_read` falling from 23%.
-2. **Nothing about the settle.** It is 0.078% of wall clock. Done.
-3. **RAM is the next real lever, and it is a purchase, not a setting.** 15,530
-   IOPS of 4 KB paging. Short of that, halving `RECORD_CAPACITY` returns ~1.7 GB
-   of the slab's eagerly-touched skeleton, which `0032` made safe to try.
-4. **Only then Agave.** `get_best_shreds` reading 1,955 ms per 1,900 ms cycle at
-   queue depth 1 is a real finding and a real fix -- issue those reads in
-   parallel, as `prefetch_pre_images` does for the settle. But it is third,
-   because the two above are cheaper and this one is upstream code.
-5. **Profile before theorising.** Three of the four diagnoses below were about
-   CPU and the answer was always storage. A 20-second `perf record -t` on the
-   thread would have ended each of them.
+This list was reordered once the queue-depth benchmark existed. It had
+recordsize first, on an amplification argument, and recordsize is worth 13%.
+
+1. **Parallelise the serial readers.** 9.7x measured for 8 threads, on this
+   pool, with this data. `get_best_shreds` first, because it is a whole thread
+   pinned on reads and it is 1,955 ms of a 1,900 ms cycle. Then find out why
+   `prefetch_pre_images` is not already collecting this for the settle, since it
+   spawns the 8 threads and the settle is still at 650 us/record.
+2. **RAM, and it is a purchase rather than a setting.** 15,530 IOPS of 4 KB
+   paging. Short of buying it, halving `RECORD_CAPACITY` returns ~1.7 GB of the
+   slab's eagerly-touched skeleton, which `0032` made safe to try.
+3. **DONE, and worth 13% -- the ledger on its own `recordsize=16K` dataset.**
+   Copied file by file with the node stopped and verified: 978 files, 951 SSTs,
+   every one present at the same size. Confirmed at 113.3 us/read against 32K's
+   130.1 on a quiet pool. Not worth moving again: 8K measured 111.3, which is
+   inside the noise.
+4. **Nothing about the settle's exclusion.** It is 0.078% of wall clock. Done.
+5. **Profile before theorising, and benchmark before choosing.** Three of the
+   four diagnoses below were about CPU and the answer was always storage; a
+   20-second `perf record -t` would have ended each. And the recordsize was
+   picked by argument when a two-minute benchmark was available, which is how
+   the bigger lever stayed invisible for a day.
 
 ## What this says about the three-chain question
 
