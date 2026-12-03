@@ -1,0 +1,188 @@
+From 223d8fe232b2700cb583a4b48fb29e24e232c8df Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 13:29:06 +0100
+Subject: [PATCH] Settle under a read guard, not the write lock
+
+The seam held `store.write()` across the whole MDBX transaction, so every
+settle parked replay, served reads and `bound_residency` for 60-100 s. Six
+settles in 24 minutes of catch-up took 455 s of 1,473 s wall clock -- 31%
+-- and the node replayed 2.0 slots/s against a cluster advancing at 2.18.
+Excluding the settles it managed ~4.2, nearly twice the cluster: the stall
+was the entire convergence margin, so the gap stopped closing and began
+slowly widening.
+
+`StateStore::flush` is now three phases (shadow-run 71d3781), and only the
+last needs the store exclusively. This takes the first two under a read
+guard, which is sound because `RecordSlab::reclaim` takes `&mut self` and
+so cannot run while any shared borrow lives -- no slot in the batch can be
+reused or dropped mid-flush. Replay's `put` and `serve` take read guards
+too, so they run straight through the settle. What still waits is
+installing the hash and reclaiming retired slots: milliseconds.
+
+The log now carries both durations -- how long the settle took, and how
+long anything else waited for it. The difference is the point of the
+change, and if they are ever close again this stopped working.
+
+Two things this does not do. The per-record cost is untouched, still
+~650 us against 42 us warm; it is no longer a stall, so it no longer
+decides whether the node converges, but it is still the open measurement.
+And the residency policy in `flush_through` still differs from `shrink` --
+it pre-ages where `shrink` argues against it -- which is worth fixing on
+its own and not inside this change. `bound_residency`'s `try_write` should
+start succeeding on its own, since what it was losing the race to was this
+lock.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 119 ++++++++++++++++++++++++----------
+ 1 file changed, 85 insertions(+), 34 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 4cb2bb872..e063c503e 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -441,49 +441,81 @@ impl StateStoreSource {
+     }
+ 
+     /// Settle everything written for slots below `slot`.
++    ///
++    /// Three phases, and only the last one holds the store exclusively.
++    ///
++    /// It used to be one phase under the write lock, and that was the node's
++    /// largest single stall by a wide margin: 60-100 s per settle on a mainnet
++    /// follower, every ~5 minutes, with replay, served reads and `bound_residency`
++    /// all blocked behind it. Measured over 24 minutes of catch-up, six settles
++    /// took 455 s of 1,473 s wall clock -- 31% -- and the node replayed at
++    /// 2.0 slots/s against a cluster advancing at 2.18. Excluding the settles it
++    /// was doing ~4.2 slots/s, nearly twice the cluster. The stall was the entire
++    /// convergence margin: the gap stopped closing and began, slowly, to widen.
++    ///
++    /// Raising the interval does not help, which is worth saying because it is
++    /// the obvious knob. Wall time per settle scales with records flushed
++    /// (89k records in 63 s, 178k in 69 s, 170k in 101 s) and records flushed
++    /// scales with slots replayed, so the tax is a fixed *fraction* of
++    /// throughput rather than a fixed overhead. Twice the interval is twice the
++    /// batch and the same proportion of lost time.
++    ///
++    /// So the write transaction runs under a read guard instead. What makes that
++    /// sound is the arena's own rule -- `RecordSlab::reclaim` takes `&mut self`,
++    /// so no slot in the batch can be reused or dropped while any shared borrow
++    /// lives -- and `StateStore::flush_prepare` is where that argument is
++    /// written down. Replay's `put` and `serve` take read guards too, so they
++    /// run straight through the settle; what still waits is only the handful of
++    /// operations that reshape the index, and they wait milliseconds now.
++    ///
++    /// The per-record cost itself is untouched and still ~650 us against 42 us
++    /// warm. That is a separate measurement -- `write_batch` reads the old value
++    /// of every dirty record from a 187 GB tree, and `prefetch_pre_images` was
++    /// the first attempt at it -- but it is no longer a stall, so it no longer
++    /// decides whether the node converges.
+     fn flush_through(&self, slot: Slot) {
+-        let Ok(mut guard) = self.store.write() else {
+-            self.lose_track("the store lock is poisoned");
+-            return;
+-        };
+-        // Timed and counted because the flush is the node's largest single
+-        // stall and nothing said how large or why. Measured from the outside
+-        // it parks replay for ~100 s per settle -- 44% of wall time, taking
+-        // sustained throughput from ~16 slots/s down to ~7 -- and the thread
+-        // doing it (`solAcctsBgSvc`) sits in ZFS `zio_wait`, not on CPU and
+-        // not on a lock. So it is I/O bound.
+-        //
+-        // The suspicion this measures: `write_batch` reads the *old* value of
+-        // every dirty record, for the lattice-hash delta and the running
+-        // totals, and each one is a random lookup in a 187 GB tree. The device
+-        // serves ~4,800 random 32 KB reads/s, so if `written` divided by that
+-        // lands near the elapsed time, the pre-image reads are the stall and
+-        // retaining pre-images at `put` time removes it. If it does not, the
+-        // cost is somewhere else and the fix is different.
+         let t = std::time::Instant::now();
+-        let report = match guard.flush(slot) {
+-            Ok(report) => report,
+-            Err(e) => {
+-                self.lose_track(&format!("flush at slot {slot}: {e}"));
++
++        // Phases one and two: take the dirty set as a consistent cut, then
++        // write it. Both under a read guard, so everything else carries on.
++        let commit = {
++            let Ok(guard) = self.store.read() else {
++                self.lose_track("the store lock is poisoned");
+                 return;
++            };
++            let prepared = guard.flush_prepare();
++            match guard.flush_write(&prepared, slot) {
++                Ok(commit) => commit,
++                Err(e) => {
++                    // `flush_write` has already restored the dirty marks, so
++                    // the changes are still in RAM and the next settle retries
++                    // them. Losing track is about this store no longer being a
++                    // complete record, which a failed transaction does not make
++                    // it -- but the seam has always treated a failed flush as
++                    // fatal, and quietly softening that here would be a second
++                    // change hiding inside this one.
++                    self.lose_track(&format!("flush at slot {slot}: {e}"));
++                    return;
++                }
+             }
+         };
+-        let elapsed = t.elapsed();
++        let unblocked = t.elapsed();
++        let report = *commit.report();
+         let per_record_us = if report.written > 0 {
+-            elapsed.as_micros() as f64 / report.written as f64
++            unblocked.as_micros() as f64 / report.written as f64
+         } else {
+             0.0
+         };
+-        log::info!(
+-            "state-store source: flushed {} records through slot {slot} in {:?} \
+-             ({:.1} us/record, {} deleted, {} hash changes, {} value bytes)",
+-            report.written,
+-            elapsed,
+-            per_record_us,
+-            report.deleted,
+-            report.lt_hash_changes,
+-            report.value_bytes,
+-        );
++
++        // Phase three, and the maintenance that genuinely needs the store
++        // quiesced: installing the hash is one assignment, and reclaiming
++        // retired record slots is what `&mut self` exists to make safe.
++        let exclusive = std::time::Instant::now();
++        let Ok(mut guard) = self.store.write() else {
++            self.lose_track("the store lock is poisoned");
++            return;
++        };
++        guard.flush_install(commit);
+         // Bound the RAM tier. The thresholds are against `active_accounts`,
+         // which is what the index was sized for; the slab is larger on purpose.
+         let active = guard.config().active_accounts;
+@@ -498,6 +530,25 @@ impl StateStoreSource {
+             }
+         }
+         guard.maintain();
++        drop(guard);
++        let blocked = exclusive.elapsed();
++
++        // Both numbers, because the whole point of the change is the difference
++        // between them: the first is how long the settle took, the second is
++        // how long anything else had to wait for it. If they are ever close
++        // again, this stopped working.
++        log::info!(
++            "state-store source: flushed {} records through slot {slot} in {:?} \
++             ({:.1} us/record, {} deleted, {} hash changes, {} value bytes); \
++             store blocked {:?}",
++            report.written,
++            unblocked,
++            per_record_us,
++            report.deleted,
++            report.lt_hash_changes,
++            report.value_bytes,
++            blocked,
++        );
+         self.flushes.fetch_add(1, Ordering::Relaxed);
+     }
+ 
+-- 
+2.43.0
+

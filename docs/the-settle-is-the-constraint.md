@@ -139,6 +139,86 @@ actual device reads per record, which separates pre-image reads from ZFS read
 amplification on a 32K recordsize from something else. Three diagnoses were
 written and withdrawn today for want of exactly that discipline.
 
+## There was a third lever, and it was the write lock itself
+
+The section above concludes that "the only term that moves the fraction is the
+per-record cost". That is wrong, and the error is worth keeping because it is a
+particular kind: the arithmetic was right and the framing was not. Stall share
+is settle duration over wall clock *only while the settle is a stall*. Nothing
+required it to be one.
+
+`StateStore::flush` takes `&mut self`, which is why the seam held
+`store.write()` across the transaction. Reading what it actually does with that
+exclusivity:
+
+```
+take_dirty          &self
+records.get         &self
+prefetch_pre_images &self
+write_batch         &self
+insert_absent       &self
+restore_dirty       &self
+self.lt_hash = ...  &mut self   <- the only one
+```
+
+One field assignment. Everything expensive was already `&self`.
+
+What makes a shared borrow sound here is a rule the arena states in
+`RecordSlab::get`'s own safety note, and the rule was written for exactly this:
+
+> a slot cannot become unreferenced-and-reused without passing through
+> `reclaim`, which requires `&mut self` and therefore cannot run while this
+> `&self` borrow is alive.
+
+So while the flush holds a read guard, no slot in its batch can be reused or
+dropped, and `records.get` in the write phase still sees what the prepare phase
+saw. A concurrent `put` to a key in the batch allocates its own slot, retires
+the old one, and marks the new one dirty — so the settle commits the value as of
+its own cut and the newer value goes out next time. That is a consistent cut,
+which is what a checkpoint has to be. The borrow checker is the proof; there is
+no epoch counter and nothing to get wrong at runtime.
+
+`0034` splits `flush` into `flush_prepare` / `flush_write` / `flush_install` and
+takes the first two under a read guard. `flush` remains as the wrapper, so every
+existing caller is unchanged.
+
+### The one hazard it introduces
+
+An account closed at the settled slot can be created again before the
+transaction commits. The post-commit `insert_absent` would then label the *new*
+entry a negative-cache entry, and the index would answer "no such account" for
+an account that exists, until some later flush happened to clear it — a wrong
+answer, not a slow path, which is the same distinction `insert_absent`'s own
+doc comment draws about fingerprints.
+
+`ColoredIndex::insert_absent_if_at` makes the flushed arena slot a precondition,
+checked inside the compare-and-swap that installs the entry, and declines when a
+newer write owns the key. This was confirmed to be real rather than theoretical
+by restoring the unconditional call and watching
+`an_account_reopened_during_a_settle_is_not_left_marked_absent` fail on the
+first reopened account. A concurrency test that cannot fail proves nothing, and
+this one was checked both ways.
+
+### What this does not fix
+
+The per-record cost is untouched: still ~650 µs against 42.4 µs warm. The
+measurement the previous section asks for is still the next step there. But the
+settle is no longer a stall, so that cost no longer decides whether the node
+converges — it decides how long a background transaction takes, which is a
+different and much less interesting question.
+
+Also unchanged, and noted so it is not mistaken for part of this: the residency
+policy inside `flush_through` still pre-ages before evicting, where `shrink`
+argues at length against doing that. The two drifted when `0031` added
+`shrink` and left the inline block alone. Worth fixing on its own.
+
+One secondary effect worth predicting, so it can be checked: `0031`'s
+`bound_residency` uses `try_write` and was documented as losing "essentially
+every time" because a settle holds the write lock for 43–261 s. That is the lock
+this change removes, so `try_write` should start succeeding, and residency
+should be bounded by the mechanism `0031` built for it rather than by the 95%
+hard-blocking fallback.
+
 ## How to measure the node's progress, and how not to
 
 Short-window `slots/s` is worthless here, and this was learned three times over:
