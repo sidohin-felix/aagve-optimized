@@ -120,10 +120,17 @@ ARC cannot grow to cover a 313 GB working set.
 
 ## The sizes, which is the part worth carrying to the next project
 
-Four different block sizes meet in this node, and every performance problem
-measured today is one of them disagreeing with another. None of the
-disagreements produced an error, a warning, or a log line. They produced a node
-that was 40% slower than it needed to be and a day of diagnosing it.
+Four different block sizes meet in this node, and the storage cost measured
+today is one of them disagreeing with another. None of the disagreements
+produced an error, a warning, or a log line. What they produced was a day of
+diagnosing, and an amplification visible only at the device.
+
+How much throughput that amplification was costing is **not measured yet** --
+the 16K dataset went in with the node stopped and has not replayed a slot. The
+honest claim is the one the numbers support: every 4 KB read cost ~24.5 KB, and
+both hot threads spent their time inside `zfs_read`. Whether halving the first
+moves replay is the open question, and stating it as settled would be the same
+error this document catalogues four times below.
 
 ```
 consumer          its unit        the dataset it sat on      amplification
