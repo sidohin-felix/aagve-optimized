@@ -471,3 +471,31 @@ pair that composed wrongly fails the same hash check a corrupt full archive
 would. The pairing rule is Agave's own: an incremental belongs to the full
 snapshot whose slot equals its base slot, and one left over from an earlier
 bootstrap is ignored rather than mistaken for this one's.
+
+## The `src:` stamp goes stale, and it lies quietly
+
+`cargo build --release --bin agave-validator` does **not** re-run
+`solana-version`'s build script when the change is in another crate. The
+binary is new, the code is in it, and `--version` reports the commit of
+whenever that crate was last compiled.
+
+Observed building `0036`: the code change was present (sha256 `19bb0ba4`
+against `0035`'s `190c8e13`) while `--version` still said `src:66d444a3`,
+the previous commit. The only reason earlier builds were stamped correctly is
+that their changes happened to touch something the version crate depended on.
+
+So a release build must force it:
+
+```bash
+cargo clean -p solana-version && cargo build --release --bin agave-validator
+```
+
+Then check, rather than assume:
+
+```bash
+./target/release/agave-validator --version   # src: must match git rev-parse --short HEAD
+```
+
+This matters more here than in upstream Agave. Every diagnosis in `docs/` is
+tied to a binary by that stamp, and a stale one silently attributes a
+measurement to the wrong patch.
