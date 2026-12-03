@@ -1,0 +1,204 @@
+From 62f002eefbb585e850b4c3d2b4d0da2752ee1678 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 14:52:37 +0100
+Subject: [PATCH] Seal the store when the last bank snapshot has been written
+
+0027 made the exit path wait 240s for its fastboot snapshot, and that
+works: the snapshot lands. What it does not do is stop the accounts
+background service from handling a request that was already queued behind
+it. Measured today, on a graceful stop:
+
+  13:39:36  wrote fastboot bank snapshot for slot 476872707
+  13:39:36  ReplayStage has stopped
+  13:40:01  settled through 476872992 ... committed
+  13:40:01  Handled snapshot request ... slot: 476872992
+            (no "wrote fastboot bank snapshot" -- the process exited first)
+
+Checkpoint 285 slots above the newest bank. A store cannot be rolled back
+to meet a bank, so the pair is unbootable and costs a re-bootstrap -- the
+exact cost 0027 was written to avoid, through a different door. 0027's own
+comment claims the ordering is safe once the wait is long enough; it is
+not, and the comment is now wrong in the file it describes.
+
+The fix is a seal rather than more ordering. Once the exit path's snapshot
+is confirmed written, nothing further can be matched by a bank, so the
+store refuses to settle: a new `ShadowAccountSource::seal`, defaulting to a
+no-op for a source that is not the durable tier, set from the exit path
+right after the "Done in" log.
+
+This works because the caller already has the behaviour. A source that
+cannot settle makes ABS decline to take a snapshot it cannot vouch for --
+the error path and its message already existed for the untrustworthy-store
+case. And nothing is lost: the slots above the last bank stay in Agave's
+write cache and are re-replayed from the blockstore on the next start,
+which is a few hundred slots.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ accounts-db/src/accounts_db.rs           |  8 ++++++
+ accounts-db/src/shadow_account_source.rs | 13 +++++++++
+ state-store-source/src/lib.rs            | 34 ++++++++++++++++++++++++
+ validator/src/admin_rpc_service.rs       | 31 +++++++++++++++++++++
+ 4 files changed, 86 insertions(+)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 720ad2c88..0d83c4657 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -2667,6 +2667,14 @@ impl AccountsDb {
+         self.shadow_account_source.is_some()
+     }
+ 
++    /// Tell an alternative store that no further bank snapshot will be
++    /// written, so it must stop advancing its checkpoint.
++    pub fn seal_shadow_account_source(&self) {
++        if let Some(shadow) = self.shadow_account_source.as_ref() {
++            shadow.seal();
++        }
++    }
++
+     /// note this returns None for accounts with zero lamports
+     pub fn load(
+         &self,
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+index c08e87b03..45625d338 100644
+--- a/accounts-db/src/shadow_account_source.rs
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -187,6 +187,19 @@ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+         true
+     }
+ 
++    /// Stop settling: no further checkpoint may be committed.
++    ///
++    /// Called once the last bank snapshot of this run has been written, which
++    /// is the point past which a settle can no longer be matched by a bank. A
++    /// source that is the durable tier must then refuse to advance, because a
++    /// checkpoint above the newest bank cannot be rolled back to meet one and
++    /// the pair is unbootable -- `0027`'s measurement, recurring through a
++    /// different door.
++    ///
++    /// Default no-op: a source that is not the durable tier has nothing to
++    /// seal.
++    fn seal(&self) {}
++
+     fn index_generation_info(&self, _owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
+         None
+     }
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 857c454fe..f44ee947c 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -91,6 +91,10 @@ pub struct StateStoreSource {
+     /// uncontended lock per settle and turns a silent corruption into a log
+     /// line if it ever stops being true.
+     settling: Mutex<()>,
++    /// Set once the last bank snapshot of this run has been written. Past that
++    /// point a settle cannot be matched by a bank, so it must not happen --
++    /// see `seal`.
++    sealed: AtomicBool,
+     verifier: ReadVerifier,
+     /// Empty. Nothing is buffered on this side: a write arrives here only when
+     /// Agave is already committing it to storage, so there is no window in
+@@ -278,6 +282,7 @@ impl StateStoreSource {
+         Ok(Self {
+             store: RwLock::new(store),
+             settling: Mutex::new(()),
++            sealed: AtomicBool::new(false),
+             verifier: ReadVerifier::new(),
+             pending: Pending::new(),
+             serving: AtomicBool::new(serve),
+@@ -461,6 +466,11 @@ impl StateStoreSource {
+         !self.lost.load(Ordering::Relaxed)
+     }
+ 
++    /// Whether the store has been sealed against further settles.
++    pub fn is_sealed(&self) -> bool {
++        self.sealed.load(Ordering::Relaxed)
++    }
++
+     /// Settle everything written for slots below `slot`.
+     ///
+     /// Three phases, and only the last one holds the store exclusively.
+@@ -633,6 +643,20 @@ impl ShadowAccountSource for StateStoreSource {
+         if !self.is_trustworthy() {
+             return false;
+         }
++        if self.sealed.load(Ordering::Relaxed) {
++            // The exit path has had its snapshot. Anything settled now would
++            // put the checkpoint above the newest bank, and a store cannot be
++            // rolled back to meet a bank -- that pair is unbootable and costs a
++            // re-bootstrap. The caller's own error path is the right outcome:
++            // it declines to take a snapshot it cannot vouch for. The slots
++            // above the last bank are not lost, they are re-replayed from the
++            // blockstore on the next start.
++            log::warn!(
++                "state-store source: refusing to settle at slot {slot}; the store is \
++                 sealed and no bank snapshot can be written for it"
++            );
++            return false;
++        }
+         // `last_slot` moves with it, so the next write's slot comparison does
+         // not try to settle a slot that has already been settled. That would be
+         // harmless -- an empty dirty set returns early and leaves the
+@@ -649,6 +673,16 @@ impl ShadowAccountSource for StateStoreSource {
+         settled
+     }
+ 
++    fn seal(&self) {
++        if !self.sealed.swap(true, Ordering::Relaxed) {
++            log::info!(
++                "state-store source: sealed at checkpoint {}; no further settle will be \
++                 committed",
++                self.last_slot.load(Ordering::Relaxed)
++            );
++        }
++    }
++
+     fn index_generation_info(&self, owners: &[Pubkey]) -> Option<ShadowIndexInfo> {
+         // One pass over the whole store. At mainnet scale this is minutes, and
+         // it replaces a scan of every append-vec, so it is the same order of
+diff --git a/validator/src/admin_rpc_service.rs b/validator/src/admin_rpc_service.rs
+index 52a55561a..54ca26d13 100644
+--- a/validator/src/admin_rpc_service.rs
++++ b/validator/src/admin_rpc_service.rs
+@@ -443,6 +443,37 @@ impl AdminRpc for AdminRpcImpl {
+                         "Requesting fastboot snapshot before exit... Done in {:?}",
+                         start_time.elapsed()
+                     );
++                    // That was the last bank snapshot this run will write, so
++                    // seal the alternative store against further settles.
++                    //
++                    // `0027` made the wait long enough for *this* snapshot to
++                    // land, and that works. What it does not do is stop the
++                    // accounts background service from handling a request that
++                    // was already queued behind it: measured here, the exit
++                    // snapshot was written for slot 476872707 and twenty-five
++                    // seconds later a queued request settled the store through
++                    // 476872992, whose bank the packager never got to write.
++                    // Checkpoint 285 slots above the newest bank, unbootable,
++                    // and a store cannot be rolled back to meet a bank -- the
++                    // same cost 0027 was written to avoid, through a different
++                    // door.
++                    //
++                    // Sealing is the right shape because the caller already
++                    // has the behaviour: a source that cannot settle makes ABS
++                    // decline to take a snapshot it cannot vouch for. The
++                    // slots above the last bank are not lost either, they are
++                    // re-replayed from the blockstore on the next start.
++                    if let Some(post_init) = meta.post_init.read().unwrap().as_ref() {
++                        post_init
++                            .bank_forks
++                            .read()
++                            .unwrap()
++                            .root_bank()
++                            .rc
++                            .accounts
++                            .accounts_db
++                            .seal_shadow_account_source();
++                    }
+                 }
+ 
+                 // Delay exit signal until this RPC request completes, otherwise the caller of `exit` might
+-- 
+2.43.0
+
