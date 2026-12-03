@@ -1,0 +1,196 @@
+From 158a95d2b90d506f57a43ad76c38cf9965cdab67 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 06:59:12 +0100
+Subject: [PATCH] Grow the index when an insert is refused; do not try to evict
+
+0031 was the wrong remedy and the node proved it. The back-pressure path fired
+for the first time and still lost the write:
+
+    put failed at slot 476626496 after evicting 0 entries:
+      the index is full: TableFull
+
+evict() skips dirty and pinned entries by design -- colored-index says so:
+"everything left is dirty or pinned and no amount of sweeping will help" --
+so it freed nothing and the retry had nothing to retry into. Worse, 0031
+compacted only when eviction freed something, so with freed == 0 it did
+nothing at all.
+
+The numbers say why eviction was never going to work here. ACTIVE_ACCOUNTS is
+16,777,216, which gives a 33,554,432-slot table. bound_residency holds
+residency at or under 75% of active, so about 12.6M entries -- 37% load. At 37%
+needs_growth (55%) is false and needs_compaction (tombstones > slots/4) is
+false, so the settle's maintain() had nothing to do either. The refusal is
+probe-length exhaustion from clustering, not occupancy, and colored-index
+records the same pathology from the other side: "inserts failed with the table
+72% empty".
+
+The remedy already existed and was already in use. StateStore::grow_index is
+documented as being "for a caller that has hit StoreError::IndexFull and wants
+to carry on rather than fail", and says rebuilding "is the one response that
+always helps". crates/shadow-store has handled IndexFull that way all along:
+grow, log the new slot count, retry. Two consumers of the same store, and only
+the seam treated the error as fatal.
+
+So this mirrors the proven path and keeps the two failures apart, which 0031
+conflated:
+
+  IndexFull -> grow_index() and retry. Eviction bounds memory; it is not a
+               remedy for a refused insert.
+  RamFull   -> the slab is genuinely exhausted and the arena is sized on
+               purpose, so evict and retry, as serve() already does.
+
+shrink() now compacts unconditionally rather than only after a successful
+eviction, since tombstones affect probe length whether or not this pass freed
+anything. And report() carries index_grown beside ram_full_fallbacks, so the
+growth is visible without grepping.
+
+Tests: 10 passed. Builds on the recovered base.
+
+Not yet validated on a node: the deploy needs a restart, which is the user's
+call. What would show it working is an "index full ... grew to N slots" line
+followed by replay continuing, with lost still 0.
+---
+ state-store-source/src/lib.rs | 85 ++++++++++++++++++++++++++---------
+ 1 file changed, 64 insertions(+), 21 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 8a3c8173e..4cb2bb872 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -98,6 +98,8 @@ pub struct StateStoreSource {
+     /// Non-zero means the tier is too small for the working set, which is a
+     /// tuning problem, not an error.
+     ram_full_fallbacks: AtomicU64,
++    /// Times the index was grown to take a write it would otherwise have lost.
++    index_grown: AtomicU64,
+ 
+     /// Dirty records tolerated before settling without a bank snapshot.
+     ///
+@@ -264,6 +266,7 @@ impl StateStoreSource {
+             slot_writes: AtomicU64::new(0),
+             reads_since_bound: AtomicU64::new(0),
+             ram_full_fallbacks: AtomicU64::new(0),
++            index_grown: AtomicU64::new(0),
+             settle_budget: std::env::var("AGAVE_STATE_STORE_SETTLE_BUDGET")
+                 .ok()
+                 .and_then(|v| v.parse().ok())
+@@ -402,12 +405,10 @@ impl StateStoreSource {
+             guard.age();
+             freed = guard.evict(want);
+         }
+-        if freed > 0 {
+-            // Eviction leaves tombstones and an insert is refused on probe
+-            // length rather than on free space, so not compacting here would
+-            // turn a full tier into a permanently failing one.
+-            guard.compact_index();
+-        }
++        // Compact unconditionally, not only when eviction freed something.
++        // An insert is refused on probe length rather than free space, so
++        // tombstones matter even when nothing was evicted this pass.
++        guard.compact_index();
+         freed
+     }
+ 
+@@ -505,11 +506,13 @@ impl StateStoreSource {
+         let authoritative = self.authoritative.load(Ordering::Relaxed);
+         format!(
+             "serving={serving} authoritative={authoritative} stored={} served={} \
+-             flushes={} ram_full_fallbacks={} served_bytes={} trustworthy={} {}",
++             flushes={} ram_full_fallbacks={} index_grown={} served_bytes={} \
++             trustworthy={} {}",
+             self.stored.load(Ordering::Relaxed),
+             self.served.load(Ordering::Relaxed),
+             self.flushes.load(Ordering::Relaxed),
+             self.ram_full_fallbacks.load(Ordering::Relaxed),
++            self.index_grown.load(Ordering::Relaxed),
+             self.served_bytes.load(Ordering::Relaxed),
+             self.is_trustworthy(),
+             self.verifier.line(),
+@@ -873,21 +876,63 @@ impl ShadowAccountSource for StateStoreSource {
+         };
+         match guard.put(record) {
+             Ok(()) => drop(guard),
+-            Err(e @ (state_store::StoreError::RamFull(_) | state_store::StoreError::IndexFull(_))) => {
+-                // A full tier is back-pressure, not a lost write, and `serve`
+-                // has always treated these same two errors that way -- it
+-                // falls back to an uncached read and counts it. Here the same
+-                // condition was fatal: it called `lose_track`, which stops the
+-                // node serving and reporting for the rest of the process. That
+-                // cost two runs today, at 8.4M and 16.8M index entries, in both
+-                // cases with a tier full of clean entries that were there to be
+-                // evicted.
++            Err(state_store::StoreError::IndexFull(e)) => {
++                // Grow. Do not evict.
++                //
++                // This is what `shadow-store` has always done with the same
++                // error, and it is right for a reason worth stating: an
++                // open-addressed table refuses an insert when every slot in the
++                // probe window is taken, which depends on *clustering* and not
++                // on load, so `IndexFull` arrives at load factors that look
++                // comfortable. Measured here at the moment of failure: ~12.6M
++                // residents in a 33.5M-slot table -- 37% -- with `needs_growth`
++                // (55%) and `needs_compaction` (tombstones > slots/4) both
++                // false, so the settle's `maintain()` had nothing to do either.
++                // `grow_index`'s own doc calls rebuilding "the one response that
++                // always helps", and the store's error says "Grow or compact".
++                //
++                // 0031 reached for eviction instead and failed in exactly the
++                // case that matters: `evict` skips dirty and pinned entries, so
++                // it freed 0, and the retry lost the write anyway:
+                 //
+-                // So evict and retry once. Only a `put` that fails with room
+-                // made for it is a real lost write.
++                //   put failed at slot 476626496 after evicting 0 entries:
++                //     the index is full: TableFull
++                //
++                // Eviction bounds *memory*; it is not a remedy for a refused
++                // insert. Those are different problems and 0031 conflated them.
++                drop(guard);
++                let slots = match self.store.write() {
++                    Ok(mut guard) => guard.grow_index(),
++                    Err(_) => {
++                        self.lose_track("the store lock is poisoned");
++                        return;
++                    }
++                };
++                log::warn!(
++                    "state-store source: index full at slot {slot} ({e:?}); grew to {slots} slots"
++                );
++                let Ok(guard) = self.store.read() else {
++                    self.lose_track("the store lock is poisoned");
++                    return;
++                };
++                if let Err(e) = guard.put(retry) {
++                    drop(guard);
++                    self.lose_track(&format!(
++                        "put failed at slot {slot} even after growing to {slots} slots: {e}"
++                    ));
++                    return;
++                }
++                drop(guard);
++                self.index_grown.fetch_add(1, Ordering::Relaxed);
++            }
++            Err(state_store::StoreError::RamFull(e)) => {
++                // A full *slab* is real memory pressure, and there eviction is
++                // the remedy rather than growth: the arena is sized on purpose
++                // and growing it is not on offer. `serve` already treats this
++                // as back-pressure and falls back to an uncached read.
+                 drop(guard);
+                 log::warn!(
+-                    "state-store source: RAM tier full at slot {slot} ({e}); evicting and retrying"
++                    "state-store source: RAM tier full at slot {slot} ({e:?}); evicting and retrying"
+                 );
+                 let freed = match self.store.write() {
+                     Ok(mut guard) => Self::shrink(&mut guard),
+@@ -908,8 +953,6 @@ impl ShadowAccountSource for StateStoreSource {
+                     return;
+                 }
+                 drop(guard);
+-                // Same counter `serve` uses for the same condition: the tier
+-                // was full and the node coped rather than lost anything.
+                 self.ram_full_fallbacks.fetch_add(1, Ordering::Relaxed);
+             }
+             Err(e) => {
+-- 
+2.43.0
+
