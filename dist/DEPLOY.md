@@ -357,24 +357,26 @@ where Agave can also see it is not worth the thought.
    from the archive, so the bank and the store's checkpoint are the same slot.
 5. **Delete any `incremental-snapshot-*` archive before the final start** --
    unless `follower-up` is new enough to pair it, see below.
-   The fetch phase downloads one whether you want it or not. `config.json`
-   asks for `no_incremental_snapshots`, but Agave declares
-   `--no-incremental-snapshots` as conflicting with
-   `--snapshots-on-request-only`, so the config builder correctly suppresses
-   it -- and 5.0.0-alpha.1 has no separate flag for fetching. `follower-up`
-   ignores incrementals (`parse_archive` strips the prefix `snapshot-`, which
-   `incremental-snapshot-` does not have), so the store would be bootstrapped
-   to the **full** archive's slot while Agave booted the bank from full **plus**
-   incremental -- putting the bank tens of thousands of slots above the
-   store's checkpoint. Observed on the 2026-11-30 re-bootstrap: full at
-   475587729, incremental at 475630137, a gap of 42,408 slots.
+   The fetch phase downloads one whether you want it or not, and **you want
+   it.** `follower-up` loads the incremental on top of the full archive and
+   the store ends up at the incremental's slot -- `newest_incremental_for`
+   pairs them on Agave's own rule, `full.slot() == incremental.base_slot()`,
+   so a leftover from an earlier bootstrap is ignored. That is tens of
+   thousands of slots of replay saved, and on a chain that this node only
+   just keeps pace with, it is the difference between starting an hour
+   behind and starting twelve.
 
-   Loading the incremental into the store as well would save those slots of
-   replay, and the streaming loader's ascending-slot-order override is the
-   right shape for it, but the hash to verify the result against is not the
-   full archive's. Until that is worked out, delete the incremental: a store
-   and a bank provably at the same slot is worth more than 42,000 slots of
-   replay.
+   **This paragraph used to say the opposite.** It told you to delete the
+   incremental, because at the time `follower-up` ignored it -- `parse_archive`
+   stripped the prefix `snapshot-`, which `incremental-snapshot-` does not
+   have -- so the store would be bootstrapped to the full archive's slot while
+   Agave booted the bank from full *plus* incremental, putting the bank tens of
+   thousands of slots above the checkpoint. Observed on the 2026-11-30
+   re-bootstrap: full at 475587729, incremental at 475630137, a gap of 42,408
+   slots. That was fixed; this instruction was not, and following it would now
+   throw away the thing it was written to protect. `scripts/fetch-stopper.sh`
+   has waited for the incremental since its first version for exactly this
+   reason, which is how the contradiction was noticed.
 
 ### The procedure
 
@@ -416,9 +418,8 @@ hand the rest to the unit:
 sudo python3 -I -c 'import json;p="/data/solana/config.json";d=json.load(open(p));d["validator"]["no_snapshot_fetch"]=True;json.dump(d,open(p,"w"),indent=2)'
 ```
 
-```bash
-sudo rm -f /data/solana/snapshots/remote/incremental-snapshot-*.tar.zst
-```
+Keep the incremental. `follower-up` loads it and the store lands at its slot;
+deleting it costs tens of thousands of slots of replay.
 
 ```bash
 sudo rm -rf /data/solana/accounts/* /data/solana/snapshots/snapshots/*
