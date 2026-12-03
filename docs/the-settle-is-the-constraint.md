@@ -199,6 +199,32 @@ by restoring the unconditional call and watching
 first reopened account. A concurrency test that cannot fail proves nothing, and
 this one was checked both ways.
 
+### The second hazard: the write lock had a second job
+
+Worth recording separately because it was found by asking what else the
+exclusion had been providing, not by anything failing.
+
+Two settles could not overlap before, because the second waited for the
+first's write lock. Under a read guard they can, and the result is not benign:
+each computes its lattice-hash delta against the total it read at the start,
+and MDBX serialises the two transactions — so the second commits a total
+derived from a base the first had already moved. The stored hash would then
+describe no state at all, and the next restart would be refused with a bare
+"capitalization mismatch", which is how this node spent its first day.
+
+It is not reachable today. Every settle arrives through
+`handle_snapshot_requests` on the single `solBgAccounts` thread, and the
+fastboot requests `0029` and `solana-fastboot.timer` add go into that same
+queue. `0034` was relying on that without saying so, two crates away from
+where it is true. `0035` makes it local — an uncontended mutex per settle,
+and a log line rather than a silent corruption if Agave ever stops
+serialising them.
+
+The general lesson, which is the reusable part: when you remove exclusion,
+enumerate what the exclusion was providing, not just what it was costing. The
+arena safety and the consistent cut both fell out of rules already written
+down. This one did not, and nothing would have failed in testing.
+
 ### What this does not fix
 
 The per-record cost is untouched: still ~650 µs against 42.4 µs warm. The

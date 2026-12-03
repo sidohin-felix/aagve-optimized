@@ -1,0 +1,103 @@
+From 66d444a3eb9c27b78576896cf1acea0d815025f1 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 13:35:35 +0100
+Subject: [PATCH] One settle at a time, stated rather than assumed
+
+The write lock was doing a second job nobody had written down: two settles
+could not overlap, because the second waited for the first. Under a read
+guard they can, and the consequence is not benign. Each settle computes its
+lattice-hash delta against the total it read at the start, and MDBX
+serialises the two transactions -- so the second commits a total derived
+from a base the first had already moved. The stored hash would then describe
+no state at all, and the next restart would be refused with a bare
+capitalization mismatch, which is how this node spent its first day.
+
+It is not reachable today. Every settle arrives through
+`handle_snapshot_requests` on the single `solBgAccounts` thread, and the
+fastboot requests `0029` and `solana-fastboot.timer` add go into that same
+queue. But that is a property of a caller two crates away, and the previous
+commit started relying on it without saying so. An uncontended mutex per
+settle makes it local, and turns what would be a silent corruption into a
+log line if Agave ever stops serialising them.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 41 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index e063c503e..857c454fe 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -42,7 +42,7 @@ use {
+         fmt,
+         path::Path,
+         sync::{
+-            RwLock,
++            Mutex, RwLock,
+             atomic::{AtomicBool, AtomicU64, Ordering},
+         },
+     },
+@@ -71,6 +71,26 @@ pub struct Config {
+ /// `state-store` behind both halves of `accounts-db`'s tier three.
+ pub struct StateStoreSource {
+     store: RwLock<StateStore>,
++    /// One settle at a time.
++    ///
++    /// The write lock used to be this, as a side effect: two settles could not
++    /// overlap because the second waited for the first. Now that the
++    /// transaction runs under a read guard they could, and the consequence is
++    /// not benign -- each computes its lattice-hash delta against the total it
++    /// read at the start, and MDBX serialises the two transactions, so the
++    /// second would commit a total derived from a base the first had already
++    /// moved. The stored hash would then describe no state at all, and the next
++    /// restart would be refused with a bare capitalization mismatch -- which is
++    /// how this node spent its first day.
++    ///
++    /// Agave does not do this today: every settle arrives through
++    /// `handle_snapshot_requests` on the single `solBgAccounts` thread, and the
++    /// fastboot requests `0029` and `solana-fastboot.timer` add go into that
++    /// same queue. But that is a property of a caller two crates away, and it
++    /// was being relied on without being stated. Stating it here costs an
++    /// uncontended lock per settle and turns a silent corruption into a log
++    /// line if it ever stops being true.
++    settling: Mutex<()>,
+     verifier: ReadVerifier,
+     /// Empty. Nothing is buffered on this side: a write arrives here only when
+     /// Agave is already committing it to storage, so there is no window in
+@@ -257,6 +277,7 @@ impl StateStoreSource {
+         );
+         Ok(Self {
+             store: RwLock::new(store),
++            settling: Mutex::new(()),
+             verifier: ReadVerifier::new(),
+             pending: Pending::new(),
+             serving: AtomicBool::new(serve),
+@@ -475,6 +496,24 @@ impl StateStoreSource {
+     /// decides whether the node converges.
+     fn flush_through(&self, slot: Slot) {
+         let t = std::time::Instant::now();
++        let _settling = match self.settling.try_lock() {
++            Ok(guard) => guard,
++            Err(std::sync::TryLockError::WouldBlock) => {
++                // Not expected; see the field. Waiting is the safe answer --
++                // the second settle then finds a small dirty set and returns
++                // quickly -- but say so, because the invariant this rests on
++                // has changed somewhere else.
++                log::warn!(
++                    "state-store source: a settle for slot {slot} arrived while \
++                     another was still running; waiting for it"
++                );
++                match self.settling.lock() {
++                    Ok(guard) => guard,
++                    Err(e) => e.into_inner(),
++                }
++            }
++            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        };
+ 
+         // Phases one and two: take the dirty set as a consistent cut, then
+         // write it. Both under a read guard, so everything else carries on.
+-- 
+2.43.0
+
