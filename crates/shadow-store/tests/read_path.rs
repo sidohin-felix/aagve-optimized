@@ -26,6 +26,7 @@ fn open(dir: &std::path::Path) -> StateStore {
 
 fn record(n: u8, lamports: u64, data: &[u8]) -> AccountRecord {
     AccountRecord {
+        pre_image: colored_index::PreImage::Unknown,
         slot: 0,
         key: key(n),
         lamports,

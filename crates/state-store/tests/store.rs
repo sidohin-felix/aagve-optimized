@@ -1466,6 +1466,7 @@ fn a_store_bulk_loaded_without_owners_refuses_the_fast_path() {
     {
         let mut store = StateStore::open(dir.path(), with_owners(vec![])).unwrap();
         let records = keys.iter().map(|k| AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             key: *k,
             lamports: 1_000,
             owner,
@@ -1515,6 +1516,7 @@ fn a_store_bulk_loaded_with_owners_claims_coverage() {
     {
         let mut store = StateStore::open(dir.path(), with_owners(vec![owner])).unwrap();
         let records = keys.iter().map(|k| AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             key: *k,
             lamports: 500,
             owner,
@@ -1578,6 +1580,7 @@ fn the_canonical_owner_list_is_the_stake_and_vote_programs() {
     {
         let mut store = StateStore::open(dir.path(), with_owners(owners.clone())).unwrap();
         let records = (0..4u8).map(|i| AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             key: [i + 200; 32],
             lamports: 1,
             owner: if i % 2 == 0 { stake } else { vote },
@@ -2118,4 +2121,92 @@ fn a_windowed_flush_commits_exactly_what_a_small_one_would() {
         Some(23),
         "and the checkpoint is where the last flush put it"
     );
+}
+
+#[test]
+fn a_carried_pre_image_gives_the_same_hash_as_reading_it_back() {
+    // The settle needs the previous value of every dirty record. It used to
+    // read each one out of MDBX; `put` now carries it forward. If the carried
+    // value were ever wrong -- the wrong record, a stale one, or an absent
+    // marker for something that exists -- the incrementally maintained lattice
+    // hash would silently diverge from the state on disk. `recompute_lt_hash`
+    // rescans the store and is the only check that catches that.
+    let t = TempStore::new("pre-image");
+    let mut s = StateStore::open(t.path(), small()).unwrap();
+
+    // First flush: nothing was resident beforehand, so every pre-image is
+    // Unknown and the settle reads. This is the old behaviour, measured.
+    for n in 0..300 {
+        s.put(record(n, 1_000 + n)).unwrap();
+    }
+    let prepared = s.flush_prepare();
+    let commit = s.flush_write(&prepared, 1).unwrap();
+    let first = *commit.timing();
+    s.flush_install(commit);
+    assert_eq!(first.pre_image_hits, 0, "a cold store knows no pre-images");
+    assert_eq!(first.pre_image_reads, 300, "so it reads all of them");
+    assert_eq!(*s.lt_hash(), s.recompute_lt_hash().expect("rescan"));
+
+    // Second flush: every key is resident and clean, so every pre-image is
+    // carried and the settle reads nothing.
+    for n in 0..300 {
+        s.put(record(n, 2_000 + n)).unwrap();
+    }
+    let prepared = s.flush_prepare();
+    let commit = s.flush_write(&prepared, 2).unwrap();
+    let second = *commit.timing();
+    s.flush_install(commit);
+    assert_eq!(second.pre_image_reads, 0, "nothing had to be read back");
+    assert_eq!(second.pre_image_hits, 300, "all of it was carried");
+    assert_eq!(
+        *s.lt_hash(),
+        s.recompute_lt_hash().expect("rescan"),
+        "the carried pre-images produced the same hash as the store holds"
+    );
+
+    // Rewritten several times within one cycle: the chain must collapse to the
+    // disk value, not to the previous RAM value, or the delta double-counts.
+    for pass in 0..4 {
+        for n in 0..300 {
+            s.put(record(n, 3_000 + n + pass * 10_000)).unwrap();
+        }
+    }
+    let prepared = s.flush_prepare();
+    assert_eq!(prepared.len(), 300, "deduplicated to one record per key");
+    let commit = s.flush_write(&prepared, 3).unwrap();
+    let third = *commit.timing();
+    s.flush_install(commit);
+    assert_eq!(third.pre_image_reads, 0, "the chain kept the disk value");
+    assert_eq!(
+        *s.lt_hash(),
+        s.recompute_lt_hash().expect("rescan"),
+        "four writes in one cycle still hash to one delta from disk"
+    );
+
+    // Closed, then created again, which is the case the negative cache and the
+    // Absent pre-image both have to get right.
+    for n in 0..150 {
+        s.put(record(n, 0)).unwrap();
+    }
+    s.flush(4).unwrap();
+    assert_eq!(*s.lt_hash(), s.recompute_lt_hash().expect("rescan"));
+    for n in 0..150 {
+        s.put(record(n, 7_777)).unwrap();
+    }
+    let prepared = s.flush_prepare();
+    let commit = s.flush_write(&prepared, 5).unwrap();
+    let fourth = *commit.timing();
+    s.flush_install(commit);
+    assert_eq!(
+        fourth.pre_image_reads, 0,
+        "an account known absent needs no read either"
+    );
+    assert_eq!(
+        *s.lt_hash(),
+        s.recompute_lt_hash().expect("rescan"),
+        "re-creating a closed account hashes correctly from the Absent marker"
+    );
+    for n in 0..150 {
+        assert_eq!(s.get_uncached(&key(n)).unwrap().unwrap().lamports, 7_777);
+    }
 }

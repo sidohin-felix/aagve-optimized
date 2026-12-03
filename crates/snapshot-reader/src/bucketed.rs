@@ -114,6 +114,7 @@ fn read_record(src: &mut impl Read) -> std::io::Result<Option<AccountRecord>> {
     let mut data = vec![0u8; data_len];
     src.read_exact(&mut data)?;
     Ok(Some(AccountRecord {
+        pre_image: colored_index::PreImage::Unknown,
         key,
         lamports,
         owner,
@@ -313,6 +314,7 @@ mod tests {
     #[test]
     fn a_record_survives_the_bucket_file_round_trip() {
         let rec = AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             key: [7u8; 32],
             lamports: 42,
             owner: [9u8; 32],

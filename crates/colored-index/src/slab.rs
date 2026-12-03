@@ -183,6 +183,21 @@ impl<T> RecordSlab<T> {
         unsafe { (*cell.get()).as_ref() }
     }
 
+    /// Borrow the record in `slot` mutably.
+    ///
+    /// `&mut self` is the whole safety argument, same as [`RecordSlab::reclaim`]:
+    /// it is the compiler's proof that no `&T` into this slab exists, so handing
+    /// out a `&mut T` cannot alias one. Used at a quiesce point to release the
+    /// pre-images a settle has finished with -- those hold the previous
+    /// record's `Arc` alive, and without this they would be retained for every
+    /// account that was written once and then went idle.
+    pub fn get_mut(&mut self, slot: u32) -> Option<&mut T> {
+        let cell = self.slots.get(slot as usize)?;
+        // SAFETY: `&mut self` means there is no outstanding borrow into any
+        // slot, so this is the only reference to it.
+        unsafe { (*cell.get()).as_mut() }
+    }
+
     /// Mark a slot as no longer referenced by the index.
     ///
     /// This does not free it. A reader may have read the slot number from an
@@ -253,6 +268,40 @@ impl<T> std::fmt::Debug for RecordSlab<T> {
     }
 }
 
+/// What the store held for a key *on disk* before the RAM tier was written.
+///
+/// The settle needs the previous value of every dirty record -- for the
+/// lattice-hash delta, the running totals and the owner index -- and used to
+/// recover it by reading each key back out of MDBX. On a mainnet follower that
+/// is 200,000 to 400,000 random reads against a 523 GB tree per settle, and it
+/// was the settle's dominant cost at 400-1,400 us/record against 42 us warm.
+///
+/// `put` already knows the answer. It looks the key up to retire the record it
+/// displaces, so the previous value is in hand -- `put`'s own doc comment has
+/// said so since it was written. This carries it to the settle instead of
+/// throwing it away.
+///
+/// [`PreImage::Unknown`] is the default and means "ask the disk", which is
+/// exactly the old behaviour. That matters: every construction site that does
+/// not set this field keeps working and merely forgoes the optimisation, so a
+/// missed site cannot produce a wrong hash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreImage {
+    /// Nothing is known about what is on disk. The settle must read it.
+    #[default]
+    Unknown,
+    /// The key provably does not exist on disk -- the displaced index entry was
+    /// a negative-cache entry. Hashes to the identity and contributes nothing
+    /// to the totals, with no read.
+    Absent,
+    /// The key held this, on disk, at the last settle.
+    ///
+    /// Boxed because `AccountRecord` would otherwise be infinitely sized, and
+    /// cheap to carry because `data` is an `Arc`: holding the old record keeps
+    /// its buffer alive but copies none of it.
+    Was(Box<AccountRecord>),
+}
+
 /// A Solana account record, as the design's `accounts` table stores one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountRecord {
@@ -284,6 +333,14 @@ pub struct AccountRecord {
     /// Not part of the accounts lattice hash: Agave does not hash it, so
     /// adding it changes no hash this repo computes.
     pub slot: u64,
+    /// What was on disk before this record displaced it, when that is known.
+    ///
+    /// RAM-only: the codec neither writes nor reads it, because it describes
+    /// the relationship between RAM and disk rather than anything about the
+    /// account. A record decoded from the store is itself the disk value, so it
+    /// arrives as [`PreImage::Unknown`] and becomes some later record's
+    /// `Was(..)`.
+    pub pre_image: PreImage,
 }
 
 impl Keyed for AccountRecord {
@@ -308,6 +365,7 @@ impl AccountRecord {
             rent_epoch: u64::MAX,
             data: std::sync::Arc::new(vec![]),
             slot: 0,
+            pre_image: PreImage::Unknown,
         }
     }
 

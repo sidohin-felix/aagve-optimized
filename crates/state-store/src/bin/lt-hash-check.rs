@@ -261,6 +261,7 @@ fn main() -> ExitCode {
             closed += 1;
         }
         let record = colored_index::AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             key,
             lamports,
             owner,

@@ -100,6 +100,7 @@ fn to_record(
             msg: format!("an owner was {} bytes, not 32", owner.len()),
         })?;
     Ok(AccountRecord {
+        pre_image: colored_index::PreImage::Unknown,
         key,
         lamports,
         owner,

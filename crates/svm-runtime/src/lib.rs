@@ -102,6 +102,7 @@ pub fn to_shared_data(record: &AccountRecord) -> AccountSharedData {
 /// Turn what the SVM produced back into a stored record.
 pub fn from_shared_data(key: &Pubkey, account: &AccountSharedData, slot: u64) -> AccountRecord {
     AccountRecord {
+        pre_image: colored_index::PreImage::Unknown,
         slot,
         key: key.to_bytes(),
         lamports: account.lamports(),

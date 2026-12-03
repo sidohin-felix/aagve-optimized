@@ -48,7 +48,7 @@ fn a_resident_account_is_found_and_a_stranger_is_not() {
 
     for (i, k) in keys.iter().enumerate() {
         match idx.lookup(k, &store) {
-            Lookup::Resident { arena_slot } => {
+            Lookup::Resident { arena_slot, .. } => {
                 assert_eq!(
                     store.key_at(arena_slot).as_ref(),
                     Some(k),
@@ -266,7 +266,11 @@ fn an_in_flight_marker_stops_a_duplicate_load() {
     idx.insert_resident(&k, slot, &store).expect("replaces");
     assert_eq!(
         idx.lookup(&k, &store),
-        Lookup::Resident { arena_slot: slot }
+        Lookup::Resident {
+            arena_slot: slot,
+            // A fresh resident entry has nothing to flush yet.
+            dirty: false,
+        }
     );
 }
 
@@ -382,7 +386,7 @@ fn concurrent_inserts_and_lookups_lose_nothing() {
                 idx.insert_resident(&k, slot, &store).expect("inserts");
                 // Read back immediately: a torn entry would show up here.
                 match idx.lookup(&k, &store) {
-                    Lookup::Resident { arena_slot } => {
+                    Lookup::Resident { arena_slot, .. } => {
                         assert_eq!(store.key_at(arena_slot), Some(k));
                     }
                     other => panic!("own insert not visible: {other:?}"),
@@ -402,7 +406,7 @@ fn concurrent_inserts_and_lookups_lose_nothing() {
     for n in 0..THREADS * PER_THREAD {
         let k = key(n);
         match idx.lookup(&k, &store) {
-            Lookup::Resident { arena_slot } => assert_eq!(store.key_at(arena_slot), Some(k)),
+            Lookup::Resident { arena_slot, .. } => assert_eq!(store.key_at(arena_slot), Some(k)),
             other => panic!("key {n} lost: {other:?}"),
         }
     }
@@ -447,7 +451,7 @@ fn concurrent_eviction_and_lookup_never_resolves_to_the_wrong_record() {
             std::thread::spawn(move || {
                 for _ in 0..20 {
                     for k in &keys {
-                        if let Lookup::Resident { arena_slot } = idx.lookup(k, &store) {
+                        if let Lookup::Resident { arena_slot, .. } = idx.lookup(k, &store) {
                             assert_eq!(
                                 store.key_at(arena_slot),
                                 Some(*k),
@@ -565,14 +569,14 @@ fn colliding_keys_are_distinguished_rather_than_confused() {
     let _ = idx.insert_resident(&a, sa, &store);
     let _ = idx.insert_resident(&b, sb, &store);
 
-    if let Lookup::Resident { arena_slot } = idx.lookup(&a, &store) {
+    if let Lookup::Resident { arena_slot, .. } = idx.lookup(&a, &store) {
         assert_eq!(
             store.key_at(arena_slot),
             Some(a),
             "a resolved to b's record"
         );
     }
-    if let Lookup::Resident { arena_slot } = idx.lookup(&b, &store) {
+    if let Lookup::Resident { arena_slot, .. } = idx.lookup(&b, &store) {
         assert_eq!(
             store.key_at(arena_slot),
             Some(b),
@@ -707,7 +711,7 @@ fn tombstones_accumulate_and_compaction_reclaims_them() {
 
     for k in &live_before {
         match idx.lookup(k, &store) {
-            Lookup::Resident { arena_slot } => {
+            Lookup::Resident { arena_slot, .. } => {
                 assert_eq!(
                     store.key_at(arena_slot),
                     Some(*k),
@@ -863,7 +867,7 @@ fn a_conditional_absent_declines_when_a_newer_write_owns_the_key() {
         "the entry has moved on, so the stale settle declines"
     );
     match index.lookup(&k, &store) {
-        Lookup::Resident { arena_slot } => assert_eq!(arena_slot, second),
+        Lookup::Resident { arena_slot, .. } => assert_eq!(arena_slot, second),
         other => panic!("the newer write must still be resident, got {other:?}"),
     }
 

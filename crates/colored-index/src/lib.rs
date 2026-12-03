@@ -101,7 +101,7 @@
 pub mod entry;
 pub mod slab;
 
-pub use slab::{AccountRecord, Keyed, RecordSlab, SlabFull};
+pub use slab::{AccountRecord, Keyed, PreImage, RecordSlab, SlabFull};
 
 use entry::{Entry, Tier, FINGERPRINT_MASK, MAX_ARENA_SLOTS};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -133,7 +133,18 @@ impl<T: KeyStore + ?Sized> KeyStore for std::sync::Arc<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
     /// Resident. Read the record at this arena slot.
-    Resident { arena_slot: u64 },
+    Resident {
+        arena_slot: u64,
+        /// Whether this entry has changed since the last flush.
+        ///
+        /// Reported here, rather than left to a second probe, because `put`
+        /// uses it to decide whether the record it is displacing is the value
+        /// that is on disk -- a clean resident entry was either read from the
+        /// store or written by the last settle, so it is. A separate probe
+        /// could observe a different entry than the lookup did, and getting
+        /// that wrong produces a wrong lattice hash rather than a slow path.
+        dirty: bool,
+    },
     /// Known not to exist on chain. No store read needed — this is the
     /// negative cache doing its job.
     ///
@@ -407,6 +418,7 @@ impl ColoredIndex {
                 }
                 Lookup::Resident {
                     arena_slot: e.arena_slot(),
+                    dirty: e.is_dirty(),
                 }
             }
             Tier::Absent => Lookup::Absent {

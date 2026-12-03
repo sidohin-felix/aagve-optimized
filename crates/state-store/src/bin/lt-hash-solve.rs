@@ -258,6 +258,7 @@ fn main() -> ExitCode {
             }
         };
         let record = AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             key,
             lamports,
             owner,

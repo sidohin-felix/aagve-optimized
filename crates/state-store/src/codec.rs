@@ -59,6 +59,10 @@ pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
     // hands to Agave, so copying it again would be copying it twice.
     let data = std::sync::Arc::new(bytes[FIXED_LEN..].to_vec());
     Ok(AccountRecord {
+        // A record decoded from the store *is* the disk value, so it knows
+        // nothing about a previous one. It becomes some later `put`'s
+        // `Was(..)`; the codec never writes this field and never reads it.
+        pre_image: colored_index::PreImage::Unknown,
         key,
         lamports,
         owner,

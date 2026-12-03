@@ -62,7 +62,7 @@ fn a_full_table_can_grow_instead_of_staying_broken() {
     // Everything inserted before is still findable, pointing at its own record.
     for k in &inserted {
         match idx.lookup(k, &slab) {
-            Lookup::Resident { arena_slot } => {
+            Lookup::Resident { arena_slot, .. } => {
                 assert_eq!(
                     slab.key_at(arena_slot),
                     Some(*k),
@@ -355,7 +355,7 @@ fn concurrent_reads_and_inserts_never_see_a_torn_or_wrong_record() {
                 let mut checked = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     for k in &seeded {
-                        if let Lookup::Resident { arena_slot } = idx.lookup(k, &*slab) {
+                        if let Lookup::Resident { arena_slot, .. } = idx.lookup(k, &*slab) {
                             let slot = u32::try_from(arena_slot).unwrap();
                             let rec = slab.get(slot).expect("a live entry's record exists");
                             // The record must be the one for this key, and

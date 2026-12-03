@@ -53,7 +53,7 @@ pub mod codec;
 
 use accounts_lt_hash::{record_lt_hash, Checksum, Delta, LtHash};
 use colored_index::{
-    AccountRecord, ColoredIndex, InsertError, Lookup, Pubkey, RecordSlab, SlabFull,
+    AccountRecord, ColoredIndex, InsertError, Lookup, PreImage, Pubkey, RecordSlab, SlabFull,
 };
 use libmdbx::{
     Database, DatabaseOptions, Mode, NoWriteMap, PageSize, ReadWriteOptions, SyncMode, WriteFlags,
@@ -283,6 +283,11 @@ impl FlushBatch {
 pub struct FlushCommit {
     report: FlushReport,
     timing: FlushTiming,
+    /// Arena slots this flush committed, so `flush_install` can release the
+    /// pre-images they are still holding. Without that, every account written
+    /// once and then left alone retains its predecessor's `Arc` for as long as
+    /// it stays resident.
+    spent: Vec<u64>,
     /// `None` when nothing was dirty: no transaction ran, so the hash on disk
     /// and the one in RAM are both still right.
     new_lt_hash: Option<LtHash>,
@@ -341,6 +346,13 @@ pub struct FlushTiming {
     /// Records in each tenth, so the per-record cost can be derived rather
     /// than assumed uniform.
     pub decile_records: [u32; 10],
+    /// Records whose previous value `put` had already carried forward, so the
+    /// settle needed no read for them.
+    pub pre_image_hits: usize,
+    /// Records whose previous value had to be read back from the store. In
+    /// steady state this should be a small minority; a large share means the
+    /// RAM tier is being evicted between a write and its settle.
+    pub pre_image_reads: usize,
 }
 
 impl FlushTiming {
@@ -456,6 +468,8 @@ struct BatchOutcome {
     decile_records: [u32; 10],
     /// What the window readers managed, summed across threads.
     prefetch: PrefetchReport,
+    pre_image_hits: usize,
+    pre_image_reads: usize,
 }
 
 /// The store.
@@ -547,6 +561,30 @@ struct StoredSummary {
     data_len: u64,
     /// `None` when nothing was stored.
     owner: Option<Pubkey>,
+}
+
+impl StoredSummary {
+    /// What an absent key summarises to: hashes to the identity and
+    /// contributes nothing to any total, which is also what a zero-lamport
+    /// account does -- so creation needs no special case anywhere.
+    fn absent() -> Self {
+        Self {
+            lt_hash: LtHash::identity(),
+            lamports: 0,
+            data_len: 0,
+            owner: None,
+        }
+    }
+
+    /// What a record that *was* on disk summarises to.
+    fn of(rec: &AccountRecord) -> Self {
+        Self {
+            lt_hash: record_lt_hash(rec),
+            lamports: rec.lamports,
+            data_len: rec.data.len() as u64,
+            owner: Some(rec.owner),
+        }
+    }
 }
 
 /// The running totals that let startup skip a full scan.
@@ -700,7 +738,7 @@ impl StateStore {
     /// account does not exist, so a repeated miss costs nothing.
     pub fn get(&self, key: &Pubkey) -> Result<Option<&AccountRecord>, StoreError> {
         match self.index.lookup(key, &self.records) {
-            Lookup::Resident { arena_slot } => {
+            Lookup::Resident { arena_slot, .. } => {
                 self.stats.ram_hits.fetch_add(1, Ordering::Relaxed);
                 // The entry exists, so its record does -- but a record with
                 // zero lamports is a closed account, which is to say no
@@ -727,7 +765,7 @@ impl StateStore {
     /// something hot — a one-off RPC-style query rather than replay.
     pub fn get_uncached(&self, key: &Pubkey) -> Result<Option<AccountRecord>, StoreError> {
         match self.index.lookup(key, &self.records) {
-            Lookup::Resident { arena_slot } => {
+            Lookup::Resident { arena_slot, .. } => {
                 self.stats.ram_hits.fetch_add(1, Ordering::Relaxed);
                 // Same rule as `get`: zero lamports is not an account.
                 return Ok(self
@@ -827,7 +865,7 @@ impl StateStore {
     /// Returns the slot of the record it displaced, if any, so the caller can
     /// retire it — the previous value is also what an accounts lattice hash
     /// update needs, and it is already in hand here.
-    pub fn put(&self, record: AccountRecord) -> Result<(), StoreError> {
+    pub fn put(&self, mut record: AccountRecord) -> Result<(), StoreError> {
         let key = record.key;
         // An absent entry counts here exactly as a resident one does. A
         // negative-cache entry owns a placeholder record that carries its key,
@@ -838,8 +876,34 @@ impl StateStore {
         // eviction only retires what the index still points at. The arena then
         // fills monotonically until `put` fails with RamFull, which the seam
         // treats as a lost write and stops serving over.
+        // Carry the disk value forward instead of making the settle read it
+        // back. See `PreImage`: this is the information `put`'s own doc comment
+        // has always said is "already in hand here", and the settle was
+        // spending 200,000-400,000 random reads per cycle recovering it.
+        //
+        // The dirty bit is what makes this sound. A *clean* resident entry was
+        // either read from the store or written by the last settle, so its
+        // record is what is on disk -- `take_dirty` clears the bit at the start
+        // of every flush, which is what makes "clean" mean "flushed". A *dirty*
+        // entry is an intra-cycle rewrite, so the disk value is whatever that
+        // record already carries, and inheriting it collapses the chain to one
+        // old record per key however many times the account is written.
         let previous = match self.index.lookup(&key, &self.records) {
-            Lookup::Resident { arena_slot } | Lookup::Absent { arena_slot } => {
+            Lookup::Resident { arena_slot, dirty } => {
+                let slot32 = u32::try_from(arena_slot).ok();
+                record.pre_image = match slot32.and_then(|s| self.records.get(s)) {
+                    Some(old) if !dirty => PreImage::Was(Box::new(old.clone())),
+                    Some(old) => old.pre_image.clone(),
+                    // The entry pointed at a slot that is gone. Nothing is
+                    // known, so the settle reads it, exactly as before.
+                    None => PreImage::Unknown,
+                };
+                slot32
+            }
+            Lookup::Absent { arena_slot } => {
+                // A negative-cache entry is a proof that the store holds
+                // nothing for this key, which is all the settle needs.
+                record.pre_image = PreImage::Absent;
                 u32::try_from(arena_slot).ok()
             }
             _ => None,
@@ -946,6 +1010,7 @@ impl StateStore {
                     ..Default::default()
                 },
                 timing: FlushTiming::default(),
+                spent: Vec::new(),
                 new_lt_hash: None,
             });
         }
@@ -975,10 +1040,13 @@ impl StateStore {
                 }
                 Ok(FlushCommit {
                     report: outcome.report,
+                    spent: prepared.dirty.clone(),
                     timing: FlushTiming {
                         prefetch: outcome.prefetch,
                         decile_us: outcome.decile_us,
                         decile_records: outcome.decile_records,
+                        pre_image_hits: outcome.pre_image_hits,
+                        pre_image_reads: outcome.pre_image_reads,
                     },
                     new_lt_hash: Some(outcome.new_total),
                 })
@@ -1008,6 +1076,23 @@ impl StateStore {
     pub fn flush_install(&mut self, commit: FlushCommit) -> FlushReport {
         if let Some(hash) = commit.new_lt_hash {
             self.lt_hash = hash;
+        }
+        // Release the pre-images this flush consumed. Each one holds the
+        // previous record's `Arc` alive, and the records are now themselves the
+        // disk value -- their index entries are clean, so the next `put` takes
+        // its pre-image from them rather than from this field. Keeping them
+        // would retain a second copy of every account written once and then
+        // left idle, which on a memory-bound box is the difference between this
+        // change paying for itself and not.
+        //
+        // `&mut self` is what makes writing into the arena sound at all; see
+        // `RecordSlab::get_mut`.
+        for slot in &commit.spent {
+            if let Some(s32) = u32::try_from(*slot).ok() {
+                if let Some(rec) = self.records.get_mut(s32) {
+                    rec.pre_image = PreImage::Unknown;
+                }
+            }
         }
         commit.report
     }
@@ -1141,6 +1226,8 @@ impl StateStore {
         let mut delta = Delta::new();
         let mut totals = Totals::default();
         let mut closed: Vec<(Pubkey, u64)> = Vec::new();
+        let mut pre_image_hits = 0usize;
+        let mut pre_image_reads = 0usize;
 
         // Sliding window. The prefetch used to be one pass over the whole
         // batch before the write loop started, and that is the wrong lifetime:
@@ -1196,11 +1283,33 @@ impl StateStore {
                 else {
                     continue;
                 };
-                // The authoritative previous state, whatever RAM happens to hold.
-                // A key that is absent hashes to the identity, which is also what a
-                // zero-lamport account hashes to, so creation needs no special
-                // case.
-                let before = Self::stored_summary(&txn, &accounts, key)?;
+                // The previous state, from the cheapest source that knows it.
+                //
+                // `put` carries the disk value forward when it displaced it, so
+                // in steady state this is a struct field rather than a random
+                // read in a 523 GB tree -- which is what the settle spent 400
+                // to 1,400 us per record on, against 42 us when the page
+                // happened to be warm. `Unknown` still reads, so a record whose
+                // predecessor was never resident costs exactly what it did
+                // before.
+                //
+                // A key that is absent hashes to the identity, which is also
+                // what a zero-lamport account hashes to, so creation needs no
+                // special case.
+                let before = match &rec.pre_image {
+                    PreImage::Was(old) => {
+                        pre_image_hits += 1;
+                        StoredSummary::of(old)
+                    }
+                    PreImage::Absent => {
+                        pre_image_hits += 1;
+                        StoredSummary::absent()
+                    }
+                    PreImage::Unknown => {
+                        pre_image_reads += 1;
+                        Self::stored_summary(&txn, &accounts, key)?
+                    }
+                };
                 delta.change(&before.lt_hash, &record_lt_hash(rec));
 
                 // The totals move by the difference, so creation, update and
@@ -1324,6 +1433,8 @@ impl StateStore {
             decile_us,
             decile_records,
             prefetch,
+            pre_image_hits,
+            pre_image_reads,
         })
     }
 

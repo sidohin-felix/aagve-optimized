@@ -88,6 +88,7 @@ impl StoredAccount<'_> {
     /// one slot and names that slot on the file, so the reader supplies it.
     pub fn to_record(&self, slot: u64) -> AccountRecord {
         AccountRecord {
+            pre_image: colored_index::PreImage::Unknown,
             slot,
             key: self.pubkey,
             lamports: self.lamports,
