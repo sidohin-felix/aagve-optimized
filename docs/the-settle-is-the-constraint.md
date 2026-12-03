@@ -245,6 +245,100 @@ this change removes, so `try_write` should start succeeding, and residency
 should be bounded by the mechanism `0031` built for it rather than by the 95%
 hard-blocking fallback.
 
+## Deployed, and the title of this document is wrong
+
+`0034`/`0035` went onto the node at 12:42 UTC on 3 December. The change does
+exactly what it was built to do, and it does not do what it was billed as
+doing. Both halves are worth stating precisely.
+
+Six settles in the 26 minutes from 12:48 to 13:14:
+
+```
+12:48:16  141,527 recs   73.6s  520 us/rec   blocked  165 ms
+12:53:56  181,372 recs  113.2s  624 us/rec   blocked  221 ms
+12:58:27  154,522 recs   77.4s  501 us/rec   blocked   87 ms
+13:05:24  290,733 recs  183.2s  630 us/rec   blocked  507 ms
+13:09:05  189,164 recs   96.8s  512 us/rec   blocked   95 ms
+13:14:34  219,758 recs  125.2s  570 us/rec   blocked  156 ms
+            total       669.4s              total   1.232 s
+```
+
+669 s of settle inside 1,578 s of wall clock — 42%, which is what the old
+code would have spent holding the write lock. It held it for **1.232 s**, or
+0.078%. That is a 540x reduction in exclusion and it is not in doubt.
+
+**And the catch-up rate did not move.** Before: 4.46 slots/s (11:54→12:33,
+with 39–49% of the time blocked). After: 4.16–4.41 slots/s over 300/600/1200 s
+windows, with 0.078% blocked. The same, within noise.
+
+So the claim this document is named for is false. The settle was not the
+constraint. It was occupying *slack*: replay can do 8+ slots/s when it has
+work, it only ever had ~4.2 slots/s of work, and the settle fitted inside the
+half of each interval replay spent idle. Blocking a thread that was going to
+wait anyway costs nothing.
+
+The reasoning that produced the error is worth keeping, because the
+measurement that would have caught it was cheap and nobody took it. Stall
+share was computed, correctly, as a fraction of wall clock — and then treated
+as a fraction of *throughput*, which assumes replay was supply-saturated.
+Nothing established that. One look at the shred arrival rate would have.
+
+### What the change is actually worth
+
+The read-availability defect, which this document named two sections above
+and then dropped: "a node whose purpose is serving reads is unavailable for
+one to four minutes at a time." That is fixed, and it was never a secondary
+benefit — for a node built to serve reads out of an authoritative store it is
+the more serious of the two faults. 1.2 s of unavailability per 26 minutes
+instead of 669 s.
+
+### What the constraint actually is
+
+Shred acquisition, and not bandwidth:
+
+```
+NIC            rx 12.5 MB/s (105 Mbit/s)   tx 4.3 MB/s    ~10% of the link
+shred_fetch         5,571 shreds/s = 10.1 slots/s   live turbine, slots 30k-117k ahead
+shred_fetch_repair  2,333 shreds/s =  4.2 slots/s   the only supply that closes the gap
+mean                  550 shreds/slot over 451 replayed slots
+cluster              4.669 slots/s  (~214 ms slots, an Alpenglow phase)
+replay               4.16-4.41 slots/s
+```
+
+Repair delivers 4.2 slots/s against a cluster producing 4.669. The deficit is
+~0.3-0.5 slots/s, which is the gap's observed drift almost exactly, and it
+means the node does not converge by repair at any settle cadence.
+
+Within repair the cost is one function on one thread:
+
+```
+repair loop: 32 cycles in 60s  (~1.9 s/cycle)
+  get-best-shreds-us            1,955.5 ms/cycle     <- the entire cycle
+  build-batch-us                  130.3 ms/cycle
+  send-batch-us                    19.0 ms/cycle
+  purge-outstanding-repairs-us      2.0 ms/cycle
+  everything else                  <2 ms/cycle
+serve_repair-best-repairs: best-shreds-slots=64..85,
+  weighted-shreds-cache hits=0..4  misses=8
+```
+
+The box is 57% idle across 16 cores, so this is single-thread-bound, not a
+machine limit. The weighted-shreds cache exists to make `get_best_shreds`
+cheap and is missing twice as often as it hits.
+
+### The open question, before anyone fixes anything
+
+Whether the blockstore ahead of the replay head is sparse or contiguous.
+Turbine is storing slots 30k-117k ahead, so some of the future is already on
+disk and replay will not have to repair it. If the region immediately above
+the replay head is contiguous, replay is not supply-bound after all and the
+~4.2 slots/s match with repair is a coincidence. If it is sparse, repair is
+the constraint and `get_best_shreds` is where to look.
+
+That is one measurement and it decides between two different fixes. Three
+diagnoses were written and withdrawn on day one for want of exactly this
+discipline, and this document just added a fourth.
+
 ## How to measure the node's progress, and how not to
 
 Short-window `slots/s` is worthless here, and this was learned three times over:
