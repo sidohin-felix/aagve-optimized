@@ -1970,3 +1970,65 @@ fn an_account_reopened_during_a_settle_is_not_left_marked_absent() {
         );
     }
 }
+
+#[test]
+fn the_prefetch_says_what_it_did_and_the_deciles_add_up() {
+    let t = TempStore::new("prefetch-report");
+    let mut s = StateStore::open(
+        t.path(),
+        StoreConfig {
+            active_accounts: 65_536,
+            record_capacity: 131_072,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Below MIN_BATCH: the prefetch declines, and says so rather than
+    // reporting a successful run over nothing.
+    for n in 0..100 {
+        s.put(record(n, 10)).unwrap();
+    }
+    let prepared = s.flush_prepare();
+    let commit = s.flush_write(&prepared, 1).unwrap();
+    let tm = *commit.timing();
+    assert_eq!(tm.prefetch.keys, 0, "declined, so no keys claimed");
+    assert_eq!(tm.prefetch.readers_ok, 0);
+    assert_eq!(tm.prefetch.readers_failed, 0, "declining is not failing");
+    assert_eq!(
+        tm.decile_records.iter().map(|n| *n as usize).sum::<usize>(),
+        100,
+        "every record is counted in exactly one decile"
+    );
+    s.flush_install(commit);
+
+    // Above MIN_BATCH: it runs, and every thread must get a reader. A
+    // non-zero readers_failed here is the silent no-op this reports.
+    for n in 0..10_000 {
+        s.put(record(n, 20 + n)).unwrap();
+    }
+    let prepared = s.flush_prepare();
+    assert!(prepared.len() >= 8_192, "big enough to trigger the prefetch");
+    let commit = s.flush_write(&prepared, 2).unwrap();
+    let tm = *commit.timing();
+    assert_eq!(tm.prefetch.keys, prepared.len());
+    assert_eq!(
+        tm.prefetch.readers_failed, 0,
+        "a failed reader means the prefetch read nothing and used to say nothing"
+    );
+    assert!(
+        tm.prefetch.readers_ok > 0,
+        "at least one thread opened a read transaction"
+    );
+    assert_eq!(
+        tm.decile_records.iter().map(|n| *n as usize).sum::<usize>(),
+        prepared.len(),
+        "the deciles partition the batch"
+    );
+    // The slope is the measurement this exists for; here it only has to be
+    // readable, since a temp store is entirely in cache.
+    let per = tm.decile_us_per_record();
+    assert!(per.iter().all(|v| v.is_finite()));
+    let report = s.flush_install(commit);
+    assert_eq!(report.written, 10_000);
+}

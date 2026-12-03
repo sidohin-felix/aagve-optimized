@@ -282,6 +282,7 @@ impl FlushBatch {
 #[derive(Debug)]
 pub struct FlushCommit {
     report: FlushReport,
+    timing: FlushTiming,
     /// `None` when nothing was dirty: no transaction ran, so the hash on disk
     /// and the one in RAM are both still right.
     new_lt_hash: Option<LtHash>,
@@ -293,6 +294,66 @@ impl FlushCommit {
     /// first.
     pub fn report(&self) -> &FlushReport {
         &self.report
+    }
+
+    /// Where the write phase spent its time. Diagnostic; deliberately not part
+    /// of [`FlushReport`], which is compared for equality in tests and must
+    /// not carry a clock.
+    pub fn timing(&self) -> &FlushTiming {
+        &self.timing
+    }
+}
+
+/// What [`StateStore::prefetch_pre_images`] managed to do.
+///
+/// It used to do all of this silently, including failing silently: both of its
+/// early returns swallowed an error, so a prefetch that opened no read
+/// transaction at all was indistinguishable in the logs from one that warmed
+/// every page. There was no way to tell whether the function had ever done a
+/// useful read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefetchReport {
+    /// Keys handed to the prefetch. Zero means it declined -- the batch was
+    /// below `MIN_BATCH` and the flush was going to be quick anyway.
+    pub keys: usize,
+    /// Threads that opened a read transaction and a table.
+    pub readers_ok: usize,
+    /// Threads that could not, and returned having read nothing. Non-zero is
+    /// the silent failure this type exists to make loud.
+    pub readers_failed: usize,
+    pub elapsed_us: u64,
+}
+
+/// Where the write phase's time went, in tenths of the batch.
+///
+/// The batch is walked in key order, so decile `k` is the time spent on the
+/// `k`-th tenth of the sorted keys. The shape is the question: a prefetch that
+/// warms the whole batch up front and is then overtaken by ARC eviction should
+/// show cost *rising* across the deciles, because the pages warmed first are
+/// gone by the time the serial cursor reaches them. A flat profile means the
+/// prefetch is either working throughout or not working at all, and
+/// [`PrefetchReport`] says which.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlushTiming {
+    pub prefetch: PrefetchReport,
+    /// Microseconds spent in each tenth of the batch, in key order.
+    pub decile_us: [u64; 10],
+    /// Records in each tenth, so the per-record cost can be derived rather
+    /// than assumed uniform.
+    pub decile_records: [u32; 10],
+}
+
+impl FlushTiming {
+    /// Per-record microseconds for each tenth, for a caller that wants to see
+    /// the slope rather than the totals.
+    pub fn decile_us_per_record(&self) -> [f64; 10] {
+        let mut out = [0.0; 10];
+        for k in 0..10 {
+            if self.decile_records[k] > 0 {
+                out[k] = self.decile_us[k] as f64 / f64::from(self.decile_records[k]);
+            }
+        }
+        out
     }
 }
 
@@ -390,6 +451,9 @@ struct BatchOutcome {
     /// Accounts deleted by this batch, with the record slot their index entry
     /// points at, so the entry can become a negative-cache entry.
     closed: Vec<(Pubkey, u64)>,
+    /// Microseconds and records per tenth of the sorted batch.
+    decile_us: [u64; 10],
+    decile_records: [u32; 10],
 }
 
 /// The store.
@@ -879,12 +943,13 @@ impl StateStore {
                     checkpoint_slot: slot,
                     ..Default::default()
                 },
+                timing: FlushTiming::default(),
                 new_lt_hash: None,
             });
         }
 
         // Sorted first, so the prefetch walks the tree in key order too.
-        self.prefetch_pre_images(&prepared.batch);
+        let prefetch = self.prefetch_pre_images(&prepared.batch);
 
         match self.write_batch(&prepared.batch, slot) {
             Ok(outcome) => {
@@ -908,6 +973,11 @@ impl StateStore {
                 }
                 Ok(FlushCommit {
                     report: outcome.report,
+                    timing: FlushTiming {
+                        prefetch,
+                        decile_us: outcome.decile_us,
+                        decile_records: outcome.decile_records,
+                    },
                     new_lt_hash: Some(outcome.new_total),
                 })
             }
@@ -983,34 +1053,62 @@ impl StateStore {
     ///
     /// Not worth its thread setup for a small batch, which is also the case
     /// where the flush is already fast.
-    fn prefetch_pre_images(&self, batch: &[(Pubkey, u64)]) {
+    fn prefetch_pre_images(&self, batch: &[(Pubkey, u64)]) -> PrefetchReport {
         const THREADS: usize = 8;
         const MIN_BATCH: usize = 8_192;
         if batch.len() < MIN_BATCH {
-            return;
+            return PrefetchReport::default();
         }
+        let ok = AtomicU64::new(0);
+        let failed = AtomicU64::new(0);
+        let t = std::time::Instant::now();
         let chunk = batch.len().div_ceil(THREADS);
         std::thread::scope(|scope| {
             for part in batch.chunks(chunk) {
+                let (ok, failed) = (&ok, &failed);
                 scope.spawn(move || {
                     // Each thread needs its own read transaction: MDBX allows
                     // concurrent readers, and one transaction is not shared
                     // across threads.
+                    //
+                    // Both of these failures used to be silent, and a prefetch
+                    // where every thread took one of them is a complete no-op
+                    // that looks exactly like a working one from the outside.
+                    // `max_readers` is not configured, so MDBX's default of 126
+                    // applies and it is shared with every concurrent `serve`;
+                    // whether that is ever exhausted is now answerable.
                     let Ok(txn) = self.db.begin_ro_txn() else {
+                        failed.fetch_add(1, Ordering::Relaxed);
                         return;
                     };
                     let Ok(accounts) = txn.open_table(Some(TABLE_ACCOUNTS)) else {
+                        failed.fetch_add(1, Ordering::Relaxed);
                         return;
                     };
+                    ok.fetch_add(1, Ordering::Relaxed);
                     for (key, _) in part {
                         let _ = txn.get::<Vec<u8>>(&accounts, key);
                     }
                 });
             }
         });
+        PrefetchReport {
+            keys: batch.len(),
+            readers_ok: ok.load(Ordering::Relaxed) as usize,
+            readers_failed: failed.load(Ordering::Relaxed) as usize,
+            elapsed_us: t.elapsed().as_micros() as u64,
+        }
     }
 
     fn write_batch(&self, batch: &[(Pubkey, u64)], slot: u64) -> Result<BatchOutcome, StoreError> {
+        // Decile timing, because the question about the prefetch is a question
+        // about *shape*. See `FlushTiming`.
+        let t_batch = std::time::Instant::now();
+        let mut marks = [0u64; 10];
+        let mut mark_records = [0u32; 10];
+        let mut next_k = 1usize;
+        let n_total = batch.len();
+
         let txn = self.db.begin_rw_txn()?;
         let accounts = txn.open_table(Some(TABLE_ACCOUNTS))?;
         let meta = txn.open_table(Some(TABLE_META))?;
@@ -1024,7 +1122,13 @@ impl StateStore {
         let mut totals = Totals::default();
         let mut closed: Vec<(Pubkey, u64)> = Vec::new();
 
-        for (key, arena_slot) in batch {
+        for (n, (key, arena_slot)) in batch.iter().enumerate() {
+            // At the top, so the `continue`s below cannot skip a boundary.
+            while next_k <= 10 && n >= n_total * next_k / 10 {
+                marks[next_k - 1] = t_batch.elapsed().as_micros() as u64;
+                mark_records[next_k - 1] = u32::try_from(n).unwrap_or(u32::MAX);
+                next_k += 1;
+            }
             let Some(rec) = u32::try_from(*arena_slot)
                 .ok()
                 .and_then(|s| self.records.get(s))
@@ -1091,6 +1195,23 @@ impl StateStore {
             written += 1;
         }
 
+        while next_k <= 10 {
+            marks[next_k - 1] = t_batch.elapsed().as_micros() as u64;
+            mark_records[next_k - 1] = u32::try_from(n_total).unwrap_or(u32::MAX);
+            next_k += 1;
+        }
+        let mut decile_us = [0u64; 10];
+        let mut decile_records = [0u32; 10];
+        for k in 0..10 {
+            let (prev_us, prev_n) = if k == 0 {
+                (0, 0)
+            } else {
+                (marks[k - 1], mark_records[k - 1])
+            };
+            decile_us[k] = marks[k].saturating_sub(prev_us);
+            decile_records[k] = mark_records[k].saturating_sub(prev_n);
+        }
+
         let new_total = delta.applied_to(&self.lt_hash);
 
         // The checkpoint and the hash go in the same transaction as the
@@ -1127,6 +1248,8 @@ impl StateStore {
             },
             new_total,
             closed,
+            decile_us,
+            decile_records,
         })
     }
 
