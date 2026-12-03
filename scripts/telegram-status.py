@@ -402,14 +402,36 @@ def main():
                 try:
                     tg(token, "editMessageText", {"chat_id": chat, "message_id": msg_id,
                                                   "text": text, "parse_mode": "HTML"})
-                except urllib.error.HTTPError:
-                    msg_id = None  # message gone; send a fresh one next tick
+                except urllib.error.HTTPError as e:
+                    # Say why, and send a replacement in the SAME tick.
+                    #
+                    # This used to swallow the error and skip the send, so a
+                    # persistent edit failure looked identical to edit-in-place
+                    # simply not working, logged nothing, and produced a new
+                    # message every other minute. Telegram's reason matters:
+                    # "message is not modified" is benign, "message to edit not
+                    # found" means start a new one, and anything else is real.
+                    try:
+                        body = e.read().decode()[:200]
+                    except Exception:
+                        body = ""
+                    print(f"edit failed ({e.code}): {body}", file=sys.stderr)
+                    if "message is not modified" in body:
+                        pass  # nothing changed this tick; keep the same message
+                    else:
+                        msg_id = None
+                        res = tg(token, "sendMessage",
+                                 {"chat_id": chat, "text": text, "parse_mode": "HTML",
+                                  "disable_notification": "true"})
+                        msg_id = res.get("result", {}).get("message_id")
+                        print(f"sent replacement message {msg_id}", file=sys.stderr)
             else:
                 res = tg(token, "sendMessage", {"chat_id": chat, "text": text,
                                                 "parse_mode": "HTML",
                                                 "disable_notification": "true"})
                 if edit:
                     msg_id = res.get("result", {}).get("message_id")
+                    print(f"editing message {msg_id} from now on", file=sys.stderr)
         except Exception as e:
             print(f"send failed: {e}", file=sys.stderr)
         time.sleep(interval)
