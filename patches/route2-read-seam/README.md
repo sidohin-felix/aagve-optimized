@@ -43,6 +43,7 @@ longer than executing the transactions they fed.
 | `0030` | say accurately what remains in the blockstore. `0028`'s stop line reported `pending_slots.len()`, which the break drains before reading, so it printed "0 slots stay in the blockstore" while ~10,400 slots did -- and ReplayStage replayed them a minute later. |
 | `0031` | evict when it matters, and stop treating a full tier as a lost write. `bound_residency` used `try_write`, which loses essentially every race during catch-up (replay holds read guards; a settle holds the write lock 43-261s), so clean residents grew until the index refused an insert -- and `store` called `lose_track` on the same error `serve` has always treated as back-pressure. **Measured:** filled at 8.4M after ~17 min and 16.8M after ~100 min, with only 71k-358k dirty, so ~16.6M evictable entries sat there. **Builds and unit-tested; not yet validated on a node.** |
 | `0032` | grow the index when an insert is refused; do not try to evict. `0031` fired and still lost the write -- `evict` skips dirty and pinned entries, so it freed 0. At the failure the table was **37% loaded**, so `needs_growth` (55%) and `needs_compaction` were both false and the settle's `maintain()` was a no-op too: the refusal is probe-length clustering, not occupancy. `StateStore::grow_index` already existed for exactly this and `crates/shadow-store` had always used it -- only the seam treated `IndexFull` as fatal. Now `IndexFull` grows, `RamFull` evicts. **Builds and unit-tested; not yet validated on a node.** |
+| `0033` | finalize the fastboot bank snapshot, or it cannot be booted from. `0026` passed `should_finalize: false`, so every settle-written snapshot lacked `fastboot_version`, `storages_list`, `obsolete_accounts` and `startup_hints` -- and `is_bank_snapshot_loadable` returns false without the version file. **Measured:** 27 snapshots on disk, the 26 from settles and the timer all unbootable, only the one completed by the exit path bootable. So `checkpoint == newest bank` held by slot while every bank but the last was unusable, and `solana-fastboot.timer` has never actually bounded post-crash replay. Nearly free in authoritative mode, where the write path creates no storages. **Builds; not yet validated.** |
 
 ## What the node taught the seam
 
@@ -328,7 +329,7 @@ the commit order. The blob chains give the real one:
 
 ```
 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013
-0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027 0028 0029 0030 0031 0032
+0014 0015 0016 0018 0019 0017 0020 0022 0023 0024 0025 0026 0027 0028 0029 0030 0031 0032 0033
 ```
 
 `0018` and `0019` come before `0017`, which the prose above already says

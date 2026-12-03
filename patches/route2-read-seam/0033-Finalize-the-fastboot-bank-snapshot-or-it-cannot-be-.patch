@@ -1,0 +1,110 @@
+From 4fbb3c5f2ea8ad22f44704283ebcd275d6513410 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 07:12:45 +0100
+Subject: [PATCH] Finalize the fastboot bank snapshot, or it cannot be booted
+ from
+
+0026 writes a bank snapshot at every settle so that the store's checkpoint
+always has a bank describing it. It passes should_finalize: false, and that
+makes those snapshots unloadable.
+
+Finalizing is what makes a bank snapshot bootable. It flushes the storages and
+disables their remove-on-drop -- snapshot_utils says why: "The storage file must
+exist in order for fastboot on restart to work. By default, storage files are
+deleted when their owning AccountStorageEntry is dropped" -- and it writes
+storages_list, obsolete_accounts and startup_hints beside the fastboot version
+file. Without the version file is_bank_snapshot_loadable returns false, so the
+snapshot is skipped entirely at startup.
+
+Measured on this node. 27 bank snapshots on disk, 476588494 through 476625391:
+
+    476624088 (settle)   476624088, status_cache, version
+    476625391 (exit)     + fastboot_version, storages_list,
+                           obsolete_accounts, startup_hints
+
+26 from settles and the five-minute timer, none bootable; one from the exit
+path, bootable. So checkpoint == newest bank held by slot number while every
+bank but the last was unusable.
+
+The consequence is the failure that cost a re-bootstrap earlier today. After a
+SIGKILL -- no exit path, so nothing finalized -- the store sat at 476521783 with
+no bootable bank at or above it, Agave fell back to the 476488455 archive, and
+refused to start:
+
+    failed to load bank: capitalization mismatch
+      expected 638528467363847912, calculated 638589539869345758
+
+And it is exactly the loss solana-fastboot.timer was introduced to prevent: its
+own unit file says a node that is "OOM-killed, panicked or lost power never
+wrote one, and came back replaying everything since its last archive". The timer
+has been firing every five minutes and producing snapshots that cannot be booted
+from, so that loss was never actually bounded.
+
+Finalizing is nearly free here, for the same reason 0026 gives for serializing
+at settle rather than at teardown: in authoritative mode the storages the bank
+references are the ones the snapshot was loaded from, because the authoritative
+write path creates none. So disabling remove-on-drop pins files that are already
+permanent, and the flush is of storages nothing has appended to.
+
+Builds. Not yet validated: what would show it working is a settle-written
+snapshot carrying fastboot_version, and a restart after a SIGKILL loading it
+rather than falling back to the archive.
+---
+ core/src/snapshot_packager_service.rs | 36 ++++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/core/src/snapshot_packager_service.rs b/core/src/snapshot_packager_service.rs
+index 8c503e117..5302845cf 100644
+--- a/core/src/snapshot_packager_service.rs
++++ b/core/src/snapshot_packager_service.rs
+@@ -141,12 +141,46 @@ impl SnapshotPackagerService {
+                                 .with_buffers_registered(
+                                     snapshot_config.use_registered_io_uring_buffers,
+                                 );
++                            // `should_finalize: true`, which 0026 left as false.
++                            //
++                            // Finalizing is what makes a bank snapshot loadable:
++                            // it flushes the storages and disables their
++                            // remove-on-drop ("the storage file must exist in
++                            // order for fastboot on restart to work"), and writes
++                            // storages_list, obsolete_accounts and startup_hints
++                            // beside the fastboot version file. Without it
++                            // `is_bank_snapshot_loadable` returns false and the
++                            // snapshot cannot be booted from at all.
++                            //
++                            // So every settle wrote a bank snapshot that
++                            // satisfied `checkpoint == newest bank` by slot and
++                            // could not actually be started. Measured: 26
++                            // snapshots from settles and the five-minute timer,
++                            // none of them with a fastboot version file, and one
++                            // from the exit path that had all four files. After a
++                            // SIGKILL the store was left ahead of every *bootable*
++                            // bank and the node refused to start:
++                            //
++                            //   failed to load bank: capitalization mismatch
++                            //
++                            // which cost a re-bootstrap. That is exactly the loss
++                            // solana-fastboot.timer exists to prevent, so the
++                            // timer has never done its job.
++                            //
++                            // Cheap here, which is why 0026's reasoning for
++                            // writing at settle applies equally to finalizing it:
++                            // in authoritative mode the storages the bank
++                            // references are the ones the snapshot was loaded
++                            // from, because the write path creates none. So
++                            // disabling remove-on-drop pins files that are
++                            // already permanent, and the flush is of storages
++                            // nothing has appended to.
+                             match snapshot_utils::serialize_snapshot(
+                                 &snapshot_config.bank_snapshots_dir,
+                                 snapshot_config.snapshot_version,
+                                 snapshot_package.bank_snapshot_package,
+                                 snapshot_package.snapshot_storages.as_slice(),
+-                                false,
++                                true,
+                                 &snapshot_package.startup_hints,
+                                 &io_setup,
+                             ) {
+-- 
+2.43.0
+

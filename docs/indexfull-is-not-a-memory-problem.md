@@ -96,3 +96,33 @@ like* rather than reading what the component said about itself. `grow_index`'s
 doc comment, the error message's own wording, and a working call site in a
 sibling crate all pointed at growth. Eviction was an inference from the word
 "full".
+
+
+## Postscript: the bank snapshots were never bootable
+
+Stopping the node to deploy `0032` turned up something larger. The graceful exit
+worked — `0027` completed the fastboot snapshot at 476625391 and the node
+restarted from it, the first restart today that cost nothing. But comparing that
+snapshot with the 26 written by settles and the five-minute timer:
+
+```
+476624088 (settle)   476624088, status_cache, version
+476625391 (exit)     + fastboot_version, storages_list,
+                       obsolete_accounts, startup_hints
+```
+
+Only the exit-completed one is loadable. `0026` passes `should_finalize: false`,
+and finalizing is what writes those files and pins the storages; without the
+version file `is_bank_snapshot_loadable` returns false and startup skips the
+snapshot entirely.
+
+So `checkpoint == newest bank` has been holding by slot number while every bank
+but the last was unusable — which is exactly why the SIGKILL earlier today left
+the store ahead of every *bootable* bank and cost a re-bootstrap. And it means
+`solana-fastboot.timer`, whose unit file exists because an OOM-killed node
+"never wrote one, and came back replaying everything since its last archive",
+has been producing unbootable snapshots for its whole life.
+
+`0033` passes `true`. In authoritative mode that is nearly free, for the same
+reason `0026` gives for serializing at settle: the storages the bank references
+are the ones the snapshot was loaded from, because the write path creates none.
