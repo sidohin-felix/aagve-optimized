@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Telegram status updates for the authoritative-store follower.
+
+Sends one message a minute with the metrics that actually tell you whether the
+node is healthy. Which ones those are was learned the hard way:
+
+  gap + closing rate   The only progress metric that survived scrutiny. Short
+                       windows of slots/s are dominated by whether a settle
+                       stalled replay (43-261 s) and by whether replay was
+                       chewing locally-held blockstore slots or waiting on
+                       repair, so they read 3x wrong in both directions.
+  settles vs banks     Must stay equal. That is checkpoint == newest bank, the
+                       invariant whose violation costs a re-bootstrap.
+  lost / mismatch      The two that mean stop. A lost write ends authoritative
+                       mode for the life of the process.
+  index_grown          0032 working: a refused insert handled by growing
+                       instead of dropping out of authoritative mode.
+  us/record            The throughput ceiling. ~42 warm, ~550 cold, and the
+                       settle holds the store's write lock for its duration, so
+                       this is also how long the node answers nothing.
+  arc hit rate         Demand-data, not overall. 75% at an 8 GiB cap had the
+                       node losing ground with nothing visibly wrong; 99% at
+                       16 GiB had it converging.
+
+Stdlib only, so there is nothing to install. Runs as root for the log and the
+store; see solana-telegram.service.
+
+Config, from the environment or an env file systemd passes in:
+  TELEGRAM_BOT_TOKEN   from @BotFather
+  TELEGRAM_CHAT_ID     your chat id
+  INTERVAL             seconds between updates (default 60)
+  EDIT_IN_PLACE        1 to keep editing one message instead of sending a new
+                       one each minute. 1440 messages a day is a lot of phone.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LOG = "/data/solana/log/validator.log"
+STORE = "/data/solana/state-store"
+BANKS = "/data/solana/snapshots/snapshots"
+ARCHIVES = "/data/solana/snapshots/remote"
+CLUSTER_RPC = "https://api.mainnet-beta.solana.com"
+API = "https://api.telegram.org"
+
+
+def sh(cmd, timeout=25):
+    """Run a shell command, return stdout or '' -- never raise."""
+    try:
+        return subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=timeout
+        ).stdout.strip()
+    except Exception:
+        return ""
+
+
+def run_slice():
+    """Line number where the current run's log starts.
+
+    Agave appends to one log across restarts, so counting over the whole file
+    only ever rises -- that is how nine restarts once read as one run making
+    progress for three hours.
+    """
+    n = sh(f"grep -n 'Starting validator with' {LOG} 2>/dev/null | tail -1 | cut -d: -f1")
+    return n if n.isdigit() else "1"
+
+
+def cluster_slot():
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getSlot"}).encode()
+    req = urllib.request.Request(
+        CLUSTER_RPC, data=body, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as r:
+            return int(json.load(r).get("result") or 0)
+    except Exception:
+        return 0
+
+
+def meminfo():
+    out = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                try:
+                    out[k] = int(v.split()[0]) / 1048576.0
+                except (ValueError, IndexError):
+                    continue
+    except Exception:
+        pass
+    return out
+
+
+def arcstats():
+    """Parse arcstats, skipping its two header lines.
+
+    Per-line try, not one around the loop: arcstats opens with a version line
+    and a "name type data" header, and `int()` on those threw out of the whole
+    loop, so every value came back missing and ARC read as 0.0G.
+    """
+    out = {}
+    try:
+        with open("/proc/spl/kstat/zfs/arcstats") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    try:
+                        out[p[0]] = int(p[2])
+                    except ValueError:
+                        continue
+    except Exception:
+        pass
+    return out
+
+
+def human(n):
+    return f"{n/1e9:.1f}G" if n >= 1e9 else f"{n/1e6:.0f}M"
+
+
+class Reporter:
+    def __init__(self):
+        self.prev_gap = None
+        self.prev_t = None
+        self.prev_arc = None
+
+    def collect(self):
+        m = {}
+        m["active"] = sh("systemctl is-active solana") or "unknown"
+        pid = sh("systemctl show solana -p MainPID --value")
+        m["uptime"] = sh(f"ps -o etime= -p {pid} 2>/dev/null | tr -d ' '") if pid not in ("", "0") else ""
+
+        # bootstrap, if one is running -- the node is not up yet and the
+        # interesting numbers are different
+        m["phase"] = sh(f"sed -n 's/^phase=//p' {STORE}/follower-up.state 2>/dev/null")
+        m["bootstrapping"] = bool(sh("pgrep -x follower-up"))
+        if m["bootstrapping"]:
+            m["extracted"] = sh("du -s /data/solana/follower-up-extracted 2>/dev/null | cut -f1")
+            m["buckets"] = sh("du -s /data/solana/follower-up-extracted.buckets 2>/dev/null | cut -f1")
+            m["storesz"] = sh(f"du -s {STORE} 2>/dev/null | cut -f1")
+        m["fetching"] = sh(f"ls -1 {ARCHIVES} 2>/dev/null | grep -c '^tmp-'") == "1"
+        if m["fetching"]:
+            m["dl"] = sh(f"ls -l {ARCHIVES} 2>/dev/null | awk '/tmp-/{{print $5}}'")
+
+        s = run_slice()
+        run = f"sed -n '{s},$p' {LOG} 2>/dev/null"
+        m["frozen"] = sh(f"{run} | grep -oE 'bank frozen: [0-9]+' | tail -1 | awk '{{print $3}}'")
+        m["replaystage"] = sh(f"{run} | grep -c 'ReplayStage has started'") == "1"
+        m["settles"] = sh(f"{run} | grep -c 'settled through slot'") or "0"
+        m["lost"] = sh(f"{run} | grep -c 'lost a write'") or "0"
+        m["mismatch"] = sh(f"{run} | grep -ciE 'bank hash mismatch'") or "0"
+        m["grown"] = sh(f"{run} | grep -cF 'grew to'") or "0"
+        m["ramfull"] = sh(f"{run} | grep -cF 'RAM tier full'") or "0"
+        m["banks"] = sh(f"ls -1 {BANKS} 2>/dev/null | grep -cE '^[0-9]+$'") or "0"
+        newest = sh(f"ls -1 {BANKS} 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1")
+        m["newest_bank"] = newest
+        m["bootable"] = bool(newest) and os.path.exists(f"{BANKS}/{newest}/fastboot_version")
+        # No herestring: subprocess(shell=True) runs /bin/sh, not bash.
+        m["checkpoint"] = sh(
+            f"/data/solana/bin/store-meta --store {STORE} 2>/dev/null"
+            " | grep -oE 'checkpoint_slot *[0-9]+' | grep -oE '[0-9]+'"
+        )
+
+        last = sh(f"{run} | grep -oE 'flushed [0-9]+ records through slot [0-9]+ in [0-9.]+s \\([0-9.]+ us/record' | tail -1")
+        mm = re.search(r"flushed (\d+) records through slot (\d+) in ([\d.]+)s \(([\d.]+) us", last or "")
+        m["settle"] = (mm.group(1), mm.group(2), float(mm.group(3)), float(mm.group(4))) if mm else None
+
+        mi = meminfo()
+        m["avail"] = mi.get("MemAvailable", 0)
+        m["swapfree"] = mi.get("SwapFree", 0)
+        a = arcstats()
+        m["arc"] = a.get("size", 0) / 2**30
+        hits, misses = a.get("demand_data_hits", 0), a.get("demand_data_misses", 0)
+        if self.prev_arc:
+            dh, dm = hits - self.prev_arc[0], misses - self.prev_arc[1]
+            m["arc_hit"] = 100.0 * dh / (dh + dm) if (dh + dm) > 0 else None
+        else:
+            m["arc_hit"] = None
+        self.prev_arc = (hits, misses)
+
+        m["rss"] = sh("ps -eo rss,comm --sort=-rss | awk 'NR>1 && NR<6 {printf \"%s:%.1f \", $2, $1/1048576}'")
+        m["disk"] = sh("df -h /data/solana | tail -1 | awk '{print $3\" used, \"$4\" free\"}'")
+
+        cl = cluster_slot()
+        m["cluster"] = cl
+        if m["active"] != "active":
+            # The log still holds the last run's "bank frozen" lines, and
+            # reporting a gap from them makes a stopped node look like a
+            # running one losing ground.
+            m["frozen"] = ""
+            self.prev_gap = self.prev_t = None
+        if m["frozen"].isdigit() and cl:
+            gap = cl - int(m["frozen"])
+            m["gap"] = gap
+            now = time.time()
+            if self.prev_gap is not None and self.prev_t and now > self.prev_t:
+                m["closing"] = (self.prev_gap - gap) / (now - self.prev_t)
+            self.prev_gap, self.prev_t = gap, now
+        return m
+
+    def render(self, m):
+        L = []
+        bad = m["lost"] != "0" or m["mismatch"] != "0"
+        mark = "⛔" if bad else ("✅" if m["active"] == "active" else "⚠️")
+        L.append(f"{mark} solana  <b>{m['active']}</b>" + (f"  up {m['uptime']}" if m["uptime"] else ""))
+
+        if m["fetching"]:
+            try:
+                L.append(f"⬇️ fetching archive: {int(m['dl'])/2**30:.1f} GB")
+            except Exception:
+                L.append("⬇️ fetching archive")
+        if m["bootstrapping"]:
+            def g(k):
+                try:
+                    return f"{int(m.get(k,'0'))/1048576:.0f}G"
+                except Exception:
+                    return "?"
+            L.append(f"\U0001f528 bootstrapping ({m['phase'] or '?'})  extracted {g('extracted')}  buckets {g('buckets')}  store {g('storesz')}")
+        elif m["phase"]:
+            L.append(f"store phase: {m['phase']}  checkpoint {m['checkpoint'] or '?'}")
+
+        if m.get("gap") is not None:
+            line = f"\U0001f4cd slot {m['frozen']}  cluster {m['cluster']}  <b>gap {m['gap']:,}</b>"
+            if m.get("closing") is not None:
+                d = m["closing"]
+                arrow = "↘️ closing" if d > 0.3 else ("↗️ losing" if d < -0.3 else "➡️ flat")
+                line += f"  {arrow} {d:+.2f} slot/s"
+            L.append(line)
+        elif m["replaystage"] and m["active"] == "active":
+            L.append("\U0001f4cd ReplayStage up, no bank frozen yet")
+        elif m["active"] != "active" and m["cluster"]:
+            L.append(f"\U0001f4cd not running \u2014 cluster {m['cluster']}, store at {m['checkpoint'] or '?'}")
+
+        inv = "✅" if m["settles"] == m["banks"] else "⛔ MISMATCH"
+        L.append(f"\U0001f4be settles {m['settles']} / banks {m['banks']} {inv}" +
+                 (f"  newest {m['newest_bank']}" + (" bootable" if m["bootable"] else " <b>NOT bootable</b>") if m["newest_bank"] else ""))
+
+        if m["settle"]:
+            recs, slot, secs, us = m["settle"]
+            L.append(f"⏱ last settle: {int(recs):,} recs in {secs:.0f}s  <b>{us:.0f} µs/rec</b>  (store blocked that long)")
+
+        flags = []
+        if m["lost"] != "0":
+            flags.append(f"<b>lost writes {m['lost']}</b>")
+        if m["mismatch"] != "0":
+            flags.append(f"<b>hash mismatches {m['mismatch']}</b>")
+        if m["grown"] != "0":
+            flags.append(f"index grown {m['grown']}")
+        if m["ramfull"] != "0":
+            flags.append(f"ram-full {m['ramfull']}")
+        L.append("\U0001f6a8 " + ("  ".join(flags) if flags else "lost 0  mismatch 0"))
+
+        arc = f"ARC {m['arc']:.1f}G"
+        if m.get("arc_hit") is not None:
+            arc += f" hit {m['arc_hit']:.1f}%"
+        L.append(f"\U0001f9e0 avail {m['avail']:.0f}G  swapfree {m['swapfree']:.0f}G  {arc}")
+        if m["rss"]:
+            L.append(f"\U0001f4ca {m['rss'].strip()}")
+        L.append(f"\U0001f4bd {m['disk']}")
+        L.append(f"<i>{time.strftime('%H:%M:%S', time.gmtime())} UTC</i>")
+        return "\n".join(L)
+
+
+def tg(token, method, params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(f"{API}/bot{token}/{method}", data=data)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+    interval = int(os.environ.get("INTERVAL", "60"))
+    edit = os.environ.get("EDIT_IN_PLACE", "") == "1"
+    dry = "--dry-run" in sys.argv
+
+    if not dry and (not token or not chat):
+        print("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set "
+              "(or pass --dry-run to print instead of send)", file=sys.stderr)
+        return 2
+
+    r = Reporter()
+    msg_id = None
+    # Two samples before the first send, so the rate has something to measure
+    # against instead of reporting a meaningless 0.
+    r.collect()
+    if dry:
+        time.sleep(2)
+        print(r.render(r.collect()))
+        return 0
+
+    while True:
+        try:
+            text = r.render(r.collect())
+            if edit and msg_id:
+                try:
+                    tg(token, "editMessageText", {"chat_id": chat, "message_id": msg_id,
+                                                  "text": text, "parse_mode": "HTML"})
+                except urllib.error.HTTPError:
+                    msg_id = None  # message gone; send a fresh one next tick
+            else:
+                res = tg(token, "sendMessage", {"chat_id": chat, "text": text,
+                                                "parse_mode": "HTML",
+                                                "disable_notification": "true"})
+                if edit:
+                    msg_id = res.get("result", {}).get("message_id")
+        except Exception as e:
+            print(f"send failed: {e}", file=sys.stderr)
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
