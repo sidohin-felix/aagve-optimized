@@ -244,6 +244,58 @@ pub struct FlushReport {
     pub lt_hash_changes: usize,
 }
 
+/// A dirty set taken out of the index and put in MDBX's key order, ready to be
+/// written.
+///
+/// Holds arena slots rather than copies of the records. That is sound for as
+/// long as the shared borrow the batch was prepared under is alive -- see
+/// [`StateStore::flush_prepare`] -- and it is what keeps preparing a settle at
+/// ~180,000 records a matter of a sort rather than a copy.
+#[derive(Debug)]
+pub struct FlushBatch {
+    /// Exactly what `take_dirty` handed over, for `restore_dirty` if the write
+    /// fails. Kept separate from `batch` because a slot whose record has gone
+    /// is dropped from `batch` but still has to be restorable.
+    dirty: Vec<u64>,
+    /// `(key, arena slot)`, sorted by key.
+    batch: Vec<(Pubkey, u64)>,
+}
+
+impl FlushBatch {
+    /// Records this batch will write.
+    pub fn len(&self) -> usize {
+        self.batch.len()
+    }
+
+    /// True when nothing was dirty, which a caller can use to skip the write
+    /// phase entirely. Writing it anyway is also correct and does nothing.
+    pub fn is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
+}
+
+/// A committed flush, waiting for its in-memory hash to be installed.
+///
+/// Returned by [`StateStore::flush_write`] and consumed by
+/// [`StateStore::flush_install`]. The records and the checkpoint are already
+/// durable by the time this exists; what is left is one assignment.
+#[derive(Debug)]
+pub struct FlushCommit {
+    report: FlushReport,
+    /// `None` when nothing was dirty: no transaction ran, so the hash on disk
+    /// and the one in RAM are both still right.
+    new_lt_hash: Option<LtHash>,
+}
+
+impl FlushCommit {
+    /// What the write phase did. Available before the hash is installed so a
+    /// caller can log the settle without having to take the store exclusively
+    /// first.
+    pub fn report(&self) -> &FlushReport {
+        &self.report
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StoreStats {
     /// Lookups served from the RAM tier.
@@ -762,17 +814,36 @@ impl StateStore {
     /// failure the dirty marks are restored, so the next flush retries them
     /// rather than losing the changes.
     pub fn flush(&mut self, slot: u64) -> Result<FlushReport, StoreError> {
-        let dirty = self.index.take_dirty();
-        if dirty.is_empty() {
-            // Nothing dirty, so the hash cannot have moved and the stored
-            // one is already right. The checkpoint slot is not advanced on
-            // disk either, which is correct: no new state was committed.
-            return Ok(FlushReport {
-                checkpoint_slot: slot,
-                ..Default::default()
-            });
-        }
+        let prepared = self.flush_prepare();
+        let commit = self.flush_write(&prepared, slot)?;
+        Ok(self.flush_install(commit))
+    }
 
+    /// Take the dirty set and put it in the order MDBX wants it.
+    ///
+    /// The first of the three phases `flush` is made of. They are separate so
+    /// that a caller holding the store behind a lock can take the long one
+    /// ([`StateStore::flush_write`]) under a *shared* borrow, leaving reads and
+    /// writes running while the settle is in flight. On a mainnet follower the
+    /// write transaction takes 60-100 s, and a settle that holds the store
+    /// exclusively for that long costs about a quarter of wall-clock
+    /// throughput -- which is the whole margin the node had over the cluster.
+    ///
+    /// What makes the shared borrow sound is the arena's own rule: a retired
+    /// slot becomes allocatable only in `RecordSlab::reclaim`, which takes
+    /// `&mut self`. So while this borrow lives, no slot in the batch can be
+    /// reused or dropped, and every `records.get` in the write phase is still
+    /// looking at the value this phase saw. The borrow checker is the proof;
+    /// there is no epoch counter and nothing to get wrong at runtime.
+    ///
+    /// A concurrent `put` to a key in the batch allocates a *new* slot, retires
+    /// the old one and marks the new one dirty. The batch keeps the old slot,
+    /// so the settle commits the value as of this moment and the newer value
+    /// goes out with the next settle. That is a consistent cut, which is what
+    /// a checkpoint has to be.
+    #[must_use = "a prepared batch must be written or restored, or its changes stay only in RAM"]
+    pub fn flush_prepare(&self) -> FlushBatch {
+        let dirty = self.index.take_dirty();
         // Collect and sort by key for page locality.
         let mut batch: Vec<(Pubkey, u64)> = dirty
             .iter()
@@ -783,34 +854,90 @@ impl StateStore {
             })
             .collect();
         batch.sort_unstable_by_key(|(key, _)| *key);
+        FlushBatch { dirty, batch }
+    }
+
+    /// Write a prepared batch and commit it, without needing the store
+    /// exclusively.
+    ///
+    /// The second and longest phase. On failure the dirty marks are put back
+    /// here, so a caller that drops the batch after an error has still lost
+    /// nothing. On success the committed hash is returned rather than stored:
+    /// moving the in-memory one needs [`StateStore::flush_install`], and the
+    /// order matters -- see its comment.
+    pub fn flush_write(
+        &self,
+        prepared: &FlushBatch,
+        slot: u64,
+    ) -> Result<FlushCommit, StoreError> {
+        if prepared.dirty.is_empty() {
+            // Nothing dirty, so the hash cannot have moved and the stored
+            // one is already right. The checkpoint slot is not advanced on
+            // disk either, which is correct: no new state was committed.
+            return Ok(FlushCommit {
+                report: FlushReport {
+                    checkpoint_slot: slot,
+                    ..Default::default()
+                },
+                new_lt_hash: None,
+            });
+        }
 
         // Sorted first, so the prefetch walks the tree in key order too.
-        self.prefetch_pre_images(&batch);
+        self.prefetch_pre_images(&prepared.batch);
 
-        match self.write_batch(&batch, slot) {
+        match self.write_batch(&prepared.batch, slot) {
             Ok(outcome) => {
-                // Only now, with the transaction committed, does the in-memory
-                // hash move. Before this point it still describes the state
-                // that is actually on disk.
-                self.lt_hash = outcome.new_total;
                 // A closed account is gone from MDBX, so its index entry
                 // becomes a negative-cache entry: a later lookup answers "no
                 // such account" without a disk read. The entry keeps pointing
                 // at its record, which is what the index needs for its
                 // full-key compare, so this costs no extra memory -- it is the
                 // same slot, relabelled.
+                //
+                // Conditional on the slot, because this phase does not hold the
+                // store exclusively: an account closed at `slot` can have been
+                // created again while the transaction was committing, and
+                // labelling *that* entry absent would answer "no such account"
+                // for an account that exists. `insert_absent_if_at` declines
+                // when the entry has moved on, and the newer write carries its
+                // own dirty mark to the next settle.
                 for (key, arena_slot) in &outcome.closed {
-                    let _ = self.index.insert_absent(key, *arena_slot, &self.records);
+                    self.index
+                        .insert_absent_if_at(key, *arena_slot, &self.records);
                 }
-                Ok(outcome.report)
+                Ok(FlushCommit {
+                    report: outcome.report,
+                    new_lt_hash: Some(outcome.new_total),
+                })
             }
             Err(e) => {
                 // Put the marks back: those changes exist only in RAM. The
                 // hash is untouched, so it still matches what is on disk.
-                self.index.restore_dirty(&dirty);
+                self.index.restore_dirty(&prepared.dirty);
                 Err(e)
             }
         }
+    }
+
+    /// Move the in-memory lattice hash onto the state the write phase
+    /// committed.
+    ///
+    /// The third phase, and the only one that needs the store exclusively --
+    /// one field assignment, microseconds. It is separate because the hash must
+    /// not move before the transaction commits: until then the in-memory hash
+    /// still describes what is actually on disk, and that is the invariant the
+    /// field's own comment states. Between the commit and this call the
+    /// relationship is inverted -- disk is ahead of RAM by one settle -- which
+    /// is the safe direction: the hash still describes state that is durably
+    /// stored, just not the newest.
+    ///
+    /// Takes the commit by value so it cannot be installed twice.
+    pub fn flush_install(&mut self, commit: FlushCommit) -> FlushReport {
+        if let Some(hash) = commit.new_lt_hash {
+            self.lt_hash = hash;
+        }
+        commit.report
     }
 
     /// Write the batch and return the report together with the lattice hash

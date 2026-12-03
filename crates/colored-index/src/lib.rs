@@ -538,6 +538,58 @@ impl ColoredIndex {
         self.put(key, |fp| Entry::new(Tier::Absent, fp, arena_slot), store)
     }
 
+    /// Mark `key` absent, but only if its entry still points at `arena_slot`.
+    ///
+    /// The unconditional [`ColoredIndex::insert_absent`] is right for a caller
+    /// that holds the store exclusively: whatever it last saw is still true.
+    /// A flush that runs under a shared borrow does not have that guarantee --
+    /// an account closed at the slot being settled can be created again, by a
+    /// concurrent `put`, before the settle's transaction commits. That `put`
+    /// allocates its own arena slot and marks it dirty, so the new value is
+    /// safely on its way to the store; but installing the negative-cache entry
+    /// over the top of it would make the index answer "no such account" for an
+    /// account that exists, until the next flush happened to clear it. A wrong
+    /// answer, not a slow path -- the same distinction `insert_absent`'s own
+    /// doc comment draws about fingerprints.
+    ///
+    /// So the slot the caller flushed is the precondition, checked in the same
+    /// compare-and-swap that installs the entry. Returns false when the entry
+    /// has moved on, which means a newer write owns the key and the caller
+    /// should leave it alone.
+    pub fn insert_absent_if_at(
+        &self,
+        key: &Pubkey,
+        arena_slot: u64,
+        store: &impl KeyStore,
+    ) -> bool {
+        if arena_slot > MAX_ARENA_SLOTS {
+            return false;
+        }
+        loop {
+            let Some((i, e)) = self.probe(key, store) else {
+                return false;
+            };
+            if e.arena_slot() != arena_slot {
+                return false;
+            }
+            let new = Entry::new(Tier::Absent, e.fingerprint(), arena_slot);
+            if new == e {
+                return true;
+            }
+            if self.cas(i, e, new) {
+                // `take_dirty` cleared the bit before the flush, so an entry
+                // the flush is settling is clean and the counter needs no
+                // adjustment. Guard it anyway: `restore_dirty` after a failed
+                // flush can re-mark one, and a dirty count that drifts is how
+                // the index decides it has nothing to flush.
+                if e.is_dirty() {
+                    self.dirty.fetch_sub(1, Ordering::Relaxed);
+                }
+                return true;
+            }
+        }
+    }
+
     /// Claim the right to load `key`, so concurrent readers wait instead of
     /// issuing duplicate store reads.
     ///

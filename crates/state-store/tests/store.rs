@@ -1666,3 +1666,307 @@ fn the_resident_and_uncached_reads_agree() {
     );
     assert!(store.get(&never).unwrap().is_none(), "never written stays absent");
 }
+
+// ---------------------------------------------------------------------------
+// The settle under a shared borrow
+//
+// `flush` is three phases so that the long one can run without the store being
+// held exclusively. These are the properties that makes sound, exercised
+// through the same `RwLock` shape the seam wraps the store in -- the flush and
+// the concurrent writer both take read guards, which is the arrangement whose
+// safety rests on `RecordSlab::reclaim` needing `&mut self`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_three_phases_do_what_one_flush_does() {
+    let (ta, tb) = (TempStore::new("phases-a"), TempStore::new("phases-b"));
+    let mut a = StateStore::open(ta.path(), small()).unwrap();
+    let mut b = StateStore::open(tb.path(), small()).unwrap();
+
+    for n in 0..200 {
+        a.put(record(n, 1_000 + n)).unwrap();
+        b.put(record(n, 1_000 + n)).unwrap();
+    }
+    // Something to close, so the negative-cache path runs in both.
+    a.flush(1).unwrap();
+    b.flush(1).unwrap();
+    for n in 0..50 {
+        a.put(record(n, 0)).unwrap();
+        b.put(record(n, 0)).unwrap();
+    }
+
+    let one = a.flush(2).unwrap();
+
+    let prepared = b.flush_prepare();
+    assert_eq!(prepared.len(), 50, "the dirty set is what was written");
+    assert!(!prepared.is_empty());
+    let commit = b.flush_write(&prepared, 2).unwrap();
+    assert_eq!(commit.report(), &one, "the report is readable before install");
+    let three = b.flush_install(commit);
+
+    assert_eq!(one, three);
+    assert_eq!(*a.lt_hash(), *b.lt_hash());
+    assert_eq!(a.checkpoint().unwrap(), b.checkpoint().unwrap());
+    for n in 0..200 {
+        assert_eq!(
+            a.get_uncached(&key(n)).unwrap(),
+            b.get_uncached(&key(n)).unwrap(),
+            "account {n}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_prepare_commits_nothing_and_leaves_the_hash_alone() {
+    let t = TempStore::new("phases-empty");
+    let mut s = StateStore::open(t.path(), small()).unwrap();
+    s.put(record(1, 500)).unwrap();
+    s.flush(7).unwrap();
+    let before = s.lt_hash().clone();
+
+    let prepared = s.flush_prepare();
+    assert!(prepared.is_empty());
+    let commit = s.flush_write(&prepared, 9).unwrap();
+    let report = s.flush_install(commit);
+
+    assert_eq!(report.written, 0);
+    assert_eq!(report.checkpoint_slot, 9, "the report says what was asked");
+    assert_eq!(*s.lt_hash(), before, "an empty flush cannot move the hash");
+    assert_eq!(
+        s.checkpoint().unwrap().map(|c| c.slot),
+        Some(7),
+        "and does not advance the checkpoint on disk"
+    );
+}
+
+#[test]
+fn a_read_is_served_while_a_settle_is_in_flight() {
+    use std::sync::{Arc, Barrier, RwLock};
+
+    let t = TempStore::new("phases-read");
+    let mut s = StateStore::open(t.path(), small()).unwrap();
+    for n in 0..500 {
+        s.put(record(n, 1_000 + n)).unwrap();
+    }
+    s.flush(1).unwrap();
+    // Dirty again, so there is a real batch to write.
+    for n in 0..500 {
+        s.put(record(n, 2_000 + n)).unwrap();
+    }
+
+    let store = Arc::new(RwLock::new(s));
+    let gate = Arc::new(Barrier::new(2));
+
+    let (fs, fg) = (Arc::clone(&store), Arc::clone(&gate));
+    let settle = std::thread::spawn(move || {
+        let prepared = {
+            let guard = fs.read().unwrap();
+            guard.flush_prepare()
+        };
+        // The long phase, under a *read* guard: this is the whole point.
+        let guard = fs.read().unwrap();
+        fg.wait();
+        let commit = guard.flush_write(&prepared, 2).unwrap();
+        drop(guard);
+        fs.write().unwrap().flush_install(commit)
+    });
+
+    // Reads and writes while the settle holds its read guard. If it held the
+    // write lock, as it did before, every one of these would block until the
+    // transaction committed.
+    gate.wait();
+    let guard = store.read().unwrap();
+    for n in 0..500 {
+        let got = guard.get_uncached(&key(n)).unwrap().expect("resident");
+        assert_eq!(got.lamports, 2_000 + n, "read during the settle: {n}");
+    }
+    // A write lands too, into the next dirty set.
+    guard.put(record(9_999, 42)).unwrap();
+    drop(guard);
+
+    let report = settle.join().unwrap();
+    assert_eq!(report.written, 500);
+
+    let mut guard = store.write().unwrap();
+    assert_eq!(guard.dirty_len(), 1, "the concurrent write is still dirty");
+    guard.flush(3).unwrap();
+    assert_eq!(
+        guard.get_uncached(&key(9_999)).unwrap().unwrap().lamports,
+        42,
+        "and reaches the store at the next settle"
+    );
+}
+
+#[test]
+fn a_write_during_a_settle_is_committed_by_the_next_one() {
+    use std::sync::{Arc, Barrier, RwLock};
+
+    // What the settle at slot 2 must commit: the 200-state, with nothing of
+    // the 300s that land while it is writing. Compared through the lattice
+    // hash, which is a hash of everything the store holds -- so it catches a
+    // batch that committed even one record from the wrong side of the cut.
+    let want = {
+        let t = TempStore::new("phases-cut-ref");
+        let mut s = StateStore::open(t.path(), small()).unwrap();
+        for n in 0..300 {
+            s.put(record(n, 100)).unwrap();
+        }
+        s.flush(1).unwrap();
+        for n in 0..300 {
+            s.put(record(n, 200)).unwrap();
+        }
+        s.flush(2).unwrap();
+        s.lt_hash().clone()
+    };
+
+    let t = TempStore::new("phases-cut");
+    let mut s = StateStore::open(t.path(), small()).unwrap();
+    for n in 0..300 {
+        s.put(record(n, 100)).unwrap();
+    }
+    s.flush(1).unwrap();
+    for n in 0..300 {
+        s.put(record(n, 200)).unwrap();
+    }
+
+    let store = Arc::new(RwLock::new(s));
+    let gate = Arc::new(Barrier::new(2));
+    let (fs, fg) = (Arc::clone(&store), Arc::clone(&gate));
+
+    let settle = std::thread::spawn(move || {
+        let prepared = {
+            let guard = fs.read().unwrap();
+            guard.flush_prepare()
+        };
+        let guard = fs.read().unwrap();
+        fg.wait();
+        // Give the writer a moment inside the window.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let commit = guard.flush_write(&prepared, 2).unwrap();
+        drop(guard);
+        fs.write().unwrap().flush_install(commit)
+    });
+
+    gate.wait();
+    {
+        let guard = store.read().unwrap();
+        for n in 0..300 {
+            guard.put(record(n, 300)).unwrap();
+        }
+    }
+    let report = settle.join().unwrap();
+    assert_eq!(report.written, 300);
+
+    {
+        let guard = store.read().unwrap();
+        // The settle committed the cut it took, not the writes that landed
+        // while it was writing. A checkpoint that mixed the two would be a
+        // checkpoint of no slot at all.
+        assert_eq!(
+            *guard.lt_hash(),
+            want,
+            "the settle committed the state as of its own cut"
+        );
+        // And the hash it installed describes what is actually on disk.
+        assert_eq!(
+            *guard.lt_hash(),
+            guard.recompute_lt_hash().expect("rescan"),
+            "the installed hash matches a rescan of the store"
+        );
+        // Readers see the newer value, which is only in RAM so far.
+        for n in 0..300 {
+            assert_eq!(guard.get(&key(n)).unwrap().unwrap().lamports, 300);
+        }
+        assert_eq!(guard.dirty_len(), 300, "and it is still waiting to settle");
+    }
+
+    // It goes out next time, and survives a reopen -- which is the only proof
+    // that it reached the store rather than staying in RAM.
+    store.write().unwrap().flush(3).unwrap();
+    drop(Arc::try_unwrap(store).ok().expect("sole owner").into_inner());
+    let reopened = StateStore::open(t.path(), small()).unwrap();
+    assert_eq!(reopened.checkpoint().unwrap().map(|c| c.slot), Some(3));
+    for n in 0..300 {
+        assert_eq!(
+            reopened.get_uncached(&key(n)).unwrap().unwrap().lamports,
+            300,
+            "next settle for {n}"
+        );
+    }
+}
+
+#[test]
+fn an_account_reopened_during_a_settle_is_not_left_marked_absent() {
+    use std::sync::{Arc, Barrier, RwLock};
+
+    let t = TempStore::new("phases-reopen");
+    let mut s = StateStore::open(t.path(), small()).unwrap();
+    for n in 0..200 {
+        s.put(record(n, 100)).unwrap();
+    }
+    s.flush(1).unwrap();
+    // Close them all: this is the batch whose index entries become
+    // negative-cache entries once the transaction commits.
+    for n in 0..200 {
+        s.put(record(n, 0)).unwrap();
+    }
+
+    let store = Arc::new(RwLock::new(s));
+    let gate = Arc::new(Barrier::new(2));
+    let (fs, fg) = (Arc::clone(&store), Arc::clone(&gate));
+
+    let settle = std::thread::spawn(move || {
+        let prepared = {
+            let guard = fs.read().unwrap();
+            guard.flush_prepare()
+        };
+        let guard = fs.read().unwrap();
+        fg.wait();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let commit = guard.flush_write(&prepared, 2).unwrap();
+        drop(guard);
+        fs.write().unwrap().flush_install(commit)
+    });
+
+    // Create half of them again while the settle is committing their deletion.
+    gate.wait();
+    {
+        let guard = store.read().unwrap();
+        for n in 0..100 {
+            guard.put(record(n, 777)).unwrap();
+        }
+    }
+    let report = settle.join().unwrap();
+    assert_eq!(report.deleted, 200, "every close reached MDBX");
+
+    let guard = store.read().unwrap();
+    // The reopened half must still read as live. Labelling their entries
+    // absent -- which an unconditional `insert_absent` would have done -- makes
+    // the index answer "no such account" for an account that exists.
+    for n in 0..100 {
+        let got = guard
+            .get(&key(n))
+            .unwrap()
+            .unwrap_or_else(|| panic!("account {n} was reopened and must be live"));
+        assert_eq!(got.lamports, 777, "reopened account {n}");
+    }
+    // The half that stayed closed reads as absent, from the negative cache.
+    for n in 100..200 {
+        assert!(
+            guard.get(&key(n)).unwrap().is_none(),
+            "account {n} stayed closed"
+        );
+    }
+    drop(guard);
+
+    // And the reopened half reaches the store at the next settle.
+    store.write().unwrap().flush(3).unwrap();
+    let guard = store.read().unwrap();
+    for n in 0..100 {
+        assert_eq!(
+            guard.get_uncached(&key(n)).unwrap().unwrap().lamports,
+            777,
+            "reopened account {n} is durable"
+        );
+    }
+}

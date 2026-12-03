@@ -839,3 +839,54 @@ fn a_closed_account_entry_keeps_a_pending_flush() {
     );
     assert_eq!(idx.lookup(&k, &store), Lookup::Absent { arena_slot: slot });
 }
+
+#[test]
+fn a_conditional_absent_declines_when_a_newer_write_owns_the_key() {
+    let index = ColoredIndex::with_capacity(32);
+    let store = SlabStore::new();
+
+    let k = key(1);
+    let first = store.alloc(k);
+    index.insert_resident(&k, first, &store).expect("inserts");
+
+    // The settle's own slot: the entry still points at it, so the
+    // negative-cache entry goes in.
+    assert!(index.insert_absent_if_at(&k, first, &store));
+    assert!(matches!(index.lookup(&k, &store), Lookup::Absent { .. }));
+
+    // A newer write takes the key to a new slot. A settle that was already in
+    // flight for the old one must not label that one absent.
+    let second = store.alloc(k);
+    index.insert_resident(&k, second, &store).expect("inserts");
+    assert!(
+        !index.insert_absent_if_at(&k, first, &store),
+        "the entry has moved on, so the stale settle declines"
+    );
+    match index.lookup(&k, &store) {
+        Lookup::Resident { arena_slot } => assert_eq!(arena_slot, second),
+        other => panic!("the newer write must still be resident, got {other:?}"),
+    }
+
+    // A key the index has never seen is not inserted by the back door.
+    assert!(!index.insert_absent_if_at(&key(2), first, &store));
+    assert!(matches!(index.lookup(&key(2), &store), Lookup::Miss));
+}
+
+#[test]
+fn a_conditional_absent_keeps_the_dirty_count_honest() {
+    let index = ColoredIndex::with_capacity(32);
+    let store = SlabStore::new();
+
+    let k = key(7);
+    let slot = store.alloc(k);
+    index.insert_resident(&k, slot, &store).expect("inserts");
+    index.set_dirty(&k, &store);
+    assert_eq!(index.dirty_len(), 1);
+
+    // Clearing a dirty entry to absent has to decrement the counter, or the
+    // index believes it has work waiting that no longer exists -- and
+    // `take_dirty` returns early on exactly that counter.
+    assert!(index.insert_absent_if_at(&k, slot, &store));
+    assert_eq!(index.dirty_len(), 0);
+    assert!(index.take_dirty().is_empty());
+}
