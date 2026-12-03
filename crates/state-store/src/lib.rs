@@ -353,6 +353,21 @@ pub struct FlushTiming {
     /// steady state this should be a small minority; a large share means the
     /// RAM tier is being evicted between a write and its settle.
     pub pre_image_reads: usize,
+    /// Microseconds in `txn.commit()` -- MDBX writing its dirty pages,
+    /// reconciling the freelist and landing the meta page.
+    pub commit_us: u64,
+    /// Microseconds in `write_batch` outside both the record loop and the
+    /// commit: opening the transaction and its tables, the lattice-hash
+    /// arithmetic, the meta and totals writes. Expected small; if it is not,
+    /// one of those is worth looking at and none of them has been.
+    pub other_us: u64,
+}
+
+impl FlushTiming {
+    /// Microseconds in the record loop, summed across the deciles.
+    pub fn loop_us(&self) -> u64 {
+        self.decile_us.iter().sum()
+    }
 }
 
 impl FlushTiming {
@@ -470,6 +485,8 @@ struct BatchOutcome {
     prefetch: PrefetchReport,
     pre_image_hits: usize,
     pre_image_reads: usize,
+    commit_us: u64,
+    total_us: u64,
 }
 
 /// The store.
@@ -1047,6 +1064,10 @@ impl StateStore {
                         decile_records: outcome.decile_records,
                         pre_image_hits: outcome.pre_image_hits,
                         pre_image_reads: outcome.pre_image_reads,
+                        commit_us: outcome.commit_us,
+                        other_us: outcome.total_us.saturating_sub(
+                            outcome.commit_us + outcome.decile_us.iter().sum::<u64>(),
+                        ),
                     },
                     new_lt_hash: Some(outcome.new_total),
                 })
@@ -1418,7 +1439,15 @@ impl StateStore {
         // And for the same reason as in `bulk_load`: a flush that maintained
         // no owner's index must not leave the store claiming coverage.
         Self::narrow_owner_claim(&txn, &meta, &self.config.indexed_owners)?;
+        // Timed on its own. The record loop is ~50% of the settle and the rest
+        // has never been attributed to anything -- three guesses so far, all
+        // about the loop. MDBX holds every modified page in its dirty list
+        // until here, so for a 250,000-record batch this is where ~8 GB of
+        // 32 KB pages are written, the freelist is reconciled and the meta page
+        // goes down. Whether that is the other half is now answerable.
+        let t_commit = std::time::Instant::now();
         txn.commit()?;
+        let commit_us = t_commit.elapsed().as_micros() as u64;
 
         Ok(BatchOutcome {
             report: FlushReport {
@@ -1435,6 +1464,8 @@ impl StateStore {
             prefetch,
             pre_image_hits,
             pre_image_reads,
+            commit_us,
+            total_us: t_batch.elapsed().as_micros() as u64,
         })
     }
 
