@@ -60,7 +60,7 @@ use libmdbx::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// Table holding `pubkey -> encoded record`.
@@ -454,6 +454,8 @@ struct BatchOutcome {
     /// Microseconds and records per tenth of the sorted batch.
     decile_us: [u64; 10],
     decile_records: [u32; 10],
+    /// What the window readers managed, summed across threads.
+    prefetch: PrefetchReport,
 }
 
 /// The store.
@@ -948,9 +950,9 @@ impl StateStore {
             });
         }
 
-        // Sorted first, so the prefetch walks the tree in key order too.
-        let prefetch = self.prefetch_pre_images(&prepared.batch);
-
+        // The batch is sorted, so the window readers walk the tree in key
+        // order too, and `write_batch` warms it as it goes rather than all at
+        // once up front -- see the window comment there.
         match self.write_batch(&prepared.batch, slot) {
             Ok(outcome) => {
                 // A closed account is gone from MDBX, so its index entry
@@ -974,7 +976,7 @@ impl StateStore {
                 Ok(FlushCommit {
                     report: outcome.report,
                     timing: FlushTiming {
-                        prefetch,
+                        prefetch: outcome.prefetch,
                         decile_us: outcome.decile_us,
                         decile_records: outcome.decile_records,
                     },
@@ -1053,50 +1055,68 @@ impl StateStore {
     ///
     /// Not worth its thread setup for a small batch, which is also the case
     /// where the flush is already fast.
-    fn prefetch_pre_images(&self, batch: &[(Pubkey, u64)]) -> PrefetchReport {
-        const THREADS: usize = 8;
-        const MIN_BATCH: usize = 8_192;
-        if batch.len() < MIN_BATCH {
-            return PrefetchReport::default();
-        }
-        let ok = AtomicU64::new(0);
-        let failed = AtomicU64::new(0);
-        let t = std::time::Instant::now();
-        let chunk = batch.len().div_ceil(THREADS);
-        std::thread::scope(|scope| {
-            for part in batch.chunks(chunk) {
-                let (ok, failed) = (&ok, &failed);
-                scope.spawn(move || {
-                    // Each thread needs its own read transaction: MDBX allows
-                    // concurrent readers, and one transaction is not shared
-                    // across threads.
-                    //
-                    // Both of these failures used to be silent, and a prefetch
-                    // where every thread took one of them is a complete no-op
-                    // that looks exactly like a working one from the outside.
-                    // `max_readers` is not configured, so MDBX's default of 126
-                    // applies and it is shared with every concurrent `serve`;
-                    // whether that is ever exhausted is now answerable.
-                    let Ok(txn) = self.db.begin_ro_txn() else {
-                        failed.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    let Ok(accounts) = txn.open_table(Some(TABLE_ACCOUNTS)) else {
-                        failed.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    ok.fetch_add(1, Ordering::Relaxed);
-                    for (key, _) in part {
-                        let _ = txn.get::<Vec<u8>>(&accounts, key);
-                    }
-                });
+    /// One reader thread, following the write cursor.
+    ///
+    /// Reads keys `t`, `t+threads`, `t+2*threads`, ... but never behind the
+    /// cursor and never more than `window` ahead of it. Behind is wasted work,
+    /// because the writer has already read that key; too far ahead is the
+    /// original bug, because the page is evicted before the writer arrives.
+    ///
+    /// Sleeps rather than spins when it is at the window edge: eight threads
+    /// spinning would take eight cores from a box that has sixteen and is
+    /// running two other chains, to save a wait that is measured in
+    /// microseconds.
+    ///
+    /// Every failure returns a report rather than panicking. A reader that
+    /// cannot open a transaction contributes nothing and says so, and the
+    /// writer's own serial read still produces the correct answer -- the
+    /// prefetch is an optimisation and is never load-bearing for correctness.
+    fn warm_ahead(
+        &self,
+        batch: &[(Pubkey, u64)],
+        cursor: &AtomicUsize,
+        stop: &AtomicBool,
+        t: usize,
+        threads: usize,
+        window: usize,
+    ) -> PrefetchReport {
+        let started = std::time::Instant::now();
+        let fail = |started: std::time::Instant| PrefetchReport {
+            keys: 0,
+            readers_ok: 0,
+            readers_failed: 1,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        };
+        let Ok(txn) = self.db.begin_ro_txn() else {
+            return fail(started);
+        };
+        let Ok(accounts) = txn.open_table(Some(TABLE_ACCOUNTS)) else {
+            return fail(started);
+        };
+        let mut i = t;
+        let mut keys = 0usize;
+        while !stop.load(Ordering::Relaxed) {
+            let c = cursor.load(Ordering::Relaxed);
+            if i < c {
+                // The writer has overtaken this thread; rejoin ahead of it.
+                i = c + t;
             }
-        });
+            if i >= batch.len() {
+                break;
+            }
+            if i >= c.saturating_add(window) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            }
+            let _ = txn.get::<Vec<u8>>(&accounts, &batch[i].0);
+            keys += 1;
+            i += threads;
+        }
         PrefetchReport {
-            keys: batch.len(),
-            readers_ok: ok.load(Ordering::Relaxed) as usize,
-            readers_failed: failed.load(Ordering::Relaxed) as usize,
-            elapsed_us: t.elapsed().as_micros() as u64,
+            keys,
+            readers_ok: 1,
+            readers_failed: 0,
+            elapsed_us: started.elapsed().as_micros() as u64,
         }
     }
 
@@ -1122,78 +1142,131 @@ impl StateStore {
         let mut totals = Totals::default();
         let mut closed: Vec<(Pubkey, u64)> = Vec::new();
 
-        for (n, (key, arena_slot)) in batch.iter().enumerate() {
-            // At the top, so the `continue`s below cannot skip a boundary.
-            while next_k <= 10 && n >= n_total * next_k / 10 {
-                marks[next_k - 1] = t_batch.elapsed().as_micros() as u64;
-                mark_records[next_k - 1] = u32::try_from(n).unwrap_or(u32::MAX);
-                next_k += 1;
-            }
-            let Some(rec) = u32::try_from(*arena_slot)
-                .ok()
-                .and_then(|s| self.records.get(s))
-            else {
-                continue;
+        // Sliding window. The prefetch used to be one pass over the whole
+        // batch before the write loop started, and that is the wrong lifetime:
+        // it warmed ~180,000 pre-images in about three seconds and the serial
+        // write then took 125 s to consume them, during which the pool moves
+        // ~18 GB through a 16 GB ARC shared with two other chains. The pages
+        // warmed first were evicted long before the cursor reached them, so the
+        // batch got queue depth 8 for three seconds and queue depth 1 for the
+        // remaining 122.
+        //
+        // So the warming follows the cursor instead. Eight threads read ahead
+        // of the write position, bounded to WINDOW keys, which keeps two things
+        // true at once: the read-ahead distance is short enough that a warmed
+        // page is still resident when the write arrives, and there are always
+        // eight reads outstanding rather than one. Measured on this pool,
+        // random 4 KiB reads go 8,477 IOPS at one thread to 82,185 at eight.
+        //
+        // It degrades to the old behaviour rather than failing: if the readers
+        // cannot keep up, or cannot open a transaction at all, the serial
+        // `stored_summary` read below still happens exactly as it did before.
+        const WINDOW: usize = 16_384;
+        const THREADS: usize = 8;
+        // Below this, the flush is already quick and eight threads plus eight
+        // read transactions cost more than they save.
+        const MIN_BATCH: usize = 8_192;
+        let cursor = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let prefetch = std::thread::scope(|scope| -> Result<PrefetchReport, StoreError> {
+            let readers: Vec<_> = if n_total >= MIN_BATCH {
+                (0..THREADS)
+                    .map(|t| {
+                        let (cursor, stop) = (&cursor, &stop);
+                        scope.spawn(move || {
+                            self.warm_ahead(batch, cursor, stop, t, THREADS, WINDOW)
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
             };
-            // The authoritative previous state, whatever RAM happens to hold.
-            // A key that is absent hashes to the identity, which is also what a
-            // zero-lamport account hashes to, so creation needs no special
-            // case.
-            let before = Self::stored_summary(&txn, &accounts, key)?;
-            delta.change(&before.lt_hash, &record_lt_hash(rec));
 
-            // The totals move by the difference, so creation, update and
-            // deletion are the same arithmetic. `before` is zeroed when
-            // nothing was stored, which makes creation fall out for free.
-            totals.capitalization += i128::from(rec.lamports) - i128::from(before.lamports);
-            totals.data_len += i128::from(rec.data.len() as u64) - i128::from(before.data_len);
-            let was_live = before.owner.is_some() && before.lamports != 0;
-            let is_live = rec.lamports != 0;
-            totals.live_accounts += i128::from(is_live) - i128::from(was_live);
+        for (n, (key, arena_slot)) in batch.iter().enumerate() {
+            cursor.store(n, Ordering::Relaxed);
+                // At the top, so the `continue`s below cannot skip a boundary.
+                while next_k <= 10 && n >= n_total * next_k / 10 {
+                    marks[next_k - 1] = t_batch.elapsed().as_micros() as u64;
+                    mark_records[next_k - 1] = u32::try_from(n).unwrap_or(u32::MAX);
+                    next_k += 1;
+                }
+                let Some(rec) = u32::try_from(*arena_slot)
+                    .ok()
+                    .and_then(|s| self.records.get(s))
+                else {
+                    continue;
+                };
+                // The authoritative previous state, whatever RAM happens to hold.
+                // A key that is absent hashes to the identity, which is also what a
+                // zero-lamport account hashes to, so creation needs no special
+                // case.
+                let before = Self::stored_summary(&txn, &accounts, key)?;
+                delta.change(&before.lt_hash, &record_lt_hash(rec));
 
-            // The owner index tracks only configured owners, and an account
-            // can change owner, so the stale entry has to go whether or not
-            // the new owner is tracked.
-            if !self.indexed_owners().is_empty() {
-                // Nested rather than a let-chain: this crate is on an
-                // older edition than the fork and they are not allowed here.
-                if let Some(old_owner) = before.owner {
-                    if old_owner != rec.owner && self.indexed_owners().contains(&old_owner) {
-                        let _ = txn.del(&owner_index, Self::owner_key(&old_owner, key), None)?;
+                // The totals move by the difference, so creation, update and
+                // deletion are the same arithmetic. `before` is zeroed when
+                // nothing was stored, which makes creation fall out for free.
+                totals.capitalization += i128::from(rec.lamports) - i128::from(before.lamports);
+                totals.data_len += i128::from(rec.data.len() as u64) - i128::from(before.data_len);
+                let was_live = before.owner.is_some() && before.lamports != 0;
+                let is_live = rec.lamports != 0;
+                totals.live_accounts += i128::from(is_live) - i128::from(was_live);
+
+                // The owner index tracks only configured owners, and an account
+                // can change owner, so the stale entry has to go whether or not
+                // the new owner is tracked.
+                if !self.indexed_owners().is_empty() {
+                    // Nested rather than a let-chain: this crate is on an
+                    // older edition than the fork and they are not allowed here.
+                    if let Some(old_owner) = before.owner {
+                        if old_owner != rec.owner && self.indexed_owners().contains(&old_owner) {
+                            let _ = txn.del(&owner_index, Self::owner_key(&old_owner, key), None)?;
+                        }
+                    }
+                    if is_live && self.indexed_owners().contains(&rec.owner) {
+                        txn.put(
+                            &owner_index,
+                            Self::owner_key(&rec.owner, key),
+                            [],
+                            WriteFlags::UPSERT,
+                        )?;
                     }
                 }
-                if is_live && self.indexed_owners().contains(&rec.owner) {
-                    txn.put(
-                        &owner_index,
-                        Self::owner_key(&rec.owner, key),
-                        [],
-                        WriteFlags::UPSERT,
-                    )?;
-                }
-            }
 
-            if rec.lamports == 0 {
-                // A closed account. Deleting is what keeps the store from
-                // accumulating husks, and the index holds it as a
-                // negative-cache entry. Its hash is the identity, so the delta
-                // above has already removed it from the total.
-                if txn.del(&accounts, key, None)? {
-                    deleted += 1;
+                if rec.lamports == 0 {
+                    // A closed account. Deleting is what keeps the store from
+                    // accumulating husks, and the index holds it as a
+                    // negative-cache entry. Its hash is the identity, so the delta
+                    // above has already removed it from the total.
+                    if txn.del(&accounts, key, None)? {
+                        deleted += 1;
+                    }
+                    // A closed account owns nothing, so its index entry goes too.
+                    if !self.indexed_owners().is_empty()
+                        && self.indexed_owners().contains(&rec.owner)
+                    {
+                        let _ = txn.del(&owner_index, Self::owner_key(&rec.owner, key), None)?;
+                    }
+                    closed.push((*key, *arena_slot));
+                    continue;
                 }
-                // A closed account owns nothing, so its index entry goes too.
-                if !self.indexed_owners().is_empty()
-                    && self.indexed_owners().contains(&rec.owner)
-                {
-                    let _ = txn.del(&owner_index, Self::owner_key(&rec.owner, key), None)?;
-                }
-                closed.push((*key, *arena_slot));
-                continue;
-            }
-            codec::encode(rec, &mut buf);
-            value_bytes += buf.len();
-            txn.put(&accounts, key, &buf, WriteFlags::UPSERT)?;
-            written += 1;
+                codec::encode(rec, &mut buf);
+                value_bytes += buf.len();
+                txn.put(&accounts, key, &buf, WriteFlags::UPSERT)?;
+                written += 1;
         }
+
+            stop.store(true, Ordering::Relaxed);
+            Ok(readers
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .fold(PrefetchReport::default(), |a, b| PrefetchReport {
+                    keys: a.keys + b.keys,
+                    readers_ok: a.readers_ok + b.readers_ok,
+                    readers_failed: a.readers_failed + b.readers_failed,
+                    elapsed_us: a.elapsed_us.max(b.elapsed_us),
+                }))
+        })?;
 
         while next_k <= 10 {
             marks[next_k - 1] = t_batch.elapsed().as_micros() as u64;
@@ -1250,6 +1323,7 @@ impl StateStore {
             closed,
             decile_us,
             decile_records,
+            prefetch,
         })
     }
 

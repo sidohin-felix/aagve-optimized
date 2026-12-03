@@ -2011,14 +2011,25 @@ fn the_prefetch_says_what_it_did_and_the_deciles_add_up() {
     assert!(prepared.len() >= 8_192, "big enough to trigger the prefetch");
     let commit = s.flush_write(&prepared, 2).unwrap();
     let tm = *commit.timing();
-    assert_eq!(tm.prefetch.keys, prepared.len());
     assert_eq!(
         tm.prefetch.readers_failed, 0,
-        "a failed reader means the prefetch read nothing and used to say nothing"
+        "a failed reader means that share of the pre-images was never warmed, \
+         and it used to say nothing at all"
+    );
+    assert_eq!(
+        tm.prefetch.readers_ok, 8,
+        "every window reader opened a transaction"
+    );
+    // Not `== prepared.len()`: the readers follow the write cursor and skip
+    // whatever it has already passed, so the count is how many they actually
+    // warmed in front of it, which is the number worth reporting.
+    assert!(
+        tm.prefetch.keys > 0,
+        "the readers warmed something ahead of the cursor"
     );
     assert!(
-        tm.prefetch.readers_ok > 0,
-        "at least one thread opened a read transaction"
+        tm.prefetch.keys <= prepared.len(),
+        "and never claim more than the batch holds"
     );
     assert_eq!(
         tm.decile_records.iter().map(|n| *n as usize).sum::<usize>(),
@@ -2031,4 +2042,80 @@ fn the_prefetch_says_what_it_did_and_the_deciles_add_up() {
     assert!(per.iter().all(|v| v.is_finite()));
     let report = s.flush_install(commit);
     assert_eq!(report.written, 10_000);
+}
+
+#[test]
+fn a_windowed_flush_commits_exactly_what_a_small_one_would() {
+    // The window readers race the write cursor by design: eight threads issue
+    // `get` on keys the writer is about to read, while the writer holds an open
+    // write transaction. That is the whole mechanism, and the thing to prove is
+    // that it changes nothing about the result -- same records, same lattice
+    // hash, same checkpoint as a batch small enough to take the serial path.
+    let cfg = || StoreConfig {
+        active_accounts: 131_072,
+        record_capacity: 262_144,
+        ..Default::default()
+    };
+    const N: u64 = 12_000; // comfortably over MIN_BATCH
+
+    // Reference: the same writes, but flushed in chunks under MIN_BATCH so the
+    // window readers never start.
+    let tr = TempStore::new("window-ref");
+    let mut r = StateStore::open(tr.path(), cfg()).unwrap();
+    for chunk in 0..4 {
+        for n in (chunk * 3_000)..((chunk + 1) * 3_000) {
+            r.put(record(n, 1_000 + n)).unwrap();
+        }
+        r.flush(10 + chunk).unwrap();
+    }
+    // Close a tenth of them, again in small flushes.
+    for chunk in 0..4 {
+        for n in (chunk * 300)..((chunk + 1) * 300) {
+            r.put(record(n, 0)).unwrap();
+        }
+        r.flush(20 + chunk).unwrap();
+    }
+
+    // Subject: every write in one batch, so the window path runs.
+    let tw = TempStore::new("window-sub");
+    let mut w = StateStore::open(tw.path(), cfg()).unwrap();
+    for n in 0..N {
+        w.put(record(n, 1_000 + n)).unwrap();
+    }
+    let prepared = w.flush_prepare();
+    assert!(prepared.len() >= 8_192, "big enough for the window readers");
+    let commit = w.flush_write(&prepared, 13).unwrap();
+    assert_eq!(
+        commit.timing().prefetch.readers_ok, 8,
+        "the window readers ran, so this test exercised the path it is for"
+    );
+    w.flush_install(commit);
+    for n in 0..1_200 {
+        w.put(record(n, 0)).unwrap();
+    }
+    w.flush(23).unwrap();
+
+    // Same state, computed two different ways.
+    assert_eq!(
+        *w.lt_hash(),
+        *r.lt_hash(),
+        "the windowed flush committed the same state as the serial one"
+    );
+    assert_eq!(
+        *w.lt_hash(),
+        w.recompute_lt_hash().expect("rescan"),
+        "and the hash it installed matches a rescan of the store"
+    );
+    for n in 0..N {
+        assert_eq!(
+            w.get_uncached(&key(n)).unwrap(),
+            r.get_uncached(&key(n)).unwrap(),
+            "account {n}"
+        );
+    }
+    assert_eq!(
+        w.checkpoint().unwrap().map(|c| c.slot),
+        Some(23),
+        "and the checkpoint is where the last flush put it"
+    );
 }
