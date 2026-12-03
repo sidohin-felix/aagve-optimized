@@ -1,0 +1,135 @@
+From 05eb90ab1323079078e75082cdda30994096755a Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 23:18:51 +0100
+Subject: [PATCH] Flush every 3,000 roots instead of on a wall-clock timer
+
+Slots rather than seconds, because the quantity being bounded is the dirty
+set and that is driven by slots replayed, not by wall clock. At 11 slots/s a
+30-minute timer accumulates 19,800 slots of changes; at 4.66 it accumulates
+8,400. A slot interval holds it constant and self-adjusts -- frequent while
+catching up, rare while tracking the tip.
+
+3,000 is where the measured dedup curve flattens. Seven settles, records
+against the slot span covered:
+
+    476 slots ->  93,065 recs   196 rec/slot
+    605 slots -> 101,103        167
+    929 slots -> 140,692        151
+  2,146 slots -> 278,637        130
+  2,714 slots -> 282,242        104
+  3,393 slots -> 357,581        105
+
+Below ~2,700 a longer interval pays, because an account written in several
+slots settles once. Above it the curve is flat, so a longer interval buys no
+throughput and costs linearly more pinned memory and crash exposure -- the
+settle is a fixed ~65 ms per slot replayed whatever the cadence, which is
+what the 11:00 note in docs/the-settle-is-the-constraint.md says and which I
+then abandoned twice on two-point fits.
+
+Costs at 3,000: ~315,000 records pinned, about 0.8 GB, and up to ~11 minutes
+of re-replay from the blockstore after an unclean exit. Not a re-bootstrap:
+0036 keeps the checkpoint and the newest bank coherent.
+
+Uses 0029's machinery -- request_fastboot_snapshot, before
+check_and_handle_new_root for the same reason 0029 gives, since the flag is
+consumed by handle_new_roots.
+
+This replaces solana-fastboot.timer, which must be disabled alongside it, and
+the timer leaves a trap worth recording: OnUnitActiveSec is a systemd *list*,
+so a drop-in adds a trigger rather than replacing one and the shortest wins.
+Three interval changes were made against it tonight -- 300 to 150 to 75 to
+1800 -- before anyone noticed the unit's own 5min was still firing. The 150s
+and 75s settings did apply, being shorter, so those measurements stand; the
+1800s one never took effect at all.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ core/src/replay_stage.rs | 65 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 2d472b7c3..7756f3cf5 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -431,6 +431,50 @@ pub struct ReplayStage {
+ /// short -- which is also when the switch could actually do something.
+ const MAX_SWITCH_ANCESTORS: u64 = 1_024;
+ 
++/// Ask for a fastboot bank snapshot -- and so a settle -- every this many
++/// roots during normal replay.
++///
++/// Slots rather than seconds, because the quantity being bounded is the dirty
++/// set and that is driven by slots replayed, not by wall clock. At 11 slots/s a
++/// 30-minute timer accumulates 19,800 slots of changes; at 4.66 it accumulates
++/// 8,400. A slot interval holds it constant and self-adjusts: frequent while
++/// catching up, rare while tracking the tip.
++///
++/// 3,000 is where the measured dedup curve flattens. Seven settles on a mainnet
++/// follower, records against the slot span they covered:
++///
++/// ```text
++///   476 slots -> 93,065 recs   196 rec/slot
++///   605 slots -> 101,103       167
++///   929 slots -> 140,692       151
++/// 2,146 slots -> 278,637       130
++/// 2,714 slots -> 282,242       104
++/// 3,393 slots -> 357,581       105
++/// ```
++///
++/// Below ~2,700 slots a longer interval pays off, because the same account
++/// written in several slots settles once -- 196 rec/slot down to 104. Above it
++/// the curve is flat, so a longer interval buys no throughput and costs
++/// linearly more pinned memory and crash exposure: the settle is a fixed ~65 ms
++/// per slot replayed whatever the cadence. 3,000 takes all of the dedup and
++/// none of that.
++///
++/// Costs at this value: ~315,000 records pinned, about 0.8 GB, and up to ~11
++/// minutes of re-replay from the blockstore after an unclean exit -- not a
++/// re-bootstrap, since the checkpoint and the newest bank stay coherent.
++///
++/// This replaces `solana-fastboot.timer`, which should be disabled alongside
++/// it. The timer also had a trap worth recording: `OnUnitActiveSec` is a
++/// systemd *list*, so a drop-in adds a trigger rather than replacing one, and
++/// the shortest interval wins. Three interval changes were made against it
++/// before anyone noticed the unit's own 5min was still firing.
++const FLUSH_EVERY_ROOTS: Slot = 3_000;
++
++/// The root at which a settle was last requested. Zero until the first root is
++/// seen, so a node does not settle the instant it starts replaying.
++static LAST_FLUSH_REQUEST_ROOT: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++
+ /// Switch attempts declined for being too far ahead, so the log line can be
+ /// rate-limited on something that actually increments once per decline.
+ static SWITCHES_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+@@ -2082,6 +2126,27 @@ impl ReplayStage {
+         }
+ 
+         let new_root = command.new_root.slot;
++
++        // Before `check_and_handle_new_root`, for the reason `0029` gives at
++        // the startup-replay site: the request flag is consumed by
++        // `handle_new_roots`, which that call reaches, so asking here is served
++        // by this same root rather than the next one.
++        if let Some(snapshot_controller) = context.snapshot_controller.as_deref() {
++            use std::sync::atomic::Ordering::Relaxed;
++            let last = LAST_FLUSH_REQUEST_ROOT.load(Relaxed);
++            if last == 0 {
++                LAST_FLUSH_REQUEST_ROOT.store(new_root, Relaxed);
++            } else if new_root.saturating_sub(last) >= FLUSH_EVERY_ROOTS {
++                LAST_FLUSH_REQUEST_ROOT.store(new_root, Relaxed);
++                info!(
++                    "{my_pubkey}: requesting a fastboot bank snapshot at root {new_root}; \
++                     {} roots since the last one",
++                    new_root.saturating_sub(last),
++                );
++                snapshot_controller.request_fastboot_snapshot();
++            }
++        }
++
+         root_utils::check_and_handle_new_root(
+             new_root,
+             new_root,
+-- 
+2.43.0
+
