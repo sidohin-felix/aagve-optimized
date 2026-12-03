@@ -175,13 +175,54 @@ work with per block:
 20% more disk for half the read latency on the node's hottest path. On a 6 TB
 pool with 5.5 TB free that is not a trade, it is a rounding error.
 
-**Why 16K and not 4K.** 4K would be 1x amplification and the obvious answer, and
-it is wrong here for two reasons that only appear at scale. Compression: lz4 on
-4 KB blocks saves almost nothing, so the 122 GB would land near 122 GB. ARC
-metadata: a 122 GB dataset is 7.4M records at 16K and 30M at 4K, and ZFS carries
-roughly 200 bytes of ARC header per record -- 1.5 GB against 6 GB, on a box that
-is already swapping. 16K halves the amplification for 20% of the disk and 1.5 GB
-of metadata. It is the compromise, not the optimum, and it is chosen as one.
+**Why 16K and not 4K — measured, after being asked to justify it.** The first
+version of this section argued from principle: 4K kills compression, and ARC
+metadata goes 1.5 GB to 6 GB. The first claim is right and the second was
+derived over the whole dataset rather than the cached set, which is wrong by
+about 7x. So it was measured instead — four datasets differing only in
+recordsize, three real SST files copied into each, `primarycache=metadata` so
+every data read must reach the device, and the same seeded random offsets for
+all four:
+
+```
+recordsize   device KB per 4 KiB read   random 4 KiB read   compressratio
+     4K            4.4   (1.1x)             110.4 us            1.00x
+     8K            7.2   (1.8x)             103.1 us            1.11x
+    16K           12.7   (3.2x)             113.0 us            1.17x
+    32K           22.4   (5.6x)             122.7 us            1.34x
+```
+
+The 32K row reproduces the 24.56 KB this document measured in production,
+which is the check that the method is sound.
+
+Three things fall out, and two of them are uncomfortable.
+
+**4K is not the optimum; 8K is.** 4K has the least amplification and is *slower*
+than 8K (110.4 vs 103.1 us), because the metadata it adds has to be traversed
+too. And it genuinely does kill compression: 1.00x, with the dataset landing
+slightly *larger* than its logical size. That follows from `ashift=12` — 4 KB
+allocation granularity means a block compressed to 3 KB still occupies a 4 KB
+sector, so the saving is unrepresentable. It is not an lz4 weakness, it is
+arithmetic. Compression is load-bearing here because **rocksdb disables its own
+by default** (`blockstore_db.rs:1167`, "Explicitly disable compression on all
+columns by default"), so ZFS lz4 is doing all of it — 1.47x on the real
+blockstore.
+
+**The whole recordsize change buys far less than the amplification suggests.**
+32K to 16K cuts bytes-per-read by 43% and latency by **8%** (122.7 to 113.0 us).
+At queue depth ~1 on NVMe the cost is dominated by per-I/O latency, not by bytes
+transferred, so halving the bytes does not halve anything that matters. The
+amplification arithmetic in this document predicted a 2x and there is no 2x.
+That is the second claim here to be cut down by its own measurement.
+
+**16K was a reasonable pick and not the measured best one.** It was chosen before
+this test existed, by the reasoning above, one third of which was wrong. 8K wins
+on latency and costs 6% of compression ratio. The difference is 10 us on a
+contended pool and that is inside the noise of a benchmark run while a 130 MB/s
+download was in flight — which cuts the other way too: on an idle pool the
+per-I/O latency floor is lower, so the byte-transfer term is a *larger* share and
+smaller records should look *better*, not worse. So this wants re-running when
+the pool is quiet before anything is moved again.
 
 **A second, quieter benefit.** The ARC is 16 GB against a 328 GB working set
 (244 GB store + 84 GB blockstore), so 5%. At 32K, caching one hot 4 KB block
@@ -224,9 +265,14 @@ now safe to try precisely because `0032` grows the index on demand, so starting
 smaller no longer risks the failure that used to follow.
 
 **The ARC against the working set** is the ratio that explains the settle's
-650 us/record and both hot threads' time in `zfs_read`. 16 GB over 328 GB
-cannot hold a random-access working set, and no recordsize fixes that; 16K only
-stops it being worse than it needs to be.
+650 us/record and both hot threads' time in `zfs_read`. 16 GB over 328 GB cannot
+hold a random-access working set, and no recordsize fixes that — the measured 8%
+is what recordsize is worth here. ARC header overhead, correctly derived, is per
+*cached* block rather than per dataset block: a 16 GB ARC holds ~1M records at
+16K and ~4M at 4K, so ~200 MB against ~800 MB of headers. The larger term is
+on-disk indirect blocks, 128 bytes per pointer, which must be read to traverse
+the tree: ~950 MB at 16K against ~3.8 GB at 4K for this 122 GB dataset. That is
+why 4K measures slower than 8K.
 
 **Swap in use at all** is the finding, not its size. 15,530 IOPS of 4 KB paging
 means the sum of the three chains plus the ARC exceeds 61 GB of RAM, and every
