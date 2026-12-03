@@ -1,0 +1,86 @@
+From 636bb3c1c6ae4a06db4c8231a410d7b4c7c8066c Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 16:46:09 +0100
+Subject: [PATCH] Print the settle's timing shape, so the prefetch question can
+ be answered
+
+The seam's companion to shadow-run d3a266e. state-store returns the
+diagnostics and does not log; this prints them.
+
+One line per settle: how many keys the prefetch was handed, how many of its
+eight threads actually opened a read transaction, how long it took, and the
+per-record cost of each tenth of the sorted batch.
+
+The two candidate explanations for a settle still at ~650 us/record have
+different signatures in that line, which is the whole reason for printing
+it. A prefetch that never ran shows readers_ok=0 -- possible today because
+both of its early returns were silent, and nothing in any log says the
+function has ever done a useful read. A prefetch overtaken by ARC eviction
+shows eight good readers and a per-record cost climbing across the deciles,
+because the batch is walked in key order and the keys warmed first are
+waited on longest.
+
+The device gives 9.7x for eight concurrent readers on this pool -- 8,477
+IOPS at one thread against 82,185 at eight, measured -- so the headroom is
+not in question. Only whether this code is collecting it.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 41 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index f44ee947c..d8602af23 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -550,6 +550,47 @@ impl StateStoreSource {
+         };
+         let unblocked = t.elapsed();
+         let report = *commit.report();
++
++        // Where the write phase's time went, because the settle's per-record
++        // cost has survived two rounds of guessing and the next step is a
++        // shape rather than a number.
++        //
++        // `prefetch_pre_images` spawns eight threads to warm the pre-image of
++        // every dirty record, and the device demonstrably gives 9.7x for eight
++        // concurrent readers -- measured on this pool, 8,477 IOPS at one thread
++        // against 82,185 at eight. The settle is nevertheless still at
++        // ~650 us/record against 42 us warm, so either the prefetch is not
++        // running at all (both of its early returns used to be silent, which is
++        // why `PrefetchReport` now exists) or it warms pages that are evicted
++        // before the serial write cursor reaches them.
++        //
++        // Those two have different signatures and this line separates them. A
++        // prefetch that never ran reports `readers_ok=0`. A prefetch overtaken
++        // by eviction reports eight good readers and a per-record cost that
++        // *climbs* across the deciles, because the batch is walked in key order
++        // and the keys warmed first are the ones waited on longest.
++        let tm = *commit.timing();
++        let per = tm.decile_us_per_record();
++        log::info!(
++            "state-store source: settle timing -- prefetch {} keys, {}/{} readers ok, {:.1}s; \
++             us/record by decile: {}",
++            tm.prefetch.keys,
++            tm.prefetch.readers_ok,
++            tm.prefetch.readers_ok + tm.prefetch.readers_failed,
++            tm.prefetch.elapsed_us as f64 / 1e6,
++            per.iter()
++                .map(|v| format!("{v:.0}"))
++                .collect::<Vec<_>>()
++                .join(" "),
++        );
++        if tm.prefetch.readers_failed > 0 {
++            log::warn!(
++                "state-store source: {} of {} prefetch threads could not open a read \
++                 transaction, so that share of the pre-images was never warmed",
++                tm.prefetch.readers_failed,
++                tm.prefetch.readers_ok + tm.prefetch.readers_failed,
++            );
++        }
+         let per_record_us = if report.written > 0 {
+             unblocked.as_micros() as f64 / report.written as f64
+         } else {
+-- 
+2.43.0
+
