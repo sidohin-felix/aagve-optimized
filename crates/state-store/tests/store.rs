@@ -2560,3 +2560,48 @@ fn discarding_a_cut_gives_its_writes_back() {
         (0..25u64).map(|n| 2_000 + n).sum::<u64>()
     );
 }
+
+#[test]
+fn a_batch_reaching_below_its_checkpoint_is_allowed_on_purpose() {
+    // The guard in `flush_write` is deliberately one-sided, and this records
+    // why so nobody "completes" it later.
+    //
+    // A batch reaching ABOVE the checkpoint is always wrong: the store would
+    // hold state from after the slot it claims, and a collapsed view cannot be
+    // rolled back to meet a bank.
+    //
+    // A batch reaching BELOW it is legitimate. It means the slots between the
+    // batch's newest write and the checkpoint wrote no accounts, which is
+    // ordinary -- and the store cannot tell that case apart from "those writes
+    // have not arrived yet", because nothing here knows what the seam was
+    // handed. Refusing it would refuse most honest settles.
+    //
+    // The other half of that check therefore lives in the seam, which does
+    // know: `settle_through` refuses when no boundary cut was taken AND
+    // `last_slot` is below the label.
+    let dir = TempStore::new("reaches-below");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    for n in 0..20u64 {
+        let mut r = record(n, 1_000 + n);
+        r.slot = 10;
+        store.put(r).expect("put at slot 10");
+    }
+
+    let prepared = store.flush_prepare();
+    assert_eq!(prepared.reaches(), Some(10), "nothing newer than slot 10");
+
+    // Settling that batch under a much later checkpoint is accepted.
+    let commit = store
+        .flush_write(&prepared, 5_000)
+        .expect("a batch below its checkpoint is not refused");
+    store.flush_install(commit);
+
+    assert_eq!(store.checkpoint().unwrap().map(|c| c.slot), Some(5_000));
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    assert_eq!(
+        info.capitalization,
+        (0..20u64).map(|n| 1_000 + n).sum::<u64>(),
+        "and it commits exactly what it held"
+    );
+}

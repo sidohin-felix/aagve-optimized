@@ -1,0 +1,177 @@
+From 95bbcf2c757199458853e1e53ca118f364ffe5ae Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 10:58:03 +0100
+Subject: [PATCH] Wait for the boundary cut, and refuse a label the store has
+ not been handed
+
+0043 was inert. Measured on a live node: ten consecutive settles, ten cuts of zero records, every one taken AFTER the settle it was meant for had already committed. settle_through checked for a held cut once and fell straight through to a fresh one, and the cut can only be taken when the write path sees a write ABOVE the slot -- the only moment the store provably holds exactly that slot state -- which lands a few seconds later.
+
+So the settle now waits for it, bounded by CUT_WAIT_MS=30s, and only when one is actually coming: expecting still naming this slot means the boundary has not been reached yet. Once the cut is taken expecting is cleared and the wait collapses to a single check, and on a path nobody announced (the exit snapshot, the settle_budget escape hatch) there is no cut coming and waiting would only delay shutdown. The settle it gates takes 110-155s, so a 4s wait costs nothing it does not save.
+
+The second fix is the direction flush_write cannot see. It compares the batch reach against the label, which catches contents that are too NEW. Contents that are too OLD are just as unbootable and were unchecked: a batch reaching below its label is legitimate when the slots in between wrote no accounts, and only the seam can tell that from writes that have not arrived. settle_through now refuses when no boundary cut was taken and last_slot is below the label.
+
+That check also needed last_slot read BEFORE the fetch_max that advances it -- one line earlier and it is trivially true, which is how it came to be missing.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 124 +++++++++++++++++++++++++++-------
+ 1 file changed, 101 insertions(+), 23 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 273b0a29b..b52fd1592 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -177,6 +177,16 @@ pub struct StateStoreSource {
+     report_every: u64,
+ }
+ 
++/// How long a settle waits for the cut taken at its slot's boundary.
++///
++/// Generous on purpose. The boundary fires within a second or two of the slot
++/// rooting, measured at ~4 s after the snapshot request on a catching-up node,
++/// while the settle it gates takes 110-155 s. So this costs nothing it does not
++/// save, and it is bounded so a boundary that never arrives -- a stalled
++/// replay, a slot that wrote no accounts -- degrades to the fresh-cut path
++/// rather than hanging the accounts background thread.
++const CUT_WAIT_MS: u64 = 30_000;
++
+ impl fmt::Debug for StateStoreSource {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("StateStoreSource")
+@@ -530,6 +540,53 @@ impl StateStoreSource {
+     /// caller the snapshot is safe to write, and a bank written for a slot the
+     /// store never reached is the same unbootable pair, approached from the
+     /// other side.
++    /// Take the cut made at `slot`'s boundary, waiting up to `wait_ms` for it.
++    ///
++    /// The wait is the whole point. A cut can only be taken once the write path
++    /// has seen a write for a slot ABOVE this one, because that is the only
++    /// moment the store is known to hold exactly this slot's state: every write
++    /// for it has arrived and none above it has been applied. That happens a
++    /// few seconds after the snapshot request is made, so a settle that checks
++    /// once and falls through to a fresh cut never uses the held one.
++    ///
++    /// Measured on a live node before this wait existed: ten consecutive
++    /// settles, ten cuts of **zero** records, every one taken after the settle
++    /// it was meant for had already committed. `0043` was inert.
++    ///
++    /// A cut tagged for another slot is handed back rather than dropped --
++    /// dropping it would leave its records clean and unwritten, losing exactly
++    /// what it was taken to protect -- and the loop keeps waiting, because the
++    /// one for this slot may still be coming.
++    fn take_cut_for(&self, slot: Slot, wait_ms: u64) -> Option<state_store::FlushBatch> {
++        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
++        loop {
++            // Scoped, so the lock is never held across the sleep below.
++            {
++                match self.held_cut.lock() {
++                    Ok(mut g) => match g.take() {
++                        Some((tag, cut)) if tag == slot => return Some(cut),
++                        Some((tag, stale)) => {
++                            if let Ok(guard) = self.store.read() {
++                                let back = guard.flush_discard(stale);
++                                log::warn!(
++                                    "state-store source: discarding the cut held for slot \
++                                     {tag}; a snapshot was asked for slot {slot} instead. \
++                                     {back} records go back on the dirty set"
++                                );
++                            }
++                        }
++                        None => {}
++                    },
++                    Err(_) => return None,
++                }
++            }
++            if std::time::Instant::now() >= deadline {
++                return None;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(50));
++        }
++    }
++
+     fn flush_through(&self, slot: Slot, cut: Option<state_store::FlushBatch>) -> bool {
+         let t = std::time::Instant::now();
+         let _settling = match self.settling.try_lock() {
+@@ -759,35 +816,56 @@ impl ShadowAccountSource for StateStoreSource {
+             );
+             return false;
+         }
++        // Read what the store has actually been handed BEFORE `last_slot` is
++        // advanced below. Advancing it first makes the check further down
++        // trivially true, which is how that check came to be missing.
++        let applied = self.last_slot.load(Ordering::Relaxed);
++
++        // Wait for this slot's boundary cut, but only when one is actually
++        // coming. `expecting` still naming this slot means the write path has
++        // not reached the boundary yet, so the cut is in flight and worth
++        // waiting for. Once the cut has been taken `expecting` is cleared, so
++        // the wait collapses to a single check. And on a path nobody announced
++        // -- the exit snapshot, or the `settle_budget` escape hatch -- there is
++        // no cut coming and waiting would just delay shutdown.
++        let wait_ms = if self.expecting.load(Ordering::Relaxed) == slot {
++            CUT_WAIT_MS
++        } else {
++            0
++        };
++        let held = self.take_cut_for(slot, wait_ms);
++
++        // A cut from this slot's boundary proves the contents are exactly this
++        // slot's state, so nothing more need be checked. Without one, the store
++        // must at least have been handed a write for this slot or beyond;
++        // otherwise a checkpoint labelled `slot` would claim state that has not
++        // arrived, and a bank at `slot` rejects that exactly as hard as one
++        // whose contents are too new.
++        //
++        // `flush_write` cannot catch this direction. It compares the batch's
++        // reach against the label, and a batch reaching BELOW the label is
++        // perfectly legitimate when the slots in between wrote no accounts.
++        // Only the seam can tell "those slots wrote nothing" from "those
++        // writes have not got here yet", because only the seam knows what it
++        // has been handed.
++        if held.is_none() && applied < slot {
++            log::warn!(
++                "state-store source: refusing to settle at slot {slot}; no cut was \
++                 taken at its boundary and the store has only been handed writes \
++                 through {applied}, so it cannot describe slot {slot}"
++            );
++            return false;
++        }
++
+         // `last_slot` moves with it, so the next write's slot comparison does
+         // not try to settle a slot that has already been settled. That would be
+         // harmless -- an empty dirty set returns early and leaves the
+         // checkpoint on disk alone -- but a counter that lies about what has
+-        // been written is how the last round of this took a day to find.
++        // been written is how the last round of this took a day to find. After
++        // the checks above, not before.
+         self.last_slot.fetch_max(slot, Ordering::Relaxed);
+         self.slot_writes.store(0, Ordering::Relaxed);
+-        // Take the cut made at this slot's boundary, if there is one. A cut
+-        // tagged with any other slot cannot be committed under this one, so
+-        // it is handed back rather than dropped -- dropping it would leave its
+-        // records clean and unwritten.
+-        let held = match self.held_cut.lock() {
+-            Ok(mut g) => match g.take() {
+-                Some((tag, held)) if tag == slot => Some(held),
+-                Some((tag, stale)) => {
+-                    if let Ok(guard) = self.store.read() {
+-                        let back = guard.flush_discard(stale);
+-                        log::warn!(
+-                            "state-store source: discarding the cut held for slot \
+-                             {tag}; a snapshot was asked for slot {slot} instead. \
+-                             {back} records go back on the dirty set"
+-                        );
+-                    }
+-                    None
+-                }
+-                None => None,
+-            },
+-            Err(_) => None,
+-        };
++
+         let committed = self.flush_through(slot, held);
+         // Both halves matter: a refusal commits nothing without losing track,
+         // and a lost track means the store is not a complete record even if
+-- 
+2.43.0
+
