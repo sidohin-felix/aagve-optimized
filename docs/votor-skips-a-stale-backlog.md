@@ -1,9 +1,9 @@
 # A follower cannot replay a backlog Alpenglow has already timed out
 
-**Status:** diagnosed, not fixed, and probably not ours to fix. The recovery
-used here was a re-bootstrap; a blockstore purge may be enough and is untested,
-see **The recovery**. This is recorded because the symptom looks exactly like
-two failures we *have* fixed, and the usual diagnosis sends you the wrong way.
+**Status:** diagnosed, and not ours to fix -- it is an Alpenglow protocol rule,
+not a defect in this fork or in Agave. The recovery is a re-bootstrap. This is
+recorded because the symptom looks exactly like two failures we *have* fixed,
+and the usual diagnosis sends you the wrong way.
 
 ## Why this one needs its own page
 
@@ -142,54 +142,58 @@ tip". A newer snapshot alone cannot fast-forward the bank: in authoritative
 mode the store *is* the state, so the bank and the checkpoint have to be the
 same slot, which means rebuilding the store from that same snapshot.
 
-**But try purging the blockstore above the root first.** This page originally
-said there was no cheaper path, and the numbers do not support that:
+**What decides it is whether votor dropped.** Two cases from the same day
+bracket it, and the distance is not the variable:
 
 | | gap at node start | outcome |
 | --- | --- | --- |
 | 2026-12-04 morning, after a bootstrap | ~19,750 slots | caught up, tip in 68 min |
 | 2026-12-04 afternoon, after a restart | ~21,000 slots | wedged, 0 slots in 35 min |
 
-Those are far too close together for the distance to be what decides it. A node
+Far too close together for "too far behind to catch up" to be the model. A node
 19,750 slots behind replayed its way to the tip at up to 18 slots/s the same
-day. So "too far behind to catch up" is the wrong model.
+day.
 
-What differed is the **blockstore**, not the gap:
+The rule, per the operator who knows this protocol: **if votor did not drop, a
+node replays its backlog and catches up. If votor dropped, it cannot.** That is
+a consequence of Alpenglow's rules about what a participant may replay and
+vote on once its deadlines have passed, not a defect in Agave and not something
+this fork can patch. There is no patch for it here and none should be written.
 
-- In the morning the blockstore was freshly fetched and empty above the root.
-  Repair requested root+1, got it, replay froze it, the root advanced, and the
-  loop turned. Every block arrived in order and was replayed on arrival.
-- In the afternoon the blockstore held 144,457 slots, 120,611 of them rooted,
-  and roughly 22,000 **unrooted blocks already sitting above the root** — put
-  there by the 32 minutes of shred ingestion while replay was dead. Repair
-  therefore never asks for them (it already has them) and votor skips them
-  (they are stale), so nothing drives replay forward at all.
+An earlier version of this page guessed the deciding factor was blockstore
+state -- that the ~22,000 unrooted blocks sitting above the root made repair
+skip them and votor ignore them -- and proposed
+`agave-ledger-tool purge <root+1> <max>` as a cheap recovery to try first. That
+guess is wrong and the purge is not worth attempting. It is recorded only so
+the same reasoning is not re-derived: the blockstore contents are a symptom of
+how long replay was dead, not the cause of the wedge.
 
-If that reading is right, `agave-ledger-tool purge <root+1> <max>` followed by a
-restart puts the node back in the morning's configuration for the cost of a
-purge rather than a two-hour re-bootstrap, and repair walks forward from the
-root as it did then.
-
-**This is a hypothesis, not a result.** It was not tested on 2026-12-04 —
-blockchain3's blockstore had already been wiped by the time the contradiction in
-the two numbers was noticed. Test it the next time this happens, before
-committing to the long path, and record what it does here.
+So the operational rule is the blunt one, and it is the right one: once sync is
+lost to anything that takes votor down with it, re-bootstrap. Do not try to
+repair. Ordinary restarts, where votor comes back with the node, are routine
+and cost minutes.
 
 ## Open problems
 
-**A dead replay should be fatal.** The highest-value fix available here is not
-in the index at all: a watchdog that exits when no bank has frozen for some
-minutes while shreds are still arriving. Restarting at a 2,000-slot gap is
-routine; at 22,000 it is a re-bootstrap. The whole cost of 2026-12-04 was the
-32 minutes between those two numbers.
+**A dead replay is invisible from outside.** For 32 minutes on 2026-12-04 the
+node ingested shreds, finalised blocks and answered RPC with replay stone dead,
+so every external check said healthy. The signal is unambiguous when you look
+at the right thing -- no `bank frozen` advancing, replay worker threads at
+exactly zero CPU -- and nothing was watching it.
+
+A watchdog that exits on that condition was proposed and **declined**: the
+cheap restart it would buy only helps when votor comes back with the node, and
+the case that actually cost the day is the one where votor dropped, where no
+restart helps at all. Recorded so the idea is not re-proposed as new.
 
 **`lose_track` is too quiet.** It logs an error and leaves the node up. In
 authoritative mode it has already decided the store cannot be trusted, which
 means replay cannot proceed, which means the process is finished — it should
 say so by exiting.
 
-**Whether a follower should skip stale slots at all** is an Alpenglow question
-rather than one about this fork. A voting validator must not vote on a slot
-whose deadline has passed; a non-voting follower replaying history has no such
-constraint, and `NonVoting` is already in the log on every one of these. That
-distinction may not exist in votor yet.
+**Whether a follower should skip stale slots at all** is answered, and the
+answer is that it is not our question. It is an Alpenglow protocol rule about
+what a participant may replay once its deadlines have passed. It may well be
+the wrong rule for a non-voting follower -- `NonVoting` is in the log on every
+one of these skips -- but arguing that is upstream work, not a patch in this
+series. **No patch for it should be written here.**
