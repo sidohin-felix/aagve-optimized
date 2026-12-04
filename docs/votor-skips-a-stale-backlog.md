@@ -173,6 +173,90 @@ lost to anything that takes votor down with it, re-bootstrap. Do not try to
 repair. Ordinary restarts, where votor comes back with the node, are routine
 and cost minutes.
 
+## What the code says, and what 2026-12-04 evening refuted
+
+The mechanism is in votor, and it is elementary. The timeout for a slot is
+armed **relative to now**, not derived from the slot number:
+
+```rust
+// votor/src/timer_manager.rs:90
+self.timers.write().set_timeouts(slot, Instant::now(), ...)
+
+// votor/src/common.rs
+pub(crate) const DELTA_TIMEOUT: Duration = Duration::from_millis(400);
+```
+
+So votor gives the next slot a ~400 ms wall-clock budget from the moment its
+parent is ready, and that budget is identical whether the block is arriving
+live over the network or being replayed out of the blockstore. It is a race:
+either replay freezes the bank first, or the timer fires.
+
+The afternoon's timing fits exactly -- parent ready at `17:33:08.491`,
+`TimeoutCrashedLeader` at `17:33:09.091`, 600 ms, one scaled `DELTA_TIMEOUT`.
+
+### Two things this refutes, both of which were written on this page
+
+**The gap is not the variable.** On the evening of 2026-12-04, blockchain3
+replayed forward through a **47,000-slot** backlog whose deadlines were hours
+expired, at 6.76 slots/s and rising. The afternoon wedge was at 21,000. More
+than twice the distance, opposite outcome. Every "too far behind" reading,
+including the two earlier versions of this page, is wrong.
+
+**A skip vote is survivable.** That same evening run logged **3,820
+`Voting skip` lines while replaying forward perfectly** -- slots in the tip
+region it could not yet reach. So the skip is not what stops replay, and the
+afternoon analysis that treated it as the killer was reading a symptom.
+
+### What is left standing, unconfirmed
+
+Cache temperature. A slot's replay has to fit in ~400 ms; a cold slot does
+thousands of **random** reads at ~1.2K IOPS, which is seconds. A warm one is
+55-150 ms.
+
+| | cache | per-slot | vs 400 ms |
+| --- | --- | --- | --- |
+| after a bootstrap (morning, evening) | hot -- hundreds of GB just written through ARC | 55-150 ms | wins |
+| after a restart (afternoon) | cold -- empty ARC, empty RAM tier | seconds | loses |
+
+Losing is self-reinforcing: the slot is skipped, the bank is handed back, the
+root never advances, so the cache never warms. One slot above the root is
+enough, which is exactly the "not far behind, but something was already
+discarded" shape.
+
+It also makes the ZFS cache tuning **correctness-relevant** rather than merely
+fast: `primarycache=all` against `metadata` measured 1.465 against 0.248
+slots/s, which is 680 ms against 4 seconds per slot -- opposite sides of the
+budget.
+
+**This is one confirming case and a consistent story, not a proof.** What is
+still missing is the line that refused to feed the afternoon's bank. The
+`got stale, returning scheduler` that run showed (and the evening run does not)
+appears sixteen seconds after the bank was built, so it reads as the scheduler
+pool reclaiming an idle bank -- a symptom of replay never starting rather than
+its cause.
+
+Reproducing it is now cheap and should be done before anything is patched:
+restart a node with a cold cache and a backlog.
+
+### Candidate fixes, decided on neither
+
+**A startup warm pass**, in our own code, no consensus surface: read the
+recently-written region of `mdbx.dat` sequentially when the store opens.
+Sequential NVMe is three orders of magnitude faster than the random demand
+reads replay would make, so a minute of warming buys the race. Pairs with
+parallel prefetch of a slot's account keys during replay, which the seam
+already does at settle time (`prefetch 359687 keys, 8/8 readers ok`).
+
+**Gating votor's crashed-leader timeout** on whether the block is already
+complete locally -- the timer is meant to catch a leader that failed to
+deliver, and a block sitting in the blockstore means it did not fail. Narrower
+than disabling the timers, which would break skip handling for genuinely
+missing blocks and strand the node forever.
+
+**Held back deliberately.** The evening's 3,820 survivable skips undercut the
+reasoning for the votor change, and writing it an hour earlier would have
+fixed something that is not broken.
+
 ## Open problems
 
 **A dead replay is invisible from outside.** For 32 minutes on 2026-12-04 the
