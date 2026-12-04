@@ -257,8 +257,8 @@ pub struct FlushBatch {
     /// fails. Kept separate from `batch` because a slot whose record has gone
     /// is dropped from `batch` but still has to be restorable.
     dirty: Vec<u64>,
-    /// `(key, arena slot)`, sorted by key.
-    batch: Vec<(Pubkey, u64)>,
+    /// What to write, sorted by key.
+    batch: Vec<BatchEntry>,
     /// The highest `AccountRecord::slot` in the batch, or `None` when it is
     /// empty.
     ///
@@ -272,6 +272,35 @@ pub struct FlushBatch {
     reaches: Option<u64>,
 }
 
+/// One record a flush will write, copied as of [`StateStore::flush_prepare`].
+///
+/// The copy is what lets a cut be *held*. A cut taken and written in one go
+/// can safely point at arena slots: `put` inserts a new value at a fresh slot
+/// and only `retire`s the old one, and `reclaim` takes `&mut self`, so nothing
+/// can free a pinned slot while the write phase holds `&self`. A cut that is
+/// held across an unbounded window has no such guarantee -- `flush_install`
+/// reclaims, the eviction after it reclaims, and the `settle_budget` escape
+/// hatch can reach both straight from the write path while a cut is waiting
+/// for its snapshot request. The held cut's records would be freed underneath
+/// it and silently dropped from the batch.
+///
+/// Copying is cheap because `data` is an `Arc`: about 112 bytes per record,
+/// ~35 MB for the ~315,000-record cut a 3,000-root cadence produces, against
+/// the ~0.8 GB the data would cost if it were copied too. What it does retain
+/// is the data buffer of any record rewritten before the cut is written, which
+/// would otherwise be freed when `put` displaced it. That retention is the
+/// cost of holding a consistent image of an earlier slot, which is the whole
+/// point.
+#[derive(Clone, Debug)]
+pub struct BatchEntry {
+    pub key: Pubkey,
+    /// Where the record lived when the cut was taken. Needed after the write,
+    /// not during it: a closed account's index entry becomes a negative-cache
+    /// entry pointing at this slot.
+    pub arena_slot: u64,
+    pub record: AccountRecord,
+}
+
 impl FlushBatch {
     /// Records this batch will write.
     pub fn len(&self) -> usize {
@@ -282,6 +311,12 @@ impl FlushBatch {
     /// phase entirely. Writing it anyway is also correct and does nothing.
     pub fn is_empty(&self) -> bool {
         self.dirty.is_empty()
+    }
+
+    /// Where this cut ends, for a caller holding it until a bank snapshot is
+    /// written for that slot.
+    pub fn cut_at(&self) -> Option<u64> {
+        self.reaches
     }
 
     /// The newest slot this batch would commit, or `None` when it is empty.
@@ -1023,21 +1058,40 @@ impl StateStore {
         let dirty = self.index.take_dirty();
         // Collect and sort by key for page locality.
         let mut reaches: Option<u64> = None;
-        let mut batch: Vec<(Pubkey, u64)> = dirty
+        let mut batch: Vec<BatchEntry> = dirty
             .iter()
             .filter_map(|s| {
                 let slot32 = u32::try_from(*s).ok()?;
                 let rec = self.records.get(slot32)?;
                 reaches = Some(reaches.map_or(rec.slot, |r: u64| r.max(rec.slot)));
-                Some((rec.key, *s))
+                Some(BatchEntry {
+                    key: rec.key,
+                    arena_slot: *s,
+                    record: rec.clone(),
+                })
             })
             .collect();
-        batch.sort_unstable_by_key(|(key, _)| *key);
+        batch.sort_unstable_by_key(|e| e.key);
         FlushBatch {
             dirty,
             batch,
             reaches,
         }
+    }
+
+    /// Give a prepared cut back without writing it.
+    ///
+    /// Restores the dirty marks `flush_prepare` cleared, so the next settle
+    /// picks the records up again. A caller that holds a cut waiting for a
+    /// bank snapshot needs this for the case where the snapshot never comes:
+    /// dropping the `FlushBatch` on its own would leave every record in it
+    /// clean and unwritten, which is a silent loss of exactly the writes the
+    /// cut was taken to protect.
+    ///
+    /// Returns how many marks were restored. An entry evicted in the meantime
+    /// is skipped, as in [`ColoredIndex::restore_dirty`].
+    pub fn flush_discard(&self, prepared: FlushBatch) -> usize {
+        self.index.restore_dirty(&prepared.dirty)
     }
 
     /// Write a prepared batch and commit it, without needing the store
@@ -1245,7 +1299,7 @@ impl StateStore {
     /// prefetch is an optimisation and is never load-bearing for correctness.
     fn warm_ahead(
         &self,
-        batch: &[(Pubkey, u64)],
+        batch: &[BatchEntry],
         cursor: &AtomicUsize,
         stop: &AtomicBool,
         t: usize,
@@ -1280,7 +1334,7 @@ impl StateStore {
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
-            let _ = txn.get::<Vec<u8>>(&accounts, &batch[i].0);
+            let _ = txn.get::<Vec<u8>>(&accounts, &batch[i].key);
             keys += 1;
             i += threads;
         }
@@ -1292,7 +1346,7 @@ impl StateStore {
         }
     }
 
-    fn write_batch(&self, batch: &[(Pubkey, u64)], slot: u64) -> Result<BatchOutcome, StoreError> {
+    fn write_batch(&self, batch: &[BatchEntry], slot: u64) -> Result<BatchOutcome, StoreError> {
         // Decile timing, because the question about the prefetch is a question
         // about *shape*. See `FlushTiming`.
         let t_batch = std::time::Instant::now();
@@ -1356,7 +1410,7 @@ impl StateStore {
                 Vec::new()
             };
 
-        for (n, (key, arena_slot)) in batch.iter().enumerate() {
+        for (n, entry) in batch.iter().enumerate() {
             cursor.store(n, Ordering::Relaxed);
                 // At the top, so the `continue`s below cannot skip a boundary.
                 while next_k <= 10 && n >= n_total * next_k / 10 {
@@ -1364,12 +1418,9 @@ impl StateStore {
                     mark_records[next_k - 1] = u32::try_from(n).unwrap_or(u32::MAX);
                     next_k += 1;
                 }
-                let Some(rec) = u32::try_from(*arena_slot)
-                    .ok()
-                    .and_then(|s| self.records.get(s))
-                else {
-                    continue;
-                };
+                // The copy taken when the cut was made, not whatever the
+                // arena holds now. See `BatchEntry`.
+                let (key, rec) = (&entry.key, &entry.record);
                 // The previous state, from the cheapest source that knows it.
                 //
                 // `put` carries the disk value forward when it displaced it, so
@@ -1443,7 +1494,7 @@ impl StateStore {
                     {
                         let _ = txn.del(&owner_index, Self::owner_key(&rec.owner, key), None)?;
                     }
-                    closed.push((*key, *arena_slot));
+                    closed.push((*key, entry.arena_slot));
                     continue;
                 }
                 codec::encode(rec, &mut buf);

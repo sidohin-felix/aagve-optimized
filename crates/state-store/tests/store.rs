@@ -2474,3 +2474,89 @@ fn a_settle_labelled_with_an_older_slot_is_refused_not_committed() {
         "all forty land once the label matches the content"
     );
 }
+
+#[test]
+fn a_held_cut_survives_a_reclaim_that_frees_its_arena_slots() {
+    // The property that makes a cut holdable. A cut taken and written in one
+    // go can point at arena slots, because `reclaim` needs `&mut self` and so
+    // cannot run while the write phase holds `&self`. A cut held until a bank
+    // snapshot is written for its slot has no such protection: the
+    // `settle_budget` escape hatch reaches `flush_through` straight from the
+    // write path, and `flush_install` plus the eviction after it both reclaim.
+    //
+    // So the cut owns copies. Here the records are rewritten and a full
+    // flush/install cycle -- which reclaims -- runs underneath the held cut
+    // before it is finally written.
+    let dir = TempStore::new("held-cut-reclaim");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    for n in 0..30u64 {
+        let mut r = record(n, 1_000 + n);
+        r.slot = 10;
+        store.put(r).expect("put at slot 10");
+    }
+
+    // The cut for slot 10, taken at the boundary and held.
+    let held = store.flush_prepare();
+    assert_eq!(held.cut_at(), Some(10), "the cut ends at slot 10");
+    assert_eq!(held.len(), 30);
+
+    // Replay carries on, rewriting every one of those accounts, and a settle
+    // for the newer slot lands in between -- installing, reclaiming, and
+    // freeing the arena slots the held cut was taken from.
+    for n in 0..30u64 {
+        let mut r = record(n, 7_000 + n);
+        r.slot = 20;
+        store.put(r).expect("put at slot 20");
+    }
+    let interposed = store.flush_prepare();
+    let commit = store
+        .flush_write(&interposed, 20)
+        .expect("the interposed settle commits");
+    store.flush_install(commit);
+    let _ = store.maintain();
+
+    // Now write the held cut. It must still describe slot 10.
+    let commit = store
+        .flush_write(&held, 10)
+        .expect("a held cut must still be writable");
+    store.flush_install(commit);
+
+    let only_slot_10: u64 = (0..30u64).map(|n| 1_000 + n).sum();
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    assert_eq!(
+        info.capitalization, only_slot_10,
+        "the held cut wrote values that had been freed from the arena"
+    );
+    assert_eq!(info.live_accounts, 30);
+}
+
+#[test]
+fn discarding_a_cut_gives_its_writes_back() {
+    // If the snapshot a cut is waiting for never arrives, the cut has to be
+    // handed back. Dropping the FlushBatch alone would leave every record in
+    // it clean and unwritten -- a silent loss of exactly the writes the cut
+    // was taken to protect, because `flush_prepare` already cleared the marks.
+    let dir = TempStore::new("discard-cut");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    for n in 0..25u64 {
+        let mut r = record(n, 2_000 + n);
+        r.slot = 10;
+        store.put(r).expect("put");
+    }
+    let cut = store.flush_prepare();
+    assert_eq!(store.dirty_len(), 0, "preparing clears the marks");
+
+    assert_eq!(store.flush_discard(cut), 25, "every mark comes back");
+    assert_eq!(store.dirty_len(), 25);
+
+    // And the next settle writes them, so nothing was lost.
+    let report = store.flush(10).expect("flush");
+    assert_eq!(report.written, 25);
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    assert_eq!(
+        info.capitalization,
+        (0..25u64).map(|n| 2_000 + n).sum::<u64>()
+    );
+}
