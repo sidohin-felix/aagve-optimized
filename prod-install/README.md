@@ -24,8 +24,8 @@ about two hours and want someone watching, and they are `dist/DEPLOY.md`.
 | `sysctl` | rmem/wmem, `max_map_count`, `nr_open` | Agave refuses to start without the first two |
 | `limits` | `/etc/security/limits.d` | for the tools you run by hand |
 | `user` | the service account | a unit naming an absent user fails without saying so |
-| `dirs` | the tree under `$SOL_ROOT` | before the datasets mount over them |
-| `zfs` | datasets, `recordsize`, `primarycache` | **before bootstrapping**, see below |
+| `zfs` | datasets, `recordsize`, `primarycache` | **before bootstrapping**, see below — and before `dirs` |
+| `dirs` | the tree under `$SOL_ROOT` | after the datasets exist, or the mount hides them |
 | `arc` | `zfs_arc_max` | the largest single tuning lever |
 | `binaries` | presence and version | catches a half-copied bundle |
 | `config` | `config.json`, `state-store.env` | written at seam state 0 |

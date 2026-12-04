@@ -22,7 +22,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/defaults.env"
 
 CHECK_ONLY=0
-PHASES="preflight sysctl limits user dirs zfs arc binaries config systemd verify"
+PHASES="preflight sysctl limits user zfs dirs arc binaries config systemd verify"
 ARGS=()
 for a in "$@"; do
   case "$a" in
@@ -169,6 +169,10 @@ NOTE
 
 # ---------------------------------------------------------------------------
 say_phase_dirs() {
+  # AFTER zfs, not before. The datasets mount at $SOL_ROOT and under it, so
+  # directories created first end up on the PARENT dataset and are then hidden
+  # the moment ZFS mounts over them -- present on disk, invisible to everything,
+  # and silently consuming the parent. Found on the second host this installed.
   say "directories"
   for d in bin lib log accounts snapshots snapshots/remote evidence; do
     if [ -d "$SOL_ROOT/$d" ]; then skip "$SOL_ROOT/$d"; else run mkdir -p "$SOL_ROOT/$d"; did "$SOL_ROOT/$d"; fi
@@ -525,6 +529,6 @@ EOF
   fi
 }
 
-for p in preflight sysctl limits user dirs zfs arc binaries config systemd verify; do
+for p in preflight sysctl limits user zfs dirs arc binaries config systemd verify; do
   has "$p" && "say_phase_$p"
 done
