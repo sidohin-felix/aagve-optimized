@@ -83,15 +83,51 @@ def sh(cmd, timeout=25):
         return ""
 
 
-def run_slice():
-    """Line number where the current run's log starts.
+# How much of the tail of the log to read. Everything below reads at most
+# this much, and nothing scans from the top.
+#
+# It used to find the current run by line number -- `grep -n 'Starting
+# validator with'` over the WHOLE file, then `sed -n 'N,$p'` over the whole
+# file again. That works on a small log and fails silently on a large one: at
+# 8.7 GB both commands blew the 25 s timeout in `sh()`, which returns "" rather
+# than raising, so EVERY log-derived field went quietly empty -- slot, gap,
+# closing rate, settle timings, and the `lost` and `mismatch` counters that
+# decide whether the message says ✅ or ⛔. The bot reported a healthy node
+# because it could not read the log fast enough to find out otherwise.
+#
+# 400 MB of an append-only log is tens of minutes of a replaying node at
+# mainnet verbosity, and reads in a couple of seconds.
+WINDOW = int(os.environ.get("LOG_WINDOW_BYTES", str(400 * 2**20)))
 
-    Agave appends to one log across restarts, so counting over the whole file
-    only ever rises -- that is how nine restarts once read as one run making
-    progress for three hours.
+
+def run_start_ts():
+    """ISO timestamp of the current run's start, or "" if it began before the
+    window.
+
+    Agave appends to one log across restarts, so a count over everything only
+    ever rises -- that is how nine restarts once read as one run making
+    progress for three hours. Bounding by the run's own timestamp keeps that
+    guard without scanning the file.
+
+    "" means no restart inside the window, so the whole window belongs to the
+    current run and no filter is needed.
     """
-    n = sh(f"grep -n 'Starting validator with' {LOG} 2>/dev/null | tail -1 | cut -d: -f1")
-    return n if n.isdigit() else "1"
+    line = sh(
+        f"tail -c {WINDOW} {LOG} 2>/dev/null"
+        " | grep -a 'Starting validator with' | tail -1"
+    )
+    m = re.match(r"\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line or "")
+    return m.group(1) if m else ""
+
+
+def run_cmd():
+    """Shell pipeline yielding only the current run's lines, from the tail."""
+    ts = run_start_ts()
+    base = f"tail -c {WINDOW} {LOG} 2>/dev/null"
+    if not ts:
+        return base
+    # String compare on ISO timestamps is chronological. substr skips the "[".
+    return base + f" | awk -v t='{ts}' 'substr($0,2,19) >= t'"
 
 
 def cluster_slot():
@@ -157,6 +193,14 @@ class Reporter:
         # is exactly what made the failure invisible.
         self.frozen_val = None
         self.frozen_at = None
+        # Replay rate, which is NOT the gap-closing rate: the cluster advances
+        # at ~2.5 slots/s, so a node replaying at 7 closes at 4.5. Reporting
+        # only the closing rate hides how fast replay itself is going, and
+        # since 2026-12-04 that number is the one that matters -- a slot has to
+        # replay inside votor's ~400 ms budget or it gets skipped, so slots/s
+        # is a direct read on whether the node is winning that race.
+        self.rate_slot = None
+        self.rate_t = None
 
     def collect(self):
         m = {}
@@ -176,8 +220,7 @@ class Reporter:
         if m["fetching"]:
             m["dl"] = sh(f"ls -l {ARCHIVES} 2>/dev/null | awk '/tmp-/{{print $5}}'")
 
-        s = run_slice()
-        run = f"sed -n '{s},$p' {LOG} 2>/dev/null"
+        run = run_cmd()
         m["frozen"] = sh(f"{run} | grep -oE 'bank frozen: [0-9]+' | tail -1 | awk '{{print $3}}'")
         m["replaystage"] = sh(f"{run} | grep -c 'ReplayStage has started'") == "1"
         m["settles"] = sh(f"{run} | grep -c 'settled through slot'") or "0"
@@ -235,6 +278,19 @@ class Reporter:
         # bootstrap is running: during a bootstrap there is legitimately no
         # bank being frozen at all, and flagging that would cry wolf for an
         # hour and a half on every re-bootstrap.
+        # Replay rate from how far `bank frozen` moved, over real elapsed
+        # time rather than an assumed interval.
+        m["rate"] = None
+        if m["frozen"].isdigit():
+            nowr = time.time()
+            cur = int(m["frozen"])
+            if self.rate_slot is not None and self.rate_t and nowr > self.rate_t:
+                if cur >= self.rate_slot:
+                    m["rate"] = (cur - self.rate_slot) / (nowr - self.rate_t)
+            self.rate_slot, self.rate_t = cur, nowr
+        else:
+            self.rate_slot = self.rate_t = None
+
         m["stall"] = None
         if m["active"] == "active" and m["replaystage"] and not m["bootstrapping"]:
             now = time.time()
@@ -280,6 +336,8 @@ class Reporter:
 
         if m.get("gap") is not None:
             line = f"\U0001f4cd slot {m['frozen']}  cluster {m['cluster']}  <b>gap {m['gap']:,}</b>"
+            if m.get("rate") is not None:
+                line += f"  <b>{m['rate']:.1f} slot/s</b>"
             if m.get("closing") is not None:
                 d = m["closing"]
                 arrow = "↘️ closing" if d > 0.3 else ("↗️ losing" if d < -0.3 else "➡️ flat")
