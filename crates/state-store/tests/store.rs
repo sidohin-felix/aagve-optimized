@@ -2210,3 +2210,189 @@ fn a_carried_pre_image_gives_the_same_hash_as_reading_it_back() {
         assert_eq!(s.get_uncached(&key(n)).unwrap().unwrap().lamports, 7_777);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The settle runs for minutes while replay keeps writing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_write_during_a_flush_is_not_committed_under_that_flush_s_checkpoint() {
+    // `flush_write` holds only a read guard and ran for 217 s on the node,
+    // while replay kept writing. The batch holds arena *slots* rather than
+    // values, so whether this is sound rests entirely on a retired slot
+    // staying readable: `put` inserts the new value at a fresh slot and only
+    // `retire`s the old one, and `reclaim` takes `&mut self` so it cannot run
+    // while the write phase holds `&self`.
+    //
+    // That invariant spans three files and is load-bearing for the store's
+    // bootability -- a settle that committed a later value under this
+    // checkpoint would leave an authoritative store that cannot be booted at
+    // all. It was briefly believed to be broken, which is why these tests
+    // exist; they passed unmodified, which is what disproved it. See
+    // `docs/the-store-will-not-boot-and-four-explanations-were-wrong.md`.
+    let dir = TempStore::new("midflush-write");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    // V0, settled, so the pre-images below come from a real disk value.
+    for n in 0..50u64 {
+        store.put(record(n, 1_000 + n)).expect("put");
+    }
+    store.flush(10).expect("flush");
+
+    // V2: what slot 20 is being settled for.
+    for n in 0..50u64 {
+        store.put(record(n, 2_000 + n)).expect("put");
+    }
+
+    // The settle starts. This is where the batch is taken, and where
+    // `take_dirty` clears every dirty mark -- so from here every one of these
+    // records looks clean to `put`.
+    let prepared = store.flush_prepare();
+    assert_eq!(prepared.len(), 50, "all fifty are in this batch");
+
+    // V3 lands while the write phase is still running. In production this is
+    // replay on another thread under the same read guard; doing it on one
+    // thread makes the same interleaving deterministic rather than hoping a
+    // sleep lands in the window.
+    for n in 0..50u64 {
+        store.put(record(n, 3_000 + n)).expect("put during the flush");
+    }
+
+    let commit = store.flush_write(&prepared, 20).expect("write");
+    store.flush_install(commit);
+
+    // What slot 20 committed must be V2. Scanned from MDBX, not read through
+    // the RAM tier, which still holds V3 and would answer for it.
+    let info = store
+        .scan_for_bootstrap(&[])
+        .expect("scan what is on disk");
+    let expected: u64 = (0..50u64).map(|n| 2_000 + n).sum();
+    assert_eq!(
+        info.capitalization, expected,
+        "the store committed values from after its own checkpoint -- the \
+         capitalization mismatch that makes it unbootable"
+    );
+    assert_eq!(info.live_accounts, 50);
+
+    // And the hash has to describe those same records. This is the half that
+    // never announces itself: a mid-flush `put` saw a clean entry, took the
+    // uncommitted value as its pre-image, and the lattice delta was computed
+    // from the wrong baseline. Nothing logs it and no bank hash mismatches.
+    let scanned = store.recompute_lt_hash().expect("rescan");
+    assert_eq!(
+        *store.lt_hash(),
+        scanned,
+        "the committed hash does not describe the committed records"
+    );
+    assert_eq!(
+        store.checkpoint().unwrap().map(|c| c.slot),
+        Some(20),
+        "and it is still slot 20 that was claimed"
+    );
+}
+
+#[test]
+fn a_write_during_a_flush_is_settled_by_the_next_flush_not_lost() {
+    // The other half: pinning the old value must not drop the new one. The
+    // mid-flush write re-marks the entry dirty, so the following settle owes
+    // it to disk.
+    let dir = TempStore::new("midflush-next");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    for n in 0..50u64 {
+        store.put(record(n, 1_000 + n)).expect("put");
+    }
+    store.flush(10).expect("flush");
+    for n in 0..50u64 {
+        store.put(record(n, 2_000 + n)).expect("put");
+    }
+    let prepared = store.flush_prepare();
+    for n in 0..50u64 {
+        store.put(record(n, 3_000 + n)).expect("put during the flush");
+    }
+    let commit = store.flush_write(&prepared, 20).expect("write");
+    store.flush_install(commit);
+
+    assert_eq!(
+        store.dirty_len(),
+        50,
+        "the writes that landed during the flush are still owed to disk"
+    );
+
+    store.flush(30).expect("the next settle");
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    let expected: u64 = (0..50u64).map(|n| 3_000 + n).sum();
+    assert_eq!(
+        info.capitalization, expected,
+        "the next settle has to land the writes the previous one held back"
+    );
+    let scanned = store.recompute_lt_hash().expect("rescan");
+    assert_eq!(
+        *store.lt_hash(),
+        scanned,
+        "and the hash still has to describe what is stored"
+    );
+}
+
+#[test]
+fn a_mid_flush_close_and_recreate_still_commits_the_batch_s_value() {
+    // The awkward corners of the same race, because the write path treats
+    // zero-lamport records as deletions and takes a different branch for
+    // them: closing during a flush, and creating during a flush.
+    let dir = TempStore::new("midflush-close");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    for n in 0..30u64 {
+        store.put(record(n, 1_000 + n)).expect("put");
+    }
+    store.flush(10).expect("flush");
+
+    // 0..10 are being closed by this settle; 10..20 updated; 20..30 untouched.
+    for n in 0..10u64 {
+        store.put(record(n, 0)).expect("close");
+    }
+    for n in 10..20u64 {
+        store.put(record(n, 2_000 + n)).expect("update");
+    }
+    let prepared = store.flush_prepare();
+    assert_eq!(prepared.len(), 20);
+
+    // Mid-flush: the closed ones come back to life, the updated ones move
+    // again.
+    for n in 0..10u64 {
+        store.put(record(n, 9_000 + n)).expect("recreate during the flush");
+    }
+    for n in 10..20u64 {
+        store.put(record(n, 3_000 + n)).expect("update during the flush");
+    }
+
+    let commit = store.flush_write(&prepared, 20).expect("write");
+    store.flush_install(commit);
+
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    // 0..10 closed, 10..20 at V2, 20..30 still at V0.
+    let expected: u64 = (10..20u64).map(|n| 2_000 + n).sum::<u64>()
+        + (20..30u64).map(|n| 1_000 + n).sum::<u64>();
+    assert_eq!(
+        info.capitalization, expected,
+        "the batch's values, including the deletions it was taken for"
+    );
+    assert_eq!(info.live_accounts, 20, "the ten closed accounts are gone");
+    let scanned = store.recompute_lt_hash().expect("rescan");
+    assert_eq!(
+        *store.lt_hash(),
+        scanned,
+        "deletion is where the subtractive hash is easiest to get wrong"
+    );
+
+    // And the recreations are still owed, then land.
+    store.flush(30).expect("the next settle");
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    let expected: u64 = (0..10u64).map(|n| 9_000 + n).sum::<u64>()
+        + (10..20u64).map(|n| 3_000 + n).sum::<u64>()
+        + (20..30u64).map(|n| 1_000 + n).sum::<u64>();
+    assert_eq!(info.capitalization, expected);
+    assert_eq!(info.live_accounts, 30, "all ten came back");
+    let scanned = store.recompute_lt_hash().expect("rescan");
+    assert_eq!(*store.lt_hash(), scanned);
+}
