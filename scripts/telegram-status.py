@@ -45,6 +45,7 @@ Config, from the environment or an env file systemd passes in:
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -218,7 +219,7 @@ class Reporter:
         L = []
         bad = m["lost"] != "0" or m["mismatch"] != "0"
         mark = "⛔" if bad else ("✅" if m["active"] == "active" else "⚠️")
-        L.append(f"{mark} solana  <b>{m['active']}</b>" + (f"  up {m['uptime']}" if m["uptime"] else ""))
+        L.append(f"{mark} <b>{node_label()}</b>  <b>{m['active']}</b>" + (f"  up {m['uptime']}" if m["uptime"] else ""))
 
         if m["fetching"]:
             try:
@@ -275,6 +276,50 @@ class Reporter:
         L.append(f"\U0001f4bd {m['disk']}")
         L.append(f"<i>{time.strftime('%H:%M:%S', time.gmtime())} UTC</i>")
         return "\n".join(L)
+
+
+def node_label():
+    """Which node a message is about.
+
+    Two nodes can share one bot token. Telegram serialises only `getUpdates`
+    and webhooks, and this script calls `getUpdates` solely to discover a chat
+    id when TELEGRAM_CHAT_ID is unset -- so several senders on one token are
+    fine, and pinning TELEGRAM_CHAT_ID avoids that call entirely.
+
+    What is not fine is two nodes posting identical-looking reports. Before
+    this existed the messages were anonymous, so with a second node there was
+    no way to tell which one was behind. Every message now leads with
+    NODE_LABEL, or the hostname when it is unset.
+    """
+    return os.environ.get("NODE_LABEL") or socket.gethostname()
+
+
+def msg_id_path():
+    return os.environ.get("MSG_ID_FILE", "/var/lib/solana-telegram/msg_id")
+
+
+def cached_msg_id():
+    """The message this node has been editing, across restarts.
+
+    EDIT_IN_PLACE keeps one message per node updating rather than posting a new
+    one every tick, but the id lived only in memory: a restart orphaned the old
+    message and started another, so a chat accumulated a dead status block per
+    restart. With two nodes in one chat that gets confusing fast.
+    """
+    try:
+        with open(msg_id_path()) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def remember_msg_id(mid):
+    try:
+        os.makedirs(os.path.dirname(msg_id_path()), exist_ok=True)
+        with open(msg_id_path(), "w") as f:
+            f.write(str(mid))
+    except Exception as e:
+        print(f"could not cache message id: {e}", file=sys.stderr)
 
 
 def chat_id_path():
@@ -378,7 +423,7 @@ def main():
     chat = None if dry else resolve_chat_id(token)
 
     r = Reporter()
-    msg_id = None
+    msg_id = cached_msg_id() if edit else None
     # Two samples before the first send, so the rate has something to measure
     # against instead of reporting a meaningless 0.
     r.collect()
@@ -424,6 +469,7 @@ def main():
                                  {"chat_id": chat, "text": text, "parse_mode": "HTML",
                                   "disable_notification": "true"})
                         msg_id = res.get("result", {}).get("message_id")
+                        remember_msg_id(msg_id)
                         print(f"sent replacement message {msg_id}", file=sys.stderr)
             else:
                 res = tg(token, "sendMessage", {"chat_id": chat, "text": text,
@@ -431,6 +477,7 @@ def main():
                                                 "disable_notification": "true"})
                 if edit:
                     msg_id = res.get("result", {}).get("message_id")
+                    remember_msg_id(msg_id)
                     print(f"editing message {msg_id} from now on", file=sys.stderr)
         except Exception as e:
             print(f"send failed: {e}", file=sys.stderr)
