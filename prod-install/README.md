@@ -16,6 +16,69 @@ did or why it skipped, and re-running does only what is left.
 It deliberately does **not** bootstrap the store or start the node. Those take
 about two hours and want someone watching, and they are `dist/DEPLOY.md`.
 
+## Starting a node that has nothing
+
+`boot-follower.sh` is the unit's `ExecStart`. In the ordinary case it does what
+the unit did before -- hand straight over to `follower-up` -- and the only thing
+it adds is the one step `follower-up` refuses: fetching a snapshot archive when
+there is not one. That single gap is why a re-bootstrap was twenty manual steps
+out of `dist/DEPLOY.md` instead of `systemctl start solana`.
+
+Install it:
+
+```bash
+sudo install -m 755 boot-follower.sh /data/solana/bin/boot-follower
+```
+
+then point the unit at it, replacing
+`ExecStart=/data/solana/bin/follower-up /data/solana/config.json` with
+`ExecStart=/data/solana/bin/boot-follower /data/solana/config.json`, and
+`systemctl daemon-reload`.
+
+Three paths, decided from what is on disk rather than from a flag:
+
+| state | what it does |
+| --- | --- |
+| store has a checkpoint | hands over to `follower-up`. Fetches nothing. |
+| no checkpoint, archive present | hands over to `follower-up`, which bootstraps from it |
+| no checkpoint, no archive | fetches one, then hands over |
+
+`--check` reports which path it would take and changes nothing. Run that first
+on any box you are unsure about.
+
+**It is `ExecStart` and not `ExecStartPre`** because `ExecStartPre` is bound by
+`TimeoutStartSec`, which defaults to 90 seconds and would kill a three-hour
+fetch ninety seconds in.
+
+**It never fetches when the store has a checkpoint.** The trigger is a
+checkpoint read out of the store with `store-meta`, never "the directory looks
+empty", so a store with data is handed over untouched. That is the guard worth
+re-testing if the script is ever changed.
+
+**It counts its own attempts** in `<store>/boot-follower.state` and stops after
+three, because `Restart=on-failure` plus `0048` means a fetch that fails
+forever would otherwise re-download 134 GB on every restart. Clear the file to
+reset.
+
+**It strips every `AGAVE_STATE_STORE_*` variable before the fetch.** A hand-run
+fetch has none of them because they come from `EnvironmentFile=`; a fetch
+launched *from* the unit inherits them, which would create a store and write
+pre-bootstrap records into the one `follower-up` is about to load -- and those
+get hashed with the archive's, so the load fails its checksum.
+
+**The index-build guard reads the log, not `accounts/`.** Agave populates
+`accounts/` while unpacking a snapshot, which is an ordinary part of a fetch, so
+an `accounts/`-based test fires on every healthy run. The test is
+`generate_index|Building accounts index` in the validator log, which is what
+`fetch-stopper.sh` already used. Copying that script's shape rather than its
+intent re-broke this once during development.
+
+**A stranded `tmp-` archive does not count as a download in flight.** Agave
+abandons a partial download when it finds a nearer snapshot, and on 2026-12-04 a
+586 KB orphan sat in the archive directory with nothing holding it open. Size
+and name are both the wrong test; the test is whether any process holds the
+file open.
+
 ## Order, and why it is this order
 
 | phase | what | why it is here |

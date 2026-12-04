@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# Bring the node up from whatever state it is in, including nothing at all.
+#
+# This is the unit's ExecStart. It replaces
+#
+#   ExecStart=/data/solana/bin/follower-up /data/solana/config.json
+#
+# and in the ordinary case does exactly what that did: hand straight over to
+# `follower-up`, which extracts, bootstraps and execs the validator. The only
+# thing it adds is the one step `follower-up` refuses to do -- fetch a snapshot
+# archive when there is not one -- because that single gap is what turned a
+# re-bootstrap into twenty manual steps out of `dist/DEPLOY.md`.
+#
+# Three paths, decided from facts on disk rather than from a flag:
+#
+#   store has a checkpoint   -> exec follower-up. Unchanged behaviour.
+#   no checkpoint, archive   -> exec follower-up. It bootstraps from it.
+#   no checkpoint, no archive-> fetch one, then exec follower-up.
+#
+# It is ExecStart and not ExecStartPre on purpose: ExecStartPre is bound by
+# TimeoutStartSec, which defaults to 90 seconds and would kill a three-hour
+# fetch at the ninety-second mark.
+#
+# Safety, in order of how much each would cost if it were wrong:
+#
+#   1. It never fetches when the store has a checkpoint. The trigger is a
+#      checkpoint read out of the store, never "the directory looks empty".
+#      A store with data is handed to follower-up untouched.
+#   2. It never runs while a validator is running.
+#   3. It counts its own attempts in a state file and gives up, so a fetch that
+#      fails forever cannot re-download 134 GB on every restart. `Restart=on-
+#      failure` plus `0048` makes that a real risk rather than a theoretical
+#      one.
+#   4. It strips every AGAVE_STATE_STORE_* variable before the fetch. The unit
+#      sets them through EnvironmentFile, and a fetch that sees them creates a
+#      store and writes pre-bootstrap records into the one follower-up is about
+#      to load -- those get hashed with the archive's and the load fails its
+#      checksum.
+#
+# Run with --check to see which path it would take and change nothing.
+set -uo pipefail
+
+CONFIG=/data/solana/config.json
+CHECK=0
+for a in "$@"; do
+  case "$a" in
+    --check) CHECK=1 ;;
+    -*) echo "unknown flag: $a" >&2; exit 2 ;;
+    *) CONFIG=$a ;;
+  esac
+done
+
+BIN=${BIN:-/data/solana/bin}
+# How many fetch attempts before giving up and letting the unit stay failed.
+MAX_FETCH_ATTEMPTS=${MAX_FETCH_ATTEMPTS:-3}
+# Hard ceiling on one fetch, in seconds. A mainnet full archive is ~134 GB.
+FETCH_TIMEOUT=${FETCH_TIMEOUT:-14400}
+# How long after the full archive lands to keep waiting for the incremental.
+# It is worth waiting for: it carries the store tens of thousands of slots
+# closer to the tip, and `follower-up` pairs it on Agave's own rule.
+INCREMENTAL_GRACE=${INCREMENTAL_GRACE:-900}
+POLL=${POLL:-15}
+
+say() { echo "boot-follower [$1] ${*:2}"; }
+die() { say fatal "${*}"; exit 1; }
+
+test -s "$CONFIG" || die "no config at $CONFIG"
+command -v python3 >/dev/null || die "python3 is required to read $CONFIG"
+
+# Every path comes out of the config, so there is nothing to keep in step by
+# hand and nothing that silently points at the wrong host's layout.
+# Four lines, read with sed rather than `mapfile`: mapfile needs bash 4 and
+# the box this was developed on has 3.2, so using it would have meant the
+# decision logic could not be tested anywhere but production.
+CFG_OUT=$(python3 -I -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["shadow"]["store_path"])
+print(d["shadow"]["snapshot_archives_dir"])
+print(d["validator"]["accounts"])
+print(d["validator"]["snapshots"])
+print(d["validator"].get("log", ""))
+' "$CONFIG") || die "could not read $CONFIG"
+STORE=$(printf '%s\n' "$CFG_OUT" | sed -n 1p)
+ARCHIVES=$(printf '%s\n' "$CFG_OUT" | sed -n 2p)
+ACCOUNTS=$(printf '%s\n' "$CFG_OUT" | sed -n 3p)
+SNAPSHOTS=$(printf '%s\n' "$CFG_OUT" | sed -n 4p)
+VLOG=$(printf '%s\n' "$CFG_OUT" | sed -n 5p)
+[ -n "$STORE" ] && [ -n "$ARCHIVES" ] || die "config is missing shadow.store_path or shadow.snapshot_archives_dir"
+STATE=$STORE/boot-follower.state
+
+# --- the three facts the decision rests on --------------------------------
+
+# A checkpoint, read from the store itself. This is the guard that stops an
+# accidental re-bootstrap: no checkpoint means there is genuinely nothing to
+# lose, and anything else is handed over untouched.
+checkpoint() {
+  [ -x "$BIN/store-meta" ] || return 1
+  "$BIN/store-meta" --store "$STORE" 2>/dev/null \
+    | awk '/checkpoint_slot/{print $2; found=1} END{exit !found}'
+}
+
+# A COMPLETE full archive. `tmp-` prefixed files are downloads in flight and
+# are deliberately not counted.
+full_archive() {
+  ls -1 "$ARCHIVES" 2>/dev/null \
+    | grep -E '^snapshot-[0-9]+-[A-Za-z0-9]+\.tar\.zst$' | head -1
+}
+
+incremental_archive() {
+  ls -1 "$ARCHIVES" 2>/dev/null \
+    | grep -E '^incremental-snapshot-[0-9]+-[0-9]+-[A-Za-z0-9]+\.tar\.zst$' | head -1
+}
+
+# A download that is actually progressing, as opposed to one Agave abandoned
+# when it found a nearer snapshot. On 2026-12-04 a stranded 586 KB tmp- file
+# with no open handle sat in this directory and would have blocked the
+# "nothing in flight" test indefinitely, so size alone is not the test and
+# neither is the name: ask whether anything holds the file open.
+live_download() {
+  local f
+  for f in "$ARCHIVES"/tmp-*; do
+    [ -e "$f" ] || continue
+    if command -v lsof >/dev/null && [ "$(lsof -t "$f" 2>/dev/null | wc -l)" -gt 0 ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# --- decide ---------------------------------------------------------------
+
+CP=$(checkpoint) && HAVE_CP=1 || HAVE_CP=0
+FULL=$(full_archive)
+
+if [ "$HAVE_CP" = 1 ]; then
+  PATH_TAKEN="store has checkpoint $CP -- hand over to follower-up, fetch nothing"
+elif [ -n "$FULL" ]; then
+  PATH_TAKEN="no checkpoint but archive $FULL is present -- follower-up will bootstrap from it"
+else
+  PATH_TAKEN="no checkpoint and no archive -- fetch one, then bootstrap"
+fi
+
+if [ "$CHECK" = 1 ]; then
+  say check "config          $CONFIG"
+  say check "store           $STORE"
+  say check "archives        $ARCHIVES"
+  say check "checkpoint      ${CP:-none}"
+  say check "full archive    ${FULL:-none}"
+  say check "incremental     $(incremental_archive || echo none)"
+  say check "in flight       $(live_download && echo yes || echo no)"
+  say check "validator log   ${VLOG:-none}"
+  say check "attempts so far $(cat "$STATE" 2>/dev/null || echo 0)"
+  say check "WOULD: $PATH_TAKEN"
+  exit 0
+fi
+
+say decide "$PATH_TAKEN"
+
+# --- the fetch, only when there is nothing to lose ------------------------
+
+if [ "$HAVE_CP" = 0 ] && [ -z "$FULL" ]; then
+  pgrep -x agave-validator >/dev/null \
+    && die "a validator is already running; refusing to start a fetch beside it"
+
+  mkdir -p "$STORE"
+  N=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
+  echo "$N" > "$STATE"
+  [ "$N" -le "$MAX_FETCH_ATTEMPTS" ] || die \
+    "fetch attempt $N exceeds MAX_FETCH_ATTEMPTS=$MAX_FETCH_ATTEMPTS; not downloading again. Clear $STATE to reset."
+  say fetch "attempt $N of $MAX_FETCH_ATTEMPTS"
+
+  # Clear what an earlier bootstrap left and what must be rebuilt from the
+  # archive. A bank snapshot from a previous run sits ABOVE the archive's slot,
+  # and the final start has to rebuild the bank at the store's checkpoint or
+  # the two disagree and the node will not start.
+  rm -rf "${ACCOUNTS:?}"/* "${SNAPSHOTS:?}"/snapshots/* 2>/dev/null
+  rm -rf /data/solana/follower-up-extracted /data/solana/follower-up-extracted.incremental 2>/dev/null
+
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["validator"]["no_snapshot_fetch"] = False
+json.dump(d, open(p, "w"), indent=2)
+' "$CONFIG" || die "could not enable snapshot fetching in $CONFIG"
+  say fetch "no_snapshot_fetch=false"
+
+  ARGV=/tmp/argv-boot-fetch.txt
+  "$BIN/follower-args" "$CONFIG" > "$ARGV" || die "follower-args failed"
+  test -s "$ARGV" || die "follower-args produced nothing"
+
+  # Strip the seam. These come from the unit's EnvironmentFile, so they ARE set
+  # here, unlike in a hand-run fetch -- which is the whole reason this needs
+  # saying explicitly rather than relying on a shell having none of them.
+  say fetch "launching the validator with the seam stripped"
+  env -u AGAVE_STATE_STORE_PATH \
+      -u AGAVE_STATE_STORE_SERVE \
+      -u AGAVE_STATE_STORE_AUTHORITATIVE \
+      -u AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS \
+      -u AGAVE_STATE_STORE_ACTIVE_ACCOUNTS \
+      -u AGAVE_STATE_STORE_RECORD_CAPACITY \
+      -u AGAVE_STATE_STORE_REPORT_EVERY \
+      "$BIN/fetch-phase-run" "$ARGV" >/dev/null 2>&1 &
+  FETCH_PID=$!
+  # Our own child's pid, never `pgrep -f`: a -f pattern matches this script's
+  # own command line and has repeatedly been the bug rather than the fix.
+  say fetch "validator pid $FETCH_PID"
+
+  stop_fetch() {
+    say fetch "stopping: $1"
+    kill -TERM "$FETCH_PID" 2>/dev/null
+    for _ in $(seq 1 30); do kill -0 "$FETCH_PID" 2>/dev/null || break; sleep 1; done
+    kill -KILL "$FETCH_PID" 2>/dev/null
+    wait "$FETCH_PID" 2>/dev/null
+  }
+
+  t0=$(date +%s); full_at=0; done_reason=""
+  while :; do
+    now=$(date +%s)
+    kill -0 "$FETCH_PID" 2>/dev/null || { done_reason="the validator exited on its own"; break; }
+    [ $((now - t0)) -lt "$FETCH_TIMEOUT" ] || { stop_fetch "FETCH_TIMEOUT reached"; die "fetch did not finish within ${FETCH_TIMEOUT}s"; }
+
+    F=$(full_archive); I=$(incremental_archive)
+
+    # Both archives complete and nothing still downloading: the good exit.
+    if [ -n "$F" ] && [ -n "$I" ] && ! live_download; then
+      stop_fetch "full and incremental both complete"; done_reason="paired"; break
+    fi
+    # Past the point where the fetch phase is cheap. A 25 GB accounts index is
+    # the thing this whole fork exists to avoid building.
+    #
+    # The signal is the LOG, not whether accounts/ has anything in it. Agave
+    # populates accounts/ while it unpacks the snapshot, which is an ordinary
+    # part of a fetch -- an accounts/ test fires on every healthy run and kills
+    # it early. This is the test `fetch-stopper.sh` already used, and copying
+    # the shape rather than the intent is how it got re-broken here once.
+    if [ -n "$VLOG" ] && [ -f "$VLOG" ] \
+       && grep -aqE "generate_index|Building accounts index" "$VLOG" 2>/dev/null; then
+      stop_fetch "Agave began building its own accounts index"; done_reason="index-build"; break
+    fi
+    if [ -n "$F" ]; then
+      [ "$full_at" = 0 ] && { full_at=$now; say fetch "full archive complete: $F"; }
+      if [ $((now - full_at)) -ge "$INCREMENTAL_GRACE" ]; then
+        stop_fetch "no incremental ${INCREMENTAL_GRACE}s after the full archive"
+        done_reason="full-only"; break
+      fi
+    fi
+    sleep "$POLL"
+  done
+  say fetch "done: ${done_reason}"
+
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["validator"]["no_snapshot_fetch"] = True
+json.dump(d, open(p, "w"), indent=2)
+' "$CONFIG" || die "could not restore no_snapshot_fetch in $CONFIG"
+  say fetch "no_snapshot_fetch=true"
+
+  # The fetch phase builds a bank and may write a snapshot of it, at a slot
+  # above the archive's. follower-up must rebuild the bank from the archive so
+  # the bank and the store's checkpoint are the same slot.
+  rm -rf "${ACCOUNTS:?}"/* "${SNAPSHOTS:?}"/snapshots/* 2>/dev/null
+
+  F=$(full_archive)
+  [ -n "$F" ] || die "the fetch produced no full archive"
+  INC=$(incremental_archive)
+  if [ -n "$INC" ]; then
+    say fetch "archives: $F + $INC"
+  else
+    say fetch "archives: $F (no incremental -- the store will start further back)"
+  fi
+  rm -f "$STATE"
+fi
+
+# --- hand over ------------------------------------------------------------
+#
+# follower-up extracts, loads the store, verifies it against the checksum in
+# the archive's filename, and execs the validator. exec so that the validator
+# is the unit's main process and ExecStop reaches it: a graceful stop is what
+# writes the final fastboot bank snapshot, and without it the store ends up
+# ahead of every bank a restart could load.
+say boot "exec follower-up"
+exec "$BIN/follower-up" "$CONFIG"
