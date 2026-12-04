@@ -1,0 +1,305 @@
+From ed4a56df941205beb87efe6091715cf9b8e976a8 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 08:16:50 +0100
+Subject: [PATCH] Cut at the slot boundary, hold it until its bank snapshot is
+ asked for
+
+The label and the content are now made to agree at the only moment they
+already do.
+
+A settle labels its commit with the bank slot of whichever snapshot request
+asked for it, and commits whatever is dirty. Those are fixed minutes apart --
+the request when its bank roots, the cut when the settle runs -- and replay
+roots slots in between, so the cut reached past the label and the store held
+state from after the slot it claimed. A collapsed view keyed by pubkey cannot
+be rolled back to meet a bank, so that pair is unbootable: 196 GB on
+2026-12-04, reported as a bare 0.78 SOL capitalization mismatch.
+
+ShadowAccountSource::expect_snapshot_at names the slot in advance, default
+no-op. 0041's requester calls it through AccountsDb before asking Agave for
+the snapshot, which it can because we own that requester. The seam then cuts
+in the write path at that slot's boundary -- when the first write for the next
+slot arrives, every write for `previous` has come and none above it has been
+applied, which is the one moment the store's contents are exactly one slot's
+state. The cut is held, tagged with the slot it describes, and settle_through
+commits that cut rather than taking a fresh one.
+
+Ordering works out because 0041 asks before check_and_handle_new_root: the
+store still has writes only through R-1 when the expectation is set, rooting
+then flushes R, and R+1's first write fires the boundary with previous == R.
+
+A cut tagged for another slot is handed back, not dropped -- dropping it would
+leave its records clean and unwritten, losing exactly what it was taken to
+protect. Same on seal, so an exit settle taking a fresh cut still sees them.
+The exit path keeps the old behaviour of cutting at settle time, which is
+correct there because replay has stopped, and where it is not flush_write
+refuses.
+
+Needs shadow-run 3ba5d9b: a held cut owns its records. Waiting exposes it to
+every reclaim, and a freed arena slot gets reused by the next put, so pointing
+at the arena would commit whichever account landed there -- measured in that
+commit at 210,435 lamports written instead of 30,435.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ accounts-db/src/accounts_db.rs           |   9 ++
+ accounts-db/src/shadow_account_source.rs |  21 +++++
+ core/src/replay_stage.rs                 |  13 +++
+ state-store-source/src/lib.rs            | 108 +++++++++++++++++++++--
+ 4 files changed, 146 insertions(+), 5 deletions(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 0d83c4657..44b11a165 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -2669,6 +2669,15 @@ impl AccountsDb {
+ 
+     /// Tell an alternative store that no further bank snapshot will be
+     /// written, so it must stop advancing its checkpoint.
++    /// Tell the shadow source which slot the next bank snapshot will be
++    /// for, so it can cut at that slot's boundary rather than at settle time.
++    /// See `ShadowAccountSource::expect_snapshot_at`.
++    pub fn expect_shadow_snapshot_at(&self, slot: Slot) {
++        if let Some(shadow) = self.shadow_account_source.as_ref() {
++            shadow.expect_snapshot_at(slot);
++        }
++    }
++
+     pub fn seal_shadow_account_source(&self) {
+         if let Some(shadow) = self.shadow_account_source.as_ref() {
+             shadow.seal();
+diff --git a/accounts-db/src/shadow_account_source.rs b/accounts-db/src/shadow_account_source.rs
+index 45625d338..1526bfac4 100644
+--- a/accounts-db/src/shadow_account_source.rs
++++ b/accounts-db/src/shadow_account_source.rs
+@@ -187,6 +187,27 @@ pub trait ShadowAccountSource: std::fmt::Debug + Send + Sync {
+         true
+     }
+ 
++    /// Name the slot the next bank snapshot will be written for, before it
++    /// is requested.
++    ///
++    /// A source that is the durable tier commits a *cut* of its dirty set and
++    /// labels that commit with a slot, and the two have to describe the same
++    /// moment. They did not: the label comes from the snapshot request and the
++    /// cut is taken whenever the settle happens to run, minutes later, with
++    /// replay rooting slots in between. The cut therefore reached past the
++    /// label, the store held state from after the slot it claimed, and a
++    /// collapsed view cannot be rolled back to meet a bank -- 196 GB, measured
++    /// on 2026-12-04.
++    ///
++    /// Told the slot in advance, the source can take its cut at that slot's
++    /// boundary, which is the one moment its applied writes are exactly that
++    /// slot's state: every write for it has arrived and none for the next has
++    /// been applied.
++    ///
++    /// Default no-op: a source that is not the durable tier has no checkpoint
++    /// to label.
++    fn expect_snapshot_at(&self, _slot: Slot) {}
++
+     /// Stop settling: no further checkpoint may be committed.
+     ///
+     /// Called once the last bank snapshot of this run has been written, which
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 7756f3cf5..3f1bacb90 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -2143,6 +2143,19 @@ impl ReplayStage {
+                      {} roots since the last one",
+                     new_root.saturating_sub(last),
+                 );
++                // Tell the store first. It then cuts at this root's
++                // boundary -- the one moment its applied writes are exactly
++                // this slot's state -- instead of at settle time, minutes
++                // later and hundreds of slots further on.
++                context
++                    .bank_forks
++                    .read()
++                    .unwrap()
++                    .root_bank()
++                    .rc
++                    .accounts
++                    .accounts_db
++                    .expect_shadow_snapshot_at(new_root);
+                 snapshot_controller.request_fastboot_snapshot();
+             }
+         }
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 4d4f8862a..273b0a29b 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -95,6 +95,20 @@ pub struct StateStoreSource {
+     /// point a settle cannot be matched by a bank, so it must not happen --
+     /// see `seal`.
+     sealed: AtomicBool,
++    /// The slot the next bank snapshot is expected for, or 0 for none. Set by
++    /// `expect_snapshot_at` before the requester asks Agave for the snapshot,
++    /// and cleared once the cut for it has been taken.
++    expecting: AtomicU64,
++    /// A cut taken at `expecting`'s slot boundary, waiting for the settle that
++    /// will commit it under that slot. Tagged with the slot it describes, so a
++    /// request for any other slot cannot consume it by accident.
++    ///
++    /// It owns its records rather than pointing at arena slots -- see
++    /// `state_store::BatchEntry`. A cut that waits is exposed to every
++    /// `reclaim` in the meantime, and a freed slot gets reused by the next
++    /// `put`, so pointing at the arena would commit whichever account landed
++    /// there instead.
++    held_cut: Mutex<Option<(Slot, state_store::FlushBatch)>>,
+     verifier: ReadVerifier,
+     /// Empty. Nothing is buffered on this side: a write arrives here only when
+     /// Agave is already committing it to storage, so there is no window in
+@@ -283,6 +297,8 @@ impl StateStoreSource {
+             store: RwLock::new(store),
+             settling: Mutex::new(()),
+             sealed: AtomicBool::new(false),
++            expecting: AtomicU64::new(0),
++            held_cut: Mutex::new(None),
+             verifier: ReadVerifier::new(),
+             pending: Pending::new(),
+             serving: AtomicBool::new(serve),
+@@ -514,7 +530,7 @@ impl StateStoreSource {
+     /// caller the snapshot is safe to write, and a bank written for a slot the
+     /// store never reached is the same unbootable pair, approached from the
+     /// other side.
+-    fn flush_through(&self, slot: Slot) -> bool {
++    fn flush_through(&self, slot: Slot, cut: Option<state_store::FlushBatch>) -> bool {
+         let t = std::time::Instant::now();
+         let _settling = match self.settling.try_lock() {
+             Ok(guard) => guard,
+@@ -542,7 +558,14 @@ impl StateStoreSource {
+                 self.lose_track("the store lock is poisoned");
+                 return false;
+             };
+-            let prepared = guard.flush_prepare();
++            // The cut taken at this slot's boundary when one was held for it.
++            // Falling back to a fresh cut keeps the exit path working, where
++            // replay has already stopped so a cut taken now is still exactly
++            // the frontier -- and where it is not, `flush_write` refuses.
++            let prepared = match cut {
++                Some(held) => held,
++                None => guard.flush_prepare(),
++            };
+             match guard.flush_write(&prepared, slot) {
+                 Ok(commit) => commit,
+                 Err(
+@@ -743,7 +766,29 @@ impl ShadowAccountSource for StateStoreSource {
+         // been written is how the last round of this took a day to find.
+         self.last_slot.fetch_max(slot, Ordering::Relaxed);
+         self.slot_writes.store(0, Ordering::Relaxed);
+-        let committed = self.flush_through(slot);
++        // Take the cut made at this slot's boundary, if there is one. A cut
++        // tagged with any other slot cannot be committed under this one, so
++        // it is handed back rather than dropped -- dropping it would leave its
++        // records clean and unwritten.
++        let held = match self.held_cut.lock() {
++            Ok(mut g) => match g.take() {
++                Some((tag, held)) if tag == slot => Some(held),
++                Some((tag, stale)) => {
++                    if let Ok(guard) = self.store.read() {
++                        let back = guard.flush_discard(stale);
++                        log::warn!(
++                            "state-store source: discarding the cut held for slot \
++                             {tag}; a snapshot was asked for slot {slot} instead. \
++                             {back} records go back on the dirty set"
++                        );
++                    }
++                    None
++                }
++                None => None,
++            },
++            Err(_) => None,
++        };
++        let committed = self.flush_through(slot, held);
+         // Both halves matter: a refusal commits nothing without losing track,
+         // and a lost track means the store is not a complete record even if
+         // this transaction went in.
+@@ -755,7 +800,25 @@ impl ShadowAccountSource for StateStoreSource {
+         settled
+     }
+ 
++    fn expect_snapshot_at(&self, slot: Slot) {
++        self.expecting.store(slot, Ordering::Relaxed);
++    }
++
+     fn seal(&self) {
++        // Hand back any cut still waiting. Its records are clean, so an exit
++        // settle taking a fresh cut would not include them and they would be
++        // lost rather than re-replayed.
++        if let Ok(mut g) = self.held_cut.lock() {
++            if let Some((tag, stale)) = g.take() {
++                if let Ok(guard) = self.store.read() {
++                    let back = guard.flush_discard(stale);
++                    log::info!(
++                        "state-store source: sealing with a cut held for slot {tag}; \
++                         {back} records go back on the dirty set"
++                    );
++                }
++            }
++        }
+         if !self.sealed.swap(true, Ordering::Relaxed) {
+             log::info!(
+                 "state-store source: sealed at checkpoint {}; no further settle will be \
+@@ -1023,6 +1086,41 @@ impl ShadowAccountSource for StateStoreSource {
+                      written; held in RAM until the next bank snapshot. next slot {slot}"
+                 );
+             }
++            // `previous` is complete and nothing above it has been applied --
++            // this runs before the `put` below. That makes it the only moment
++            // the store's contents are exactly one slot's state, so it is
++            // where a cut for `previous` has to be taken. See
++            // `ShadowAccountSource::expect_snapshot_at`.
++            if previous > 0 && self.expecting.load(Ordering::Relaxed) == previous {
++                self.expecting.store(0, Ordering::Relaxed);
++                if let Ok(guard) = self.store.read() {
++                    let cut = guard.flush_prepare();
++                    let n = cut.len();
++                    match self.held_cut.lock() {
++                        Ok(mut g) => {
++                            if let Some((tag, stale)) = g.take() {
++                                let back = guard.flush_discard(stale);
++                                log::warn!(
++                                    "state-store source: a cut was still held for slot \
++                                     {tag} when one was taken for {previous}; {back} \
++                                     records go back on the dirty set"
++                                );
++                            }
++                            log::info!(
++                                "state-store source: cut {n} records at the boundary of \
++                                 slot {previous}, waiting for its bank snapshot"
++                            );
++                            *g = Some((previous, cut));
++                        }
++                        Err(_) => {
++                            let back = guard.flush_discard(cut);
++                            self.lose_track(&format!(
++                                "the held-cut lock is poisoned; {back} records restored"
++                            ));
++                        }
++                    }
++                }
++            }
+             // The checkpoint may only ever land on a slot that has a bank
+             // snapshot, and `settle_through` is the only thing that knows when
+             // that is. This used to settle every slot, which is why a store
+@@ -1050,7 +1148,7 @@ impl ShadowAccountSource for StateStoreSource {
+                          something should be asking for a fastboot snapshot and is not.",
+                         self.settle_budget
+                     );
+-                    let _ = self.flush_through(previous);
++                    let _ = self.flush_through(previous, None);
+                 }
+             }
+         }
+@@ -1179,7 +1277,7 @@ impl Drop for StateStoreSource {
+         // slot rather than with nothing.
+         let slot = self.last_slot.load(Ordering::Relaxed);
+         if slot > 0 {
+-            let _ = self.flush_through(slot);
++            let _ = self.flush_through(slot, None);
+         }
+         log::info!("state-store source: closing, {}", self.report());
+     }
+-- 
+2.43.0
+
