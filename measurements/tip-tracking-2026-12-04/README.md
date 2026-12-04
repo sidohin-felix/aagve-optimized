@@ -3,7 +3,7 @@
 2026-12-03 into 2026-12-04, mainnet follower, authoritative state store at
 tier three. Raw data behind
 `docs/the-settle-is-the-constraint.md` (the "It reached the tip" section) and
-`docs/the-store-will-not-boot-and-four-explanations-were-wrong.md`.
+`docs/the-settle-commits-content-above-its-checkpoint-label.md`.
 
 ## `minute.tsv`
 

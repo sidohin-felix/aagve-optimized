@@ -2229,7 +2229,7 @@ fn a_write_during_a_flush_is_not_committed_under_that_flush_s_checkpoint() {
     // checkpoint would leave an authoritative store that cannot be booted at
     // all. It was briefly believed to be broken, which is why these tests
     // exist; they passed unmodified, which is what disproved it. See
-    // `docs/the-store-will-not-boot-and-four-explanations-were-wrong.md`.
+    // `docs/the-settle-commits-content-above-its-checkpoint-label.md`.
     let dir = TempStore::new("midflush-write");
     let mut store = StateStore::open(dir.path(), small()).expect("opens");
 
@@ -2395,4 +2395,62 @@ fn a_mid_flush_close_and_recreate_still_commits_the_batch_s_value() {
     assert_eq!(info.live_accounts, 30, "all ten came back");
     let scanned = store.recompute_lt_hash().expect("rescan");
     assert_eq!(*store.lt_hash(), scanned);
+}
+
+#[test]
+#[ignore = "demonstrates an unfixed bug: the settle commits content above its \
+            checkpoint label. Run with --ignored. Deleting this attribute is \
+            the acceptance criterion for the fix."]
+fn a_settle_labelled_with_an_older_slot_commits_the_newer_writes_anyway() {
+    // The checkpoint label and the committed content are decoupled.
+    // `settle_through(X)` passes X to `flush_write` as the checkpoint, where X
+    // is the bank slot of the snapshot request that asked for the settle, while
+    // `flush_prepare` takes the *whole* dirty set -- every write applied since
+    // the last settle, including those for slots above X. Replay keeps rooting
+    // slots into the store between the request being created and the flush
+    // starting, so the batch routinely reaches past the label.
+    //
+    // A collapsed view keyed by pubkey holds only the newest value per key, so
+    // once a write above X has been applied the store *cannot* produce a
+    // consistent image of slot X at all. The commit is therefore labelled with
+    // a slot its contents do not describe, and in authoritative mode that pair
+    // is unbootable -- the exact failure the write path's own comment warns
+    // about ("running ahead is not recoverable -- it has to not happen") and
+    // the one the node hit on 2026-12-04 with the checkpoint at 477172097 and
+    // last_slot at 477172740.
+    let dir = TempStore::new("stale-label");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+
+    // Writes that belong to slot 10, the slot a bank snapshot will exist for.
+    for n in 0..20u64 {
+        let mut r = record(n, 1_000 + n);
+        r.slot = 10;
+        store.put(r).expect("put at slot 10");
+    }
+    // Replay carries on and roots slot 20 before the settle starts. These are
+    // applied to the arena immediately and join the same dirty set.
+    for n in 20..40u64 {
+        let mut r = record(n, 5_000 + n);
+        r.slot = 20;
+        store.put(r).expect("put at slot 20");
+    }
+
+    // The settle a snapshot request for bank slot 10 produces.
+    let report = store.flush(10).expect("flush");
+    assert_eq!(report.checkpoint_slot, 10, "labelled for the bank at slot 10");
+
+    let only_slot_10: u64 = (0..20u64).map(|n| 1_000 + n).sum();
+    let both: u64 = only_slot_10 + (20..40u64).map(|n| 5_000 + n).sum::<u64>();
+
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    assert_eq!(
+        info.capitalization, only_slot_10,
+        "the store committed {} lamports under a checkpoint of slot 10, but \
+         slot 10's state is {} -- the extra {} belongs to slot 20, which has \
+         no bank snapshot. A bank at slot 10 will refuse this store with a \
+         bare capitalization mismatch.",
+        info.capitalization,
+        only_slot_10,
+        both - only_slot_10,
+    );
 }

@@ -2,7 +2,7 @@
 
 The scripts that produced the measurements in `docs/the-reads-are-serial-and-the-records-are-too-big.md`,
 `docs/the-settle-is-the-constraint.md` and
-`docs/the-store-will-not-boot-and-four-explanations-were-wrong.md`.
+`docs/the-settle-commits-content-above-its-checkpoint-label.md`.
 
 They lived in `/tmp` on the node for a day and a half, which is where a reboot
 would have taken them along with the only record of how each number was

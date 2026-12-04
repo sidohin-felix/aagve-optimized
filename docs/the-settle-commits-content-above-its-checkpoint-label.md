@@ -1,4 +1,4 @@
-# The store will not boot, and four explanations were wrong
+# The settle commits content above its checkpoint label
 
 2026-12-04, 00:35. The node had tracked the tip for an hour and a half. A
 binary swap stopped it, and it would not start again:
@@ -10,12 +10,93 @@ ERROR Failed to start validator: failed to load bank from snapshot
                            calculated: 638649913731801001
 ```
 
-The title of this document was, for about two hours, "the settle committed a
-checkpoint it did not hold". It said so in a commit message, with a mechanism,
-a code citation and a proposed fix. The mechanism was wrong, the fix would
-have been a no-op, and a regression test written to prove the bug is what
-disproved it. What follows is kept in that order, because the wrong turns are
-the reusable part.
+Four explanations were written before the right one, one of them committed and
+pushed with a mechanism, a code citation and a proposed fix. All four are kept
+below, because the wrong turns are the reusable part and because the habit
+that produced them is the actual lesson.
+
+## The explanation
+
+`settle_through(X)` labels the commit with `X` and `flush_prepare()` commits
+**every dirty record**, whatever slot it was written at. The label and the
+content are decoupled, and nothing filters the batch by slot.
+
+`X` is the bank slot of the snapshot request that asked for the settle. That
+request is created at one moment and the flush starts at another -- 00:28:58
+and 00:31:38 for the settle that broke this store, because the flush takes
+217 s and they queue. Replay keeps rooting slots into the store throughout, so
+by the time the batch is taken it reaches past `X`.
+
+A failing test, `a_settle_labelled_with_an_older_slot_commits_the_newer_writes_anyway`:
+
+```
+the store committed 120780 lamports under a checkpoint of slot 10,
+but slot 10's state is 20190 -- the extra 100590 belongs to slot 20,
+which has no bank snapshot.
+```
+
+The write path's own comment states the invariant this breaks, a few lines
+above where it advances `last_slot`:
+
+> The checkpoint may only ever land on a slot that has a bank snapshot, and
+> `settle_through` is the only thing that knows when that is. […] This store is
+> one collapsed view keyed by pubkey and cannot be rolled back to an earlier
+> slot, so running ahead is not recoverable -- it has to not happen.
+
+The invariant is enforced on the label and not on the content. And because the
+store keeps only the newest value per key, once a write above `X` has been
+applied it **cannot** produce an image of slot `X` at all -- so this is not a
+race to be closed but a shape to be changed.
+
+It fits every number, including the sign. The content sits ~643 slots past the
+label (`last_slot` 477172740 against checkpoint 477172097), later means more
+fee burned, so the store's capitalization is *lower* than the bank's:
+
+```
+638649914516596004   what the bank snapshot for 477172097 expects
+638649913731801001   what the store's meta records
+        784,795,003   ~0.78 SOL, ~643 slots of fee burn at ~1M/slot
+```
+
+### Why it did not break every restart
+
+On a clean stop ReplayStage halts first, so no writes above the exit
+snapshot's slot arrive, and the exit settle's content equals its label. That
+is what `0027` (wait 240 s for the snapshot) and `0036` (seal afterwards)
+built, and it is why graceful restarts worked.
+
+This stop did not get that far. A periodic, timer-driven settle had already
+committed content past its label 263 ms before the exit path ran. The exit
+path then wrote the bank for 477172097, which was already in the pipeline, and
+`0036`'s seal refused the settle at 477173449 that would have moved the
+checkpoint up to meet the content -- correctly, by its own reasoning, since no
+bank could be written for it either.
+
+Which means the uncomfortable part: **during normal running, the on-disk store
+is routinely labelled with a slot its contents do not describe.** The exit
+settle is what repairs it. A node that dies without one has always needed a
+re-bootstrap, and this project's history is full of them.
+
+`0026` was validated as "checkpoint == newest bank (476149081 both)". That
+compared the label against the bank slot, which is exactly what this bug keeps
+consistent. Nothing compared the content.
+
+### What a fix has to change
+
+Not a lock. The store cannot hold an older image, so either:
+
+- **writes above the pending snapshot slot must not be applied** until the
+  settle commits -- `Pending` already withholds writes until their slot roots,
+  so extending it to withhold above an in-flight settle's slot is the smaller
+  change; or
+- **the checkpoint must be labelled with `last_slot`** and a bank snapshot
+  must exist for that slot, which means Agave choosing the bank to match the
+  store rather than the reverse.
+
+The first keeps the existing shape. The second is what `0026` was reaching
+for. Either is a design change in the area that has now produced this failure
+three times through three different doors, so it wants deciding rather than
+patching.
 
 ## What is established
 
