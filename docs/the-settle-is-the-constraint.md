@@ -358,3 +358,66 @@ fitted, is the only metric that held up. `scripts/`-style one-liners that print
 And the cluster moves **4.87 slots/s**, which this repo already recorded. A
 figure of 2.5 was carried into two separate estimates before being checked;
 both were wrong by roughly 2x in the direction of optimism.
+
+## It reached the tip, and what the tip actually looks like
+
+2026-12-04, with 0039 (the bounded switch walk) running. The gap crossed 600
+slots at **23:05:37** and was still there 1 h 24 min later. That is the first
+time this node has tracked mainnet, and it settles the question the whole of
+the previous section was arguing about: the constraint was the switch walk, not
+the settle. The settle was expensive and the settle is still expensive, but it
+was never what kept the node 2.5 hours behind.
+
+Steady state is not a flat line, and it is worth knowing the shape before
+someone samples it for sixty seconds and reports a regression:
+
+```
+00:21:15  replay 6.57  gap    2
+00:22:28  replay 4.70  gap    4
+00:23:40  replay 3.67  gap   60
+00:24:52  replay 2.72  gap  202
+00:26:04  replay 3.87  gap  269
+00:27:20  replay 7.43  gap   77
+00:28:33  replay 5.75  gap    2
+```
+
+A sawtooth with a period of about six minutes: the gap opens to 200-270 slots
+while a settle runs, then replay bursts at 6-7 slots/s and closes it to 2. Net
+is zero. Instantaneous `slots/s` ranges over 2.7-7.4 depending only on where in
+that cycle the sample lands, which is the same sampling trap recorded above,
+now visible in the healthy case rather than the sick one. **The gap, not the
+rate, is the metric** — and at the tip even the gap needs a full period.
+
+Settles at the tip: 77-145 s each, 385k-530k records, one every ~6.4 min. So
+roughly a quarter of wall-clock time is spent settling, and the node still
+keeps up, because the 4-6 slots/s it manages between settles is above the
+cluster's ~3.8-4.9. The headroom is real but it is not large.
+
+`lost 0`, `overlaps 0` across the whole run.
+
+### The pre-image carry rate is a memory gauge, not a settle statistic
+
+The pre-image carry (0038) was built to stop the settle reading what it had
+just written, and at the tip it mostly reports what it was built to report:
+
+```
+530008 carried /      0 read  (100.0%)
+384780 carried /   7017 read  ( 98.2%)
+358711 carried / 104461 read  ( 77.4%)
+299970 carried / 188960 read  ( 61.4%)
+```
+
+The reads are not a defect in the carry. A read happens exactly when the
+pre-image is `PreImage::Unknown`, and the only way a dirty record reaches the
+settle as `Unknown` is if CLOCK evicted its predecessor from the arena between
+the two writes. So the read count **is** the arena eviction count, and the
+carry rate is a direct readout of memory pressure on the record slab. It fell
+from 100% to 61% over the hour the node spent at the tip with `mem avail`
+between 3 and 14 GB, which is the same pressure the ARC experiments were
+fighting.
+
+That makes it the cheapest memory-pressure gauge in the system: it is already
+logged every settle, it costs nothing to read, and unlike RSS or `swapin` it
+reports pressure on the structure that actually matters. Watch it. A carry rate
+sliding toward zero means the arena is being evicted faster than it is reused,
+and the settle's disk-read cost comes back whatever else has been fixed.
