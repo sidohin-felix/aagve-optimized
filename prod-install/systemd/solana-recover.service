@@ -1,0 +1,34 @@
+# Recover a store whose checkpoint has outrun its bank snapshot.
+#
+# Install as /etc/systemd/system/solana-recover.service, put
+#
+#   OnFailure=solana-recover.service
+#
+# in solana.service's [Unit] section, and `systemctl daemon-reload`.
+#
+# systemd starts an OnFailure unit when the triggering unit enters the FAILED
+# state -- not on each failed start. With Restart=on-failure and
+# StartLimitBurst=5, solana.service restarts five times first and only then
+# fails, so this fires once, after the automatic restarts have been tried and
+# have not worked. That is the right moment: the failure is persistent.
+#
+# It is deliberately NOT ordered After= or bound Requires= to solana.service.
+# It runs *because* that unit failed, and it starts it again itself once the
+# store has been emptied.
+#
+# The loop is bounded twice over: the script counts its own attempts and stops
+# after two (a rebuild is ~80 minutes; a script that kept starting them would
+# burn a day and hide the real cause), and solana.service's own
+# StartLimitIntervalSec=3600 bounds the restarts between each.
+[Unit]
+Description=Recover a state store whose checkpoint has outrun its bank snapshot
+Documentation=file:/data/solana/README-recover.md
+
+[Service]
+Type=oneshot
+ExecStart=/data/solana/bin/store-bank-recover /data/solana/config.json
+# The script decides nothing is wrong far more often than it acts, and a clean
+# "no action" is success.
+SuccessExitStatus=0
+StandardOutput=journal
+StandardError=journal

@@ -79,6 +79,67 @@ abandons a partial download when it finds a nearer snapshot, and on 2026-12-04 a
 and name are both the wrong test; the test is whether any process holds the
 file open.
 
+## Recovering a checkpoint that outran its bank
+
+`store-bank-recover.py` automates the one failure that cannot hide. In
+authoritative mode the store advances on every flush while the bank's
+capitalization and lattice hash come only from a snapshot, and `follower-up`
+requires the newest **loadable** bank snapshot's slot to EQUAL the checkpoint.
+When they disagree the node will not start, and because this store is one
+collapsed view keyed by pubkey it cannot be rolled back to the bank's slot --
+the only way out is to rebuild it from an archive.
+
+That rebuild is mechanical, which is why it can be automated: empty the store
+and `boot-follower` does the rest.
+
+```bash
+sudo install -m 755 store-bank-recover.py /data/solana/bin/store-bank-recover
+sudo install -m 644 systemd/solana-recover.service /etc/systemd/system/
+```
+
+then add `OnFailure=solana-recover.service` to `solana.service`'s `[Unit]`
+section and `systemctl daemon-reload`.
+
+Run `store-bank-recover --check` first on any node you are unsure about. It
+prints every fact it reads and the verdict, and changes nothing.
+
+**It refuses far more often than it acts**, and the refusals are the point:
+
+| situation | what it does |
+| --- | --- |
+| unit not in the failed state | nothing |
+| a validator is still running | nothing |
+| store has no checkpoint | nothing -- `boot-follower` already handles an empty store |
+| checkpoint equals the newest loadable bank | nothing -- the failure is something else |
+| no bank snapshots at all | nothing -- normal before a first start |
+| checkpoint above the newest loadable bank | **recover** |
+| bank directories exist but none is loadable | **recover** |
+
+**Loadability is the version file, not the accounts.** `0033` shipped
+twenty-six bank snapshots that existed, looked right, and could not be loaded
+by any of them, because `is_bank_snapshot_loadable` returns false without it.
+Counting directories would reproduce that bug.
+
+**A checkpoint has to be a number.** `store-meta` prints
+`checkpoint_slot ABSENT` for a store that has none, including one being loaded
+right now, and treating that string as a slot made an empty store look
+bootstrapped. That bug was found in `boot-follower` by running `--check`
+against a live host, and the same guard is here.
+
+**Two attempts, then it stops.** A rebuild is about eighty minutes; a script
+that kept starting them would burn a day and hide whatever is actually wrong.
+The counter lives OUTSIDE the store, which gets emptied -- by default
+`/data/solana/store-bank-recover.state`. Clear it to reset.
+
+**It keeps the evidence** as a ZFS snapshot of the store before emptying it,
+instant whatever the size. Those accumulate, so destroy them once the cause is
+understood; the log line names each one.
+
+**It does not touch the other residual failure** -- a node whose replay has
+died without anything crashing, which is what cost 2026-12-04. Nothing exits
+there, so nothing triggers this, and `docs/votor-skips-a-stale-backlog.md`
+records why no patch for that is planned.
+
 ## Order, and why it is this order
 
 | phase | what | why it is here |
