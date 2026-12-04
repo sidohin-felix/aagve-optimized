@@ -96,8 +96,13 @@ STATE=$STORE/boot-follower.state
 # lose, and anything else is handed over untouched.
 checkpoint() {
   [ -x "$BIN/store-meta" ] || return 1
+  # The value must be a NUMBER. `store-meta` prints `checkpoint_slot ABSENT`
+  # for a store that has none -- including one being loaded right now -- and
+  # taking field two unconditionally read the string "ABSENT" as a checkpoint,
+  # so a genuinely empty store looked bootstrapped and the fetch never ran.
+  # Found by `--check` against a real host; no fixture had produced ABSENT.
   "$BIN/store-meta" --store "$STORE" 2>/dev/null \
-    | awk '/checkpoint_slot/{print $2; found=1} END{exit !found}'
+    | awk '/checkpoint_slot/{if ($2 ~ /^[0-9]+$/) {print $2; found=1}} END{exit !found}'
 }
 
 # A COMPLETE full archive. `tmp-` prefixed files are downloads in flight and
