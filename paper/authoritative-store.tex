@@ -404,6 +404,141 @@ the store matched the snapshot's exactly ($355{,}158{,}849{,}241$).
 instead of a $2{,}237$\,s scan --- a startup cost reduction of about $270\times$,
 on every start.
 
+\section{The gains, in hardware terms}
+
+The engineering above is only worth doing if it changes what hardware the node
+needs. It does, and the change is large enough to be worth stating carefully
+rather than generously.
+
+\subsection{The tier the node requires}
+
+Agave's documented minimum host is $256$\,GB of RAM. The node described here
+runs on a $61$\,GB host --- and not alone on it: the same machine carries an
+Ethereum archive node and a JVM service throughout. Hetzner's minimum dedicated
+configuration is $64$\,GB, so this is not merely a smaller box, it is the
+smallest box on the menu.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.4cm, height=4.4cm,
+  xbar, xmin=0, xmax=300,
+  xlabel={host RAM required (GB)},
+  symbolic y coords={This node, Stock Agave},
+  ytick={Stock Agave,This node}, y dir=reverse,
+  nodes near coords, nodes near coords align={horizontal},
+  point meta=explicit symbolic,
+  enlarge y limits=0.55, bar width=17pt,
+  axis lines*=left, tick align=outside,
+  xmajorgrids, grid style={cRef!30},
+]
+\addplot[fill=cBefore,draw=cBefore] coordinates {(256,Stock Agave) [256 GB]};
+\addplot[fill=cAfter,draw=cAfter]   coordinates {(61,This node)   [61 GB]};
+\end{axis}
+\end{tikzpicture}
+\caption{The headline. A $4.2\times$ smaller host --- and the smaller host is
+simultaneously running two other blockchain nodes, which the comparison on its
+own does not convey.}
+\label{fig:tier}
+\end{figure}
+
+\subsection{Where the RAM actually goes}
+
+The tier comparison understates the change, because the $61$\,GB host is shared.
+Figure~\ref{fig:breakdown} compares the two line items this project removes
+against everything the node now touches, measured.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.6cm, height=5.6cm,
+  xbar stacked, xmin=0, xmax=125,
+  xlabel={RAM (GB)},
+  symbolic y coords={This node, Stock Agave},
+  ytick={Stock Agave,This node}, y dir=reverse,
+  bar width=24pt, enlarge y limits=0.5,
+  axis lines*=left, tick align=outside,
+  xmajorgrids, grid style={cRef!30},
+  legend style={at={(0.5,-0.42)},anchor=north,legend columns=4,font=\footnotesize,draw=none},
+]
+\addplot[fill=cBefore,draw=white] coordinates {(100,Stock Agave) (0,This node)};
+\addplot[fill=cBefore!55,draw=white] coordinates {(15,Stock Agave) (2,This node)};
+\addplot[fill=cAfter,draw=white] coordinates {(0,Stock Agave) (4.9,This node)};
+\addplot[fill=cAccent,draw=white] coordinates {(0,Stock Agave) (3.7,This node)};
+\legend{accounts index, write cache, store RAM tier, rest of the validator}
+\end{axis}
+\end{tikzpicture}
+\caption{Stock figures are the compiled default write cache and the documented
+${\sim}100$\,GB index scale at ${\sim}1.23\times10^{9}$ accounts; the right-hand
+bar is measured ($10.6$\,GB of anonymous memory for the whole validator, of
+which the store's RAM tier is the largest part). $115$\,GB of index and write
+cache becomes $10.6$\,GB of everything.}
+\label{fig:breakdown}
+\end{figure}
+
+\subsection{Consolidation is where the money is}
+
+The reason to care is not that one node is smaller. It is that a node this
+size \emph{shares a host}. Figure~\ref{fig:consolidation} is the reference
+machine's actual anonymous memory, measured: three chains and the filesystem
+cache inside $61$\,GB, where stock Agave would have required a dedicated
+$256$\,GB host for the Solana node alone.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.6cm, height=3.6cm,
+  xbar stacked, xmin=0, xmax=61,
+  xlabel={anonymous memory on the shared $61$\,GB host (GB, measured)},
+  symbolic y coords={host}, ytick=\empty,
+  bar width=26pt, enlarge y limits=0.9,
+  axis lines*=left, tick align=outside,
+  xmajorgrids, grid style={cRef!30},
+  legend style={at={(0.5,-0.78)},anchor=north,legend columns=5,font=\footnotesize,draw=none},
+]
+\addplot[fill=cAccent,draw=white] coordinates {(15.9,host)};
+\addplot[fill=cBefore,draw=white] coordinates {(7.9,host)};
+\addplot[fill=cAfter,draw=white]  coordinates {(10.6,host)};
+\addplot[fill=cRef!60,draw=white] coordinates {(9.8,host)};
+\addplot[fill=cRef!20,draw=white] coordinates {(16.8,host)};
+\legend{erigon, JVM, this node, ARC, slack}
+\end{axis}
+\end{tikzpicture}
+\caption{Three chains on one minimum-tier host. Per chain that is about
+$20$\,GB of RAM, against the $256$\,GB a stock Solana node would require on its
+own --- a factor of ${\sim}12.5$ in RAM per chain.}
+\label{fig:consolidation}
+\end{figure}
+
+\subsection{What that is worth}
+
+Translating RAM into money requires a price, and prices move. Rather than
+assert one, the saving is given as a ratio with the arithmetic exposed:
+
+\begin{itemize}
+  \item \textbf{Per node:} a $256$\,GB-class host becomes a $64$\,GB one, the
+  smallest tier offered. On Hetzner's published list the $128\to256$\,GB
+  upgrade alone is quoted between \texteuro$47$ and \texteuro$72$ per month
+  depending on which revision of the page is read --- and that is one upgrade
+  step, not the difference between the two tiers.
+  \item \textbf{Per chain:} ${\sim}20$\,GB instead of $256$\,GB, because the
+  host is shared three ways. That ${\sim}12.5\times$ is the figure that
+  compounds across a fleet.
+  \item \textbf{Per start:} index generation falls from $2{,}237$\,s to
+  $8.3$\,s. At one restart a week that is roughly $32$ hours a year of
+  unavailability removed per node.
+\end{itemize}
+
+Two honest deductions from that. The saving is in RAM, which is traded for
+NVMe: the store occupies ${\sim}216$\,GB on disk (${\sim}518$\,GB logical before
+lz4), so the hardware is not free, merely much cheaper per unit. And the
+$256$\,GB figure is Agave's documented \emph{minimum}, not a measurement taken
+here; a stock node might run below it, but not supported, and not with the
+index unbounded as it is by default.
+
 \section{Metrics}
 
 Table~\ref{tab:metrics} collects every figure quoted in this note in one place.
