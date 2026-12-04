@@ -58,6 +58,18 @@ STORE = "/data/solana/state-store"
 BANKS = "/data/solana/snapshots/snapshots"
 ARCHIVES = "/data/solana/snapshots/remote"
 CLUSTER_RPC = "https://api.mainnet-beta.solana.com"
+# Seconds of no bank freezing before replay is called stalled.
+#
+# A replaying node always advances: ~2.5 slots/s at the tip, 10-18 during
+# catch-up. Three minutes of nothing is not slowness, it is death.
+#
+# This exists because of 2026-12-04. A lost write stopped the store serving at
+# 16:45, replay died with it -- authoritative mode has no accounts index to
+# fall back on -- and NOTHING ELSE NOTICED. The node went on ingesting shreds,
+# finalising blocks and answering RPC for 32 minutes, so every external check
+# said healthy, and by the time anyone looked the gap was past what any restart
+# could close. The whole cost of that day was the 32 minutes nobody knew.
+REPLAY_STALL_SECS = int(os.environ.get("REPLAY_STALL_SECS", "180"))
 API = "https://api.telegram.org"
 
 
@@ -140,6 +152,11 @@ class Reporter:
         self.prev_gap = None
         self.prev_t = None
         self.prev_arc = None
+        # When `bank frozen` last CHANGED, not when it was last read -- the
+        # log keeps reporting the same slot forever once replay is dead, which
+        # is exactly what made the failure invisible.
+        self.frozen_val = None
+        self.frozen_at = None
 
     def collect(self):
         m = {}
@@ -213,13 +230,38 @@ class Reporter:
             if self.prev_gap is not None and self.prev_t and now > self.prev_t:
                 m["closing"] = (self.prev_gap - gap) / (now - self.prev_t)
             self.prev_gap, self.prev_t = gap, now
+
+        # Replay stall. Only meaningful once ReplayStage is up and no
+        # bootstrap is running: during a bootstrap there is legitimately no
+        # bank being frozen at all, and flagging that would cry wolf for an
+        # hour and a half on every re-bootstrap.
+        m["stall"] = None
+        if m["active"] == "active" and m["replaystage"] and not m["bootstrapping"]:
+            now = time.time()
+            if m["frozen"].isdigit():
+                if m["frozen"] != self.frozen_val:
+                    self.frozen_val, self.frozen_at = m["frozen"], now
+                elif self.frozen_at is not None:
+                    m["stall"] = now - self.frozen_at
+        else:
+            self.frozen_val = self.frozen_at = None
         return m
 
     def render(self, m):
         L = []
-        bad = m["lost"] != "0" or m["mismatch"] != "0"
+        stalled = m.get("stall") is not None and m["stall"] >= REPLAY_STALL_SECS
+        bad = m["lost"] != "0" or m["mismatch"] != "0" or stalled
         mark = "⛔" if bad else ("✅" if m["active"] == "active" else "⚠️")
         L.append(f"{mark} <b>{node_label()}</b>  <b>{m['active']}</b>" + (f"  up {m['uptime']}" if m["uptime"] else ""))
+        if stalled:
+            # First line after the header on purpose. Everything below it --
+            # slot, gap, settles -- can look entirely healthy while this is
+            # true, which is the trap it exists to spring.
+            L.append(
+                f"⛔ <b>REPLAY STALLED {int(m['stall'] // 60)}m</b> — no bank frozen past "
+                f"{m['frozen']}, shreds still arriving. The node will look healthy from "
+                f"outside. Restart it before the gap outgrows a restart."
+            )
 
         if m["fetching"]:
             try:
