@@ -1,0 +1,262 @@
+2026-12-03T09:22:02 flushed 1474 records through slot 476788602 in 1.898384253s (1287.9 us/record, 293 deleted, 1708 hash changes, 9057420 value bytes)
+2026-12-03T09:24:11 flushed 168248 records through slot 476790273 in 13.135939742s (78.1 us/record, 27395 deleted, 175469 hash changes, 300185701 value bytes)
+2026-12-03T09:31:53 flushed 363921 records through slot 476795529 in 174.577687964s (479.7 us/record, 40052 deleted, 359637 hash changes, 367028712 value bytes)
+2026-12-03T09:36:01 flushed 178233 records through slot 476796908 in 123.171416743s (691.1 us/record, 16008 deleted, 174150 hash changes, 267760187 value bytes)
+2026-12-03T09:41:22 flushed 243833 records through slot 476799503 in 139.537690468s (572.3 us/record, 28097 deleted, 242430 hash changes, 316203194 value bytes)
+2026-12-03T09:46:48 flushed 248389 records through slot 476802224 in 146.032298943s (587.9 us/record, 31015 deleted, 247762 hash changes, 313555324 value bytes)
+2026-12-03T09:51:49 flushed 237432 records through slot 476804575 in 140.198223583s (590.5 us/record, 49045 deleted, 257282 hash changes, 312311968 value bytes)
+2026-12-03T09:56:22 flushed 215899 records through slot 476807144 in 114.04907807s (528.3 us/record, 26037 deleted, 211731 hash changes, 334241755 value bytes)
+2026-12-03T10:01:28 flushed 241688 records through slot 476810375 in 120.055459097s (496.7 us/record, 30960 deleted, 240488 hash changes, 338767569 value bytes)
+2026-12-03T10:06:53 flushed 261384 records through slot 476813439 in 145.015235195s (554.8 us/record, 26075 deleted, 256515 hash changes, 373874198 value bytes)
+2026-12-03T10:11:58 flushed 221058 records through slot 476816094 in 133.399708124s (603.5 us/record, 19555 deleted, 212970 hash changes, 368411075 value bytes)
+2026-12-03T10:17:23 flushed 229343 records through slot 476818729 in 150.967913695s (658.3 us/record, 28364 deleted, 227381 hash changes, 324192003 value bytes)
+2026-12-03T10:22:15 flushed 197384 records through slot 476820827 in 141.034800294s (714.5 us/record, 54556 deleted, 228271 hash changes, 304633657 value bytes)
+2026-12-03T10:27:06 flushed 204809 records through slot 476823312 in 128.046065748s (625.2 us/record, 23250 deleted, 202418 hash changes, 305503579 value bytes)
+2026-12-03T10:31:20 flushed 151588 records through slot 476824843 in 82.323654412s (543.1 us/record, 12585 deleted, 145799 hash changes, 292065980 value bytes)
+2026-12-03T10:36:33 flushed 175283 records through slot 476826398 in 90.624331675s (517.0 us/record, 8227 deleted, 163200 hash changes, 296053566 value bytes)
+2026-12-03T10:41:52 flushed 195888 records through slot 476828012 in 108.999737363s (556.4 us/record, 16402 deleted, 192630 hash changes, 276965005 value bytes)
+2026-12-03T10:46:49 flushed 168505 records through slot 476829564 in 99.099950337s (588.1 us/record, 31602 deleted, 179456 hash changes, 307085244 value bytes)
+2026-12-03T10:51:57 flushed 173527 records through slot 476831221 in 100.445960662s (578.8 us/record, 12121 deleted, 163889 hash changes, 273966273 value bytes)
+2026-12-03T10:57:06 flushed 189809 records through slot 476832972 in 98.056715316s (516.6 us/record, 27130 deleted, 193662 hash changes, 299433517 value bytes)
+2026-12-03T11:02:01 flushed 171034 records through slot 476834749 in 92.989024109s (543.7 us/record, 9371 deleted, 156678 hash changes, 264039728 value bytes)
+2026-12-03T11:06:59 flushed 170691 records through slot 476836345 in 90.406952793s (529.7 us/record, 20699 deleted, 169084 hash changes, 264724158 value bytes)
+2026-12-03T11:12:14 flushed 178408 records through slot 476837983 in 98.517222924s (552.2 us/record, 17353 deleted, 172762 hash changes, 268769788 value bytes)
+2026-12-03T11:17:06 flushed 155319 records through slot 476839425 in 82.201119412s (529.2 us/record, 10545 deleted, 144696 hash changes, 252844057 value bytes)
+2026-12-03T11:22:15 flushed 177528 records through slot 476841155 in 76.892159687s (433.1 us/record, 22136 deleted, 175577 hash changes, 274992016 value bytes)
+2026-12-03T11:27:39 flushed 169689 records through slot 476842760 in 100.691379226s (593.4 us/record, 20043 deleted, 165565 hash changes, 278512473 value bytes)
+2026-12-03T11:32:15 flushed 104868 records through slot 476843611 in 76.250723036s (727.1 us/record, 10909 deleted, 101525 hash changes, 231817435 value bytes)
+2026-12-03T11:37:16 flushed 118011 records through slot 476844566 in 78.050799693s (661.4 us/record, 20697 deleted, 123056 hash changes, 268571903 value bytes)
+2026-12-03T11:42:09 flushed 108230 records through slot 476845401 in 69.871280228s (645.6 us/record, 13154 deleted, 107316 hash changes, 261969952 value bytes)
+2026-12-03T11:47:06 flushed 88850 records through slot 476845980 in 62.854780529s (707.4 us/record, 12336 deleted, 89204 hash changes, 220169777 value bytes)
+2026-12-03T11:52:12 flushed 123463 records through slot 476846829 in 67.58858136s (547.4 us/record, 8962 deleted, 116184 hash changes, 252768109 value bytes)
+2026-12-03T11:57:46 flushed 153344 records through slot 476848253 in 77.443339195s (505.0 us/record, 11608 deleted, 143559 hash changes, 292139733 value bytes)
+2026-12-03T12:02:53 flushed 174096 records through slot 476849845 in 84.471276518s (485.2 us/record, 30637 deleted, 181690 hash changes, 270779886 value bytes)
+2026-12-03T12:08:27 flushed 194128 records through slot 476851367 in 117.999934096s (607.8 us/record, 11147 deleted, 178920 hash changes, 280621661 value bytes)
+2026-12-03T12:13:13 flushed 212283 records through slot 476852879 in 104.206869522s (490.9 us/record, 18205 deleted, 201877 hash changes, 310626252 value bytes)
+2026-12-03T12:18:45 flushed 216361 records through slot 476854357 in 124.532668141s (575.6 us/record, 15510 deleted, 203076 hash changes, 312037938 value bytes)
+2026-12-03T12:23:28 flushed 183031 records through slot 476855935 in 90.077825252s (492.1 us/record, 10640 deleted, 168653 hash changes, 275950708 value bytes)
+2026-12-03T12:29:25 flushed 224381 records through slot 476857626 in 147.002680196s (655.1 us/record, 23290 deleted, 219110 hash changes, 298815286 value bytes)
+2026-12-03T12:34:32 flushed 70365 records through slot 476857908 in 151.842542383s (2157.9 us/record, 1967 deleted, 63711 hash changes, 214552312 value bytes)
+2026-12-03T12:38:35 flushed 98045 records through slot 476858407 in 94.78358758s (966.7 us/record, 23600 deleted, 108727 hash changes, 221301457 value bytes)
+2026-12-03T12:41:28 flushed 121461 records through slot 476859166 in 82.606814564s (680.1 us/record, 5370 deleted, 110068 hash changes, 242002023 value bytes)
+2026-12-03T12:48:16 flushed 141527 records through slot 476860002 in 73.551678173s (519.7 us/record, 7988 deleted, 129615 hash changes, 267118408 value bytes); store blocked 165.044295ms
+2026-12-03T12:53:56 flushed 181372 records through slot 476861456 in 113.17532033s (624.0 us/record, 14337 deleted, 172679 hash changes, 286476739 value bytes); store blocked 221.432593ms
+2026-12-03T12:58:27 flushed 154522 records through slot 476862405 in 77.421613835s (501.0 us/record, 8154 deleted, 142186 hash changes, 272378325 value bytes); store blocked 87.239765ms
+2026-12-03T13:05:24 flushed 290733 records through slot 476863821 in 183.210856862s (630.2 us/record, 12889 deleted, 278261 hash changes, 309376190 value bytes); store blocked 506.845293ms
+2026-12-03T13:09:05 flushed 189164 records through slot 476865119 in 96.801974925s (511.7 us/record, 8087 deleted, 172752 hash changes, 319198137 value bytes); store blocked 94.700307ms
+2026-12-03T13:14:34 flushed 219758 records through slot 476866516 in 125.22697102s (569.8 us/record, 14678 deleted, 208096 hash changes, 300598233 value bytes); store blocked 155.916948ms
+2026-12-03T13:19:21 flushed 176915 records through slot 476867718 in 112.0151305s (633.2 us/record, 8579 deleted, 162181 hash changes, 285130750 value bytes); store blocked 91.507824ms
+2026-12-03T13:24:16 flushed 175656 records through slot 476868827 in 96.561565571s (549.7 us/record, 14495 deleted, 165706 hash changes, 305494131 value bytes); store blocked 148.267493ms
+2026-12-03T13:29:54 flushed 198215 records through slot 476870134 in 128.347797038s (647.5 us/record, 36702 deleted, 210255 hash changes, 289317133 value bytes); store blocked 308.194583ms
+2026-12-03T13:34:56 flushed 184024 records through slot 476871493 in 124.003256664s (673.8 us/record, 14867 deleted, 173589 hash changes, 301240245 value bytes); store blocked 271.216462ms
+2026-12-03T13:39:35 flushed 155057 records through slot 476872707 in 97.190558834s (626.8 us/record, 15118 deleted, 148953 hash changes, 260035904 value bytes); store blocked 197.768666ms
+2026-12-03T13:40:01 flushed 54183 records through slot 476872992 in 24.387143429s (450.1 us/record, 2432 deleted, 49603 hash changes, 211801874 value bytes); store blocked 186.832948ms
+2026-12-03T16:48:45 flushed 449875 records through slot 477005254 in 280.452656678s (623.4 us/record, 134733 deleted, 530570 hash changes, 376079071 value bytes); store blocked 1.634464559s
+2026-12-03T16:50:57 flushed 130896 records through slot 477005899 in 88.869999288s (678.9 us/record, 37533 deleted, 153068 hash changes, 263209727 value bytes); store blocked 71.331947ms
+2026-12-03T16:55:55 flushed 139907 records through slot 477006476 in 86.130427489s (615.6 us/record, 9334 deleted, 131685 hash changes, 266257254 value bytes); store blocked 103.578752ms
+2026-12-03T17:00:46 flushed 126195 records through slot 477007024 in 77.792220669s (616.4 us/record, 13573 deleted, 124359 hash changes, 231037634 value bytes); store blocked 114.05224ms
+2026-12-03T17:06:16 flushed 165012 records through slot 477007768 in 95.089262499s (576.3 us/record, 25173 deleted, 170213 hash changes, 317452021 value bytes); store blocked 114.279968ms
+2026-12-03T17:11:31 flushed 184068 records through slot 477008752 in 101.555932549s (551.7 us/record, 18600 deleted, 180496 hash changes, 300240264 value bytes); store blocked 185.614604ms
+2026-12-03T17:16:24 flushed 160984 records through slot 477009510 in 85.230082308s (529.4 us/record, 11429 deleted, 152240 hash changes, 289389648 value bytes); store blocked 168.501018ms
+2026-12-03T17:21:44 flushed 172032 records through slot 477010456 in 105.627863798s (614.0 us/record, 13126 deleted, 164846 hash changes, 285767994 value bytes); store blocked 144.661981ms
+2026-12-03T17:30:01 flushed 365847 records through slot 477013736 in 301.621922002s (824.4 us/record, 45878 deleted, 368366 hash changes, 385882833 value bytes); store blocked 1.723459562s
+2026-12-03T17:34:21 flushed 315828 records through slot 477016947 in 237.504119592s (752.0 us/record, 55811 deleted, 332456 hash changes, 378105767 value bytes); store blocked 930.008852ms
+2026-12-03T17:41:45 flushed 333304 records through slot 477020303 in 375.253713367s (1125.9 us/record, 57132 deleted, 346209 hash changes, 381774182 value bytes); store blocked 2.131263563s
+2026-12-03T17:51:45 flushed 393980 records through slot 477023666 in 560.82371725s (1423.5 us/record, 55558 deleted, 405074 hash changes, 407969964 value bytes); store blocked 8.436936851s
+2026-12-03T18:02:13 flushed 473187 records through slot 477029351 in 523.069901598s (1105.4 us/record, 94070 deleted, 513583 hash changes, 455725151 value bytes); store blocked 5.099573369s
+2026-12-03T18:10:01 flushed 514128 records through slot 477033663 in 414.820475559s (806.8 us/record, 96869 deleted, 549960 hash changes, 464562147 value bytes); store blocked 8.390309727s
+2026-12-03T18:16:12 flushed 278090 records through slot 477035271 in 327.792431379s (1178.7 us/record, 52130 deleted, 295302 hash changes, 365701785 value bytes); store blocked 10.84823073s
+2026-12-03T18:19:02 flushed 216456 records through slot 477038048 in 152.781637722s (705.8 us/record, 16518 deleted, 206716 hash changes, 324203866 value bytes); store blocked 4.589479103s
+2026-12-03T18:22:58 flushed 203657 records through slot 477039454 in 118.241531088s (580.6 us/record, 18292 deleted, 196300 hash changes, 325335395 value bytes); store blocked 998.276666ms
+2026-12-03T18:32:21 settle timing -- prefetch 297470 keys, 8/8 readers ok, 36.4s; us/record by decile: 51 26 42 35 35 31 29 281 548 506
+2026-12-03T18:32:22 flushed 266995 records through slot 477041459 in 78.352693319s (293.5 us/record, 23385 deleted, 257913 hash changes, 330779181 value bytes); store blocked 519.701913ms
+2026-12-03T18:39:31 settle timing -- prefetch 401674 keys, 8/8 readers ok, 117.5s; us/record by decile: 24 25 26 34 39 580 523 840 483 537
+2026-12-03T18:39:32 flushed 315006 records through slot 477043767 in 206.167422831s (654.5 us/record, 78953 deleted, 357973 hash changes, 347720737 value bytes); store blocked 674.803185ms
+2026-12-03T18:43:20 settle timing -- prefetch 228142 keys, 8/8 readers ok, 38.8s; us/record by decile: 48 51 44 45 85 203 210 199 200 734
+2026-12-03T18:43:20 flushed 201369 records through slot 477045222 in 112.018605951s (556.3 us/record, 22601 deleted, 198682 hash changes, 281374392 value bytes); store blocked 151.311517ms
+2026-12-03T18:47:47 settle timing -- prefetch 231803 keys, 8/8 readers ok, 29.6s; us/record by decile: 42 75 77 54 53 82 98 111 651 653
+2026-12-03T18:47:47 flushed 200651 records through slot 477046626 in 79.220522201s (394.8 us/record, 27961 deleted, 204724 hash changes, 337729350 value bytes); store blocked 138.390421ms
+2026-12-03T18:53:19 settle timing -- prefetch 242010 keys, 8/8 readers ok, 18.6s; us/record by decile: 34 60 67 57 58 84 91 56 242 720
+2026-12-03T18:53:19 flushed 211721 records through slot 477048003 in 110.997097675s (524.3 us/record, 26794 deleted, 211977 hash changes, 353014123 value bytes); store blocked 145.193868ms
+2026-12-03T18:58:39 settle timing -- prefetch 259738 keys, 8/8 readers ok, 52.1s; us/record by decile: 33 26 32 31 44 60 44 966 680 700
+2026-12-03T18:58:39 flushed 211043 records through slot 477049408 in 130.84510387s (620.0 us/record, 45141 deleted, 229891 hash changes, 300196686 value bytes); store blocked 163.297271ms
+2026-12-03T19:03:52 settle timing -- prefetch 257176 keys, 8/8 readers ok, 63.7s; us/record by decile: 28 25 33 47 101 93 578 706 761 711
+2026-12-03T19:03:53 flushed 228691 records through slot 477050861 in 132.184574784s (578.0 us/record, 26054 deleted, 228578 hash changes, 344984022 value bytes); store blocked 547.736814ms
+2026-12-03T19:07:44 settle timing -- prefetch 206325 keys, 8/8 readers ok, 26.9s; us/record by decile: 27 23 22 33 26 64 187 193 695 694
+2026-12-03T19:07:44 flushed 189221 records through slot 477052040 in 110.772790836s (585.4 us/record, 15359 deleted, 181324 hash changes, 317276931 value bytes); store blocked 111.937089ms
+2026-12-03T19:13:14 settle timing -- pre-images 192904 carried / 0 read (100.0% carried), prefetch 192902 keys, 8/8 readers ok, 9.6s; us/record by decile: 25 51 51 53 55 50 63 66 67 75
+2026-12-03T19:13:15 flushed 176378 records through slot 477053257 in 80.256328795s (455.0 us/record, 13416 deleted, 165810 hash changes, 307019432 value bytes); store blocked 169.593755ms
+2026-12-03T19:19:56 settle timing -- pre-images 368955 carried / 0 read (100.0% carried), prefetch 368955 keys, 8/8 readers ok, 101.1s; us/record by decile: 35 53 61 55 54 203 488 647 1040 522
+2026-12-03T19:19:56 flushed 321207 records through slot 477056282 in 177.359787832s (552.2 us/record, 39368 deleted, 320285 hash changes, 346562107 value bytes); store blocked 400.880418ms
+2026-12-03T19:23:16 settle timing -- pre-images 169766 carried / 0 read (100.0% carried), prefetch 169765 keys, 8/8 readers ok, 13.9s; us/record by decile: 38 38 36 32 46 142 163 167 153 158
+2026-12-03T19:23:16 flushed 154965 records through slot 477057362 in 78.044554844s (503.6 us/record, 12921 deleted, 148102 hash changes, 283743971 value bytes); store blocked 95.274905ms
+2026-12-03T19:25:12 settle timing -- pre-images 98531 carried / 0 read (100.0% carried), prefetch 98531 keys, 8/8 readers ok, 2.1s; us/record by decile: 26 26 24 24 27 25 25 26 27 23
+2026-12-03T19:25:13 flushed 88183 records through slot 477057822 in 44.579572804s (505.5 us/record, 9960 deleted, 87433 hash changes, 261318070 value bytes); store blocked 59.43986ms
+2026-12-03T19:27:35 settle timing -- pre-images 94546 carried / 1 read (100.0% carried), prefetch 94541 keys, 8/8 readers ok, 3.3s; us/record by decile: 55 43 37 37 46 39 37 43 38 39
+2026-12-03T19:27:35 flushed 84619 records through slot 477058245 in 31.848212569s (376.4 us/record, 9232 deleted, 83723 hash changes, 244920363 value bytes); store blocked 67.298344ms
+2026-12-03T19:30:27 settle timing -- pre-images 105456 carried / 0 read (100.0% carried), prefetch 105439 keys, 8/8 readers ok, 7.2s; us/record by decile: 43 40 45 51 116 104 116 115 110 120
+2026-12-03T19:30:27 flushed 94707 records through slot 477058724 in 44.011449115s (464.7 us/record, 10218 deleted, 94009 hash changes, 268875602 value bytes); store blocked 88.433745ms
+2026-12-03T19:33:26 settle timing -- pre-images 126507 carried / 0 read (100.0% carried), prefetch 126507 keys, 8/8 readers ok, 6.6s; us/record by decile: 21 19 19 61 87 106 111 69 42 31
+2026-12-03T19:33:26 flushed 119643 records through slot 477059464 in 64.139470982s (536.1 us/record, 5498 deleted, 110053 hash changes, 253501093 value bytes); store blocked 89.386091ms
+2026-12-03T19:35:53 settle timing -- pre-images 133317 carried / 0 read (100.0% carried), prefetch 133315 keys, 8/8 readers ok, 11.1s; us/record by decile: 40 43 40 44 114 148 160 131 142 131
+2026-12-03T19:35:53 flushed 124727 records through slot 477060179 in 57.693114596s (462.6 us/record, 7161 deleted, 116943 hash changes, 253136019 value bytes); store blocked 82.321655ms
+2026-12-03T19:38:26 settle timing -- pre-images 128938 carried / 0 read (100.0% carried), prefetch 128934 keys, 8/8 readers ok, 9.0s; us/record by decile: 51 53 92 80 87 103 87 85 85 84
+2026-12-03T19:38:26 flushed 120591 records through slot 477060877 in 57.735605891s (478.8 us/record, 7093 deleted, 112291 hash changes, 271121912 value bytes); store blocked 78.610719ms
+2026-12-03T19:41:05 settle timing -- pre-images 139797 carried / 0 read (100.0% carried), prefetch 139788 keys, 8/8 readers ok, 11.1s; us/record by decile: 69 76 99 94 98 104 101 83 86 231
+2026-12-03T19:41:05 flushed 122111 records through slot 477061576 in 66.09080368s (541.2 us/record, 16528 deleted, 123810 hash changes, 250323637 value bytes); store blocked 69.855841ms
+2026-12-03T19:43:43 settle timing -- pre-images 138157 carried / 0 read (100.0% carried), prefetch 138156 keys, 8/8 readers ok, 7.8s; us/record by decile: 49 59 54 54 70 69 54 45 149 199
+2026-12-03T19:43:43 flushed 125777 records through slot 477062300 in 70.45938599s (560.2 us/record, 11518 deleted, 121931 hash changes, 260848072 value bytes); store blocked 89.174697ms
+2026-12-03T19:46:07 settle timing -- pre-images 133179 carried / 0 read (100.0% carried), prefetch 133173 keys, 8/8 readers ok, 7.5s; us/record by decile: 41 41 81 43 44 45 43 96 174 170
+2026-12-03T19:46:07 flushed 127004 records through slot 477063001 in 64.517271478s (508.0 us/record, 5369 deleted, 117117 hash changes, 249867810 value bytes); store blocked 78.166484ms
+2026-12-03T19:49:04 settle timing -- pre-images 143960 carried / 0 read (100.0% carried), prefetch 143960 keys, 8/8 readers ok, 8.3s; us/record by decile: 30 30 25 25 25 28 131 150 157 164
+2026-12-03T19:49:04 flushed 127631 records through slot 477063773 in 73.453810831s (575.5 us/record, 14320 deleted, 126032 hash changes, 288943316 value bytes); store blocked 100.627196ms
+2026-12-03T19:51:37 settle timing -- pre-images 160047 carried / 0 read (100.0% carried), prefetch 160046 keys, 8/8 readers ok, 10.1s; us/record by decile: 25 23 21 24 23 68 153 154 144 145
+2026-12-03T19:51:37 flushed 143488 records through slot 477064484 in 74.516384442s (519.3 us/record, 15395 deleted, 140172 hash changes, 265688598 value bytes); store blocked 84.784705ms
+2026-12-03T19:54:18 settle timing -- pre-images 151342 carried / 0 read (100.0% carried), prefetch 151342 keys, 8/8 readers ok, 10.3s; us/record by decile: 24 32 29 31 118 123 120 112 100 95
+2026-12-03T19:54:18 flushed 130664 records through slot 477065199 in 79.195704159s (606.1 us/record, 19544 deleted, 132690 hash changes, 258805557 value bytes); store blocked 76.300307ms
+2026-12-03T19:56:46 settle timing -- pre-images 154488 carried / 0 read (100.0% carried), prefetch 154488 keys, 8/8 readers ok, 11.2s; us/record by decile: 37 29 27 77 112 102 102 116 138 200
+2026-12-03T19:56:46 flushed 122304 records through slot 477065896 in 77.890545499s (636.9 us/record, 31481 deleted, 137289 hash changes, 272677144 value bytes); store blocked 77.294282ms
+2026-12-03T19:59:10 settle timing -- pre-images 143215 carried / 0 read (100.0% carried), prefetch 143215 keys, 8/8 readers ok, 2.3s; us/record by decile: 22 15 15 16 17 16 16 18 58 188
+2026-12-03T19:59:10 flushed 136318 records through slot 477066606 in 72.248871128s (530.0 us/record, 6117 deleted, 125207 hash changes, 310109171 value bytes); store blocked 79.395841ms
+2026-12-03T20:02:00 settle timing -- pre-images 174390 carried / 0 read (100.0% carried), prefetch 174390 keys, 8/8 readers ok, 12.6s; us/record by decile: 38 38 32 35 40 32 179 176 143 664
+2026-12-03T20:02:00 flushed 144550 records through slot 477067293 in 91.069724004s (630.0 us/record, 28487 deleted, 153865 hash changes, 322218081 value bytes); store blocked 136.513356ms
+2026-12-03T20:04:13 settle timing -- pre-images 151830 carried / 0 read (100.0% carried), prefetch 151830 keys, 8/8 readers ok, 8.3s; us/record by decile: 31 21 22 29 26 29 56 181 166 175
+2026-12-03T20:04:13 flushed 132081 records through slot 477068024 in 70.097138818s (530.7 us/record, 18841 deleted, 134178 hash changes, 307576215 value bytes); store blocked 82.607424ms
+2026-12-03T20:07:13 settle timing -- pre-images 159607 carried / 0 read (100.0% carried), prefetch 159607 keys, 8/8 readers ok, 5.7s; us/record by decile: 25 18 17 19 19 19 19 19 205 211
+2026-12-03T20:07:13 flushed 147725 records through slot 477068832 in 77.516202388s (524.7 us/record, 9927 deleted, 141088 hash changes, 291333123 value bytes); store blocked 94.342342ms
+2026-12-03T20:11:08 settle timing -- pre-images 168143 carried / 0 read (100.0% carried), prefetch 168143 keys, 8/8 readers ok, 6.8s; us/record by decile: 46 31 39 37 34 29 37 34 112 771
+2026-12-03T20:11:08 flushed 145527 records through slot 477069541 in 159.150086316s (1093.6 us/record, 21147 deleted, 148424 hash changes, 305828331 value bytes); store blocked 679.270434ms
+2026-12-03T20:12:19 settle timing -- pre-images 92854 carried / 0 read (100.0% carried), prefetch 92839 keys, 8/8 readers ok, 13.2s; us/record by decile: 409 166 117 203 141 152 126 91 81 95
+2026-12-03T20:12:19 flushed 83231 records through slot 477069892 in 66.572353181s (799.9 us/record, 9623 deleted, 83339 hash changes, 278810288 value bytes); store blocked 39.67714ms
+2026-12-03T20:16:11 settle timing -- pre-images 215085 carried / 0 read (100.0% carried), prefetch 215085 keys, 8/8 readers ok, 47.5s; us/record by decile: 46 31 38 39 38 42 40 106 891 1148
+2026-12-03T20:16:11 flushed 173977 records through slot 477070938 in 162.394242125s (933.4 us/record, 39712 deleted, 194224 hash changes, 302073530 value bytes); store blocked 118.885921ms
+2026-12-03T20:19:43 settle timing -- pre-images 178613 carried / 0 read (100.0% carried), prefetch 178613 keys, 8/8 readers ok, 13.1s; us/record by decile: 29 26 25 42 29 34 138 195 199 196
+2026-12-03T20:19:43 flushed 161263 records through slot 477071866 in 74.407739504s (461.4 us/record, 15013 deleted, 158876 hash changes, 286361281 value bytes); store blocked 110.943964ms
+2026-12-03T20:23:12 settle timing -- pre-images 246996 carried / 0 read (100.0% carried), prefetch 246996 keys, 8/8 readers ok, 20.6s; us/record by decile: 24 22 22 22 21 25 141 253 222 943
+2026-12-03T20:23:12 flushed 224376 records through slot 477073702 in 132.646595221s (591.2 us/record, 19476 deleted, 216125 hash changes, 323153165 value bytes); store blocked 459.195156ms
+2026-12-03T20:25:48 settle timing -- pre-images 232101 carried / 0 read (100.0% carried), prefetch 232095 keys, 8/8 readers ok, 28.4s; us/record by decile: 59 61 59 57 106 193 196 216 217 203
+2026-12-03T20:25:48 flushed 211084 records through slot 477075172 in 115.536735866s (547.3 us/record, 20113 deleted, 205233 hash changes, 327049766 value bytes); store blocked 85.855688ms
+2026-12-03T20:27:11 settle timing -- pre-images 123455 carried / 0 read (100.0% carried), prefetch 123454 keys, 8/8 readers ok, 7.1s; us/record by decile: 70 73 85 44 62 82 52 62 65 177
+2026-12-03T20:27:11 flushed 106322 records through slot 477075698 in 42.831638992s (402.8 us/record, 16804 deleted, 111913 hash changes, 306199960 value bytes); store blocked 61.555792ms
+2026-12-03T20:29:55 settle timing -- pre-images 115762 carried / 0 read (100.0% carried), prefetch 115761 keys, 8/8 readers ok, 4.2s; us/record by decile: 46 49 40 39 39 42 40 41 39 34
+2026-12-03T20:29:55 flushed 100278 records through slot 477076209 in 56.890519485s (567.3 us/record, 14734 deleted, 102576 hash changes, 249749982 value bytes); store blocked 57.893825ms
+2026-12-03T20:32:10 settle timing -- pre-images 101379 carried / 0 read (100.0% carried), prefetch 101371 keys, 8/8 readers ok, 3.3s; us/record by decile: 51 42 38 35 35 35 37 36 34 124
+2026-12-03T20:32:10 flushed 82023 records through slot 477076559 in 37.927045726s (462.4 us/record, 18883 deleted, 92441 hash changes, 229565898 value bytes); store blocked 50.601522ms
+2026-12-03T20:35:23 settle timing -- pre-images 53291 carried / 0 read (100.0% carried), prefetch 53278 keys, 8/8 readers ok, 9.8s; us/record by decile: 417 300 258 220 194 216 253 164 170 222
+2026-12-03T20:35:23 flushed 42672 records through slot 477076751 in 79.128013521s (1854.3 us/record, 10505 deleted, 48352 hash changes, 172694537 value bytes); store blocked 21.125701ms
+2026-12-03T20:38:35 settle timing -- pre-images 123461 carried / 0 read (100.0% carried), prefetch 123456 keys, 8/8 readers ok, 10.4s; us/record by decile: 56 63 56 55 115 152 132 135 113 101
+2026-12-03T20:38:35 flushed 107451 records through slot 477077424 in 112.164220311s (1043.9 us/record, 14768 deleted, 109758 hash changes, 267197911 value bytes); store blocked 68.145355ms
+2026-12-03T20:40:12 settle timing -- pre-images 117731 carried / 0 read (100.0% carried), prefetch 117730 keys, 8/8 readers ok, 10.0s; us/record by decile: 64 74 62 105 119 115 117 119 120 113
+2026-12-03T20:40:12 flushed 103727 records through slot 477078115 in 59.426100654s (572.9 us/record, 13012 deleted, 103940 hash changes, 278281492 value bytes); store blocked 50.505412ms
+2026-12-03T20:45:49 settle timing -- pre-images 163373 carried / 0 read (100.0% carried), prefetch 163373 keys, 8/8 readers ok, 12.5s; us/record by decile: 24 39 59 64 52 63 150 160 157 148
+2026-12-03T20:45:49 flushed 153953 records through slot 477079103 in 80.893058665s (525.4 us/record, 7886 deleted, 142232 hash changes, 289938411 value bytes); store blocked 104.993206ms
+2026-12-03T20:49:20 settle timing -- pre-images 277171 carried / 0 read (100.0% carried), prefetch 277171 keys, 8/8 readers ok, 47.6s; us/record by decile: 28 27 53 137 128 110 94 46 969 588
+2026-12-03T20:49:20 flushed 245291 records through slot 477080939 in 140.786775169s (574.0 us/record, 26447 deleted, 245202 hash changes, 329248011 value bytes); store blocked 440.103867ms
+2026-12-03T20:52:17 settle timing -- pre-images 259222 carried / 0 read (100.0% carried), prefetch 259212 keys, 8/8 readers ok, 55.8s; us/record by decile: 61 55 60 71 90 301 265 246 927 836
+2026-12-03T20:52:17 flushed 229196 records through slot 477082689 in 157.867132528s (688.8 us/record, 29163 deleted, 232094 hash changes, 327238892 value bytes); store blocked 97.458002ms
+2026-12-03T20:54:32 settle timing -- pre-images 237813 carried / 0 read (100.0% carried), prefetch 237813 keys, 8/8 readers ok, 35.3s; us/record by decile: 62 58 59 62 69 100 329 342 309 942
+2026-12-03T20:54:32 flushed 210184 records through slot 477084168 in 131.485552824s (625.6 us/record, 27629 deleted, 212339 hash changes, 288962909 value bytes); store blocked 93.099435ms
+2026-12-03T20:56:39 settle timing -- pre-images 229917 carried / 0 read (100.0% carried), prefetch 229894 keys, 8/8 readers ok, 24.0s; us/record by decile: 29 28 26 56 47 51 71 295 348 968
+2026-12-03T20:56:39 flushed 204575 records through slot 477085765 in 113.800841802s (556.3 us/record, 24306 deleted, 205140 hash changes, 340807254 value bytes); store blocked 88.175065ms
+2026-12-03T20:59:30 settle timing -- pre-images 241988 carried / 0 read (100.0% carried), prefetch 241982 keys, 8/8 readers ok, 28.4s; us/record by decile: 60 62 57 51 49 42 93 319 329 940
+2026-12-03T20:59:30 flushed 208743 records through slot 477087282 in 134.500103112s (644.3 us/record, 31847 deleted, 215610 hash changes, 312789653 value bytes); store blocked 117.562537ms
+2026-12-03T21:02:19 settle timing -- pre-images 254962 carried / 0 read (100.0% carried), prefetch 254959 keys, 8/8 readers ok, 65.5s; us/record by decile: 74 80 73 75 63 131 275 284 872 791
+2026-12-03T21:02:19 flushed 224181 records through slot 477088945 in 151.589208513s (676.2 us/record, 28449 deleted, 228570 hash changes, 334896706 value bytes); store blocked 105.756538ms
+2026-12-03T21:04:47 settle timing -- pre-images 243542 carried / 0 read (100.0% carried), prefetch 243540 keys, 8/8 readers ok, 49.7s; us/record by decile: 68 60 75 67 130 240 252 249 833 749
+2026-12-03T21:04:47 flushed 215913 records through slot 477090526 in 145.178096413s (672.4 us/record, 27482 deleted, 217472 hash changes, 323414914 value bytes); store blocked 88.816245ms
+2026-12-03T21:07:15 settle timing -- pre-images 246759 carried / 0 read (100.0% carried), prefetch 246759 keys, 8/8 readers ok, 52.3s; us/record by decile: 30 25 32 30 139 196 192 183 726 636
+2026-12-03T21:07:15 flushed 224330 records through slot 477092303 in 136.675352291s (609.3 us/record, 21856 deleted, 220783 hash changes, 354110644 value bytes); store blocked 142.56703ms
+2026-12-03T21:09:33 settle timing -- pre-images 228204 carried / 0 read (100.0% carried), prefetch 228204 keys, 8/8 readers ok, 35.1s; us/record by decile: 27 26 25 135 133 140 134 143 748 97
+2026-12-03T21:09:33 flushed 211552 records through slot 477093938 in 124.829888511s (590.1 us/record, 16279 deleted, 202837 hash changes, 327269837 value bytes); store blocked 110.000036ms
+2026-12-03T21:11:52 settle timing -- pre-images 229067 carried / 0 read (100.0% carried), prefetch 229067 keys, 8/8 readers ok, 24.5s; us/record by decile: 35 71 64 66 64 64 69 59 564 541
+2026-12-03T21:11:52 flushed 212901 records through slot 477095701 in 113.870939675s (534.9 us/record, 15490 deleted, 201106 hash changes, 352883734 value bytes); store blocked 99.035206ms
+2026-12-03T21:14:22 settle timing -- pre-images 231882 carried / 0 read (100.0% carried), prefetch 231880 keys, 8/8 readers ok, 36.8s; us/record by decile: 41 57 63 172 182 171 165 176 526 123
+2026-12-03T21:14:22 flushed 205358 records through slot 477097269 in 113.595296958s (553.2 us/record, 23457 deleted, 202505 hash changes, 320905533 value bytes); store blocked 108.360449ms
+2026-12-03T21:17:11 settle timing -- pre-images 237533 carried / 0 read (100.0% carried), prefetch 237533 keys, 8/8 readers ok, 38.6s; us/record by decile: 31 30 53 133 126 131 151 130 812 506
+2026-12-03T21:17:11 flushed 213436 records through slot 477098838 in 128.714565926s (603.1 us/record, 22943 deleted, 209115 hash changes, 293797514 value bytes); store blocked 136.823184ms
+2026-12-03T21:19:31 settle timing -- pre-images 233504 carried / 0 read (100.0% carried), prefetch 233504 keys, 8/8 readers ok, 21.4s; us/record by decile: 50 45 44 47 53 52 48 44 523 615
+2026-12-03T21:19:31 flushed 212376 records through slot 477100193 in 113.448771829s (534.2 us/record, 20098 deleted, 204965 hash changes, 321381955 value bytes); store blocked 124.181579ms
+2026-12-03T21:22:02 settle timing -- pre-images 246350 carried / 0 read (100.0% carried), prefetch 246350 keys, 8/8 readers ok, 19.5s; us/record by decile: 50 45 42 42 44 48 46 45 418 544
+2026-12-03T21:22:03 flushed 207644 records through slot 477101302 in 109.872851703s (529.1 us/record, 37125 deleted, 218738 hash changes, 324756540 value bytes); store blocked 137.649598ms
+2026-12-03T21:24:46 settle timing -- pre-images 237585 carried / 0 read (100.0% carried), prefetch 237565 keys, 8/8 readers ok, 24.0s; us/record by decile: 70 68 73 79 70 73 77 66 422 34
+2026-12-03T21:24:46 flushed 222673 records through slot 477102596 in 115.519950089s (518.8 us/record, 13696 deleted, 209800 hash changes, 296666199 value bytes); store blocked 149.338889ms
+2026-12-03T21:27:19 settle timing -- pre-images 274484 carried / 0 read (100.0% carried), prefetch 274484 keys, 8/8 readers ok, 24.8s; us/record by decile: 41 42 45 44 44 43 61 542 30 518
+2026-12-03T21:27:19 flushed 186522 records through slot 477103772 in 111.253474423s (596.5 us/record, 87242 deleted, 251589 hash changes, 298582942 value bytes); store blocked 117.927957ms
+2026-12-03T21:30:03 settle timing -- pre-images 285611 carried / 0 read (100.0% carried), prefetch 285610 keys, 8/8 readers ok, 33.6s; us/record by decile: 30 33 39 36 38 36 35 455 459 509
+2026-12-03T21:30:03 flushed 142384 records through slot 477104560 in 124.902271173s (877.2 us/record, 142704 deleted, 269989 hash changes, 282723447 value bytes); store blocked 146.138107ms
+2026-12-03T21:33:11 settle timing -- pre-images 245582 carried / 1 read (100.0% carried), prefetch 245581 keys, 8/8 readers ok, 40.3s; us/record by decile: 95 97 91 114 120 94 104 78 809 77
+2026-12-03T21:33:11 flushed 123345 records through slot 477105239 in 162.277000484s (1315.6 us/record, 122036 deleted, 231491 hash changes, 256388958 value bytes); store blocked 169.514369ms
+2026-12-03T21:35:48 settle timing -- pre-images 205409 carried / 0 read (100.0% carried), prefetch 205401 keys, 8/8 readers ok, 32.8s; us/record by decile: 135 181 180 171 199 175 183 176 162 127
+2026-12-03T21:35:48 flushed 97924 records through slot 477105817 in 155.548997165s (1588.5 us/record, 107485 deleted, 193669 hash changes, 241120280 value bytes); store blocked 100.907104ms
+2026-12-03T21:37:28 settle timing -- pre-images 186060 carried / 0 read (100.0% carried), prefetch 186057 keys, 8/8 readers ok, 21.2s; us/record by decile: 51 95 144 132 131 142 146 144 136 129
+2026-12-03T21:37:29 flushed 101103 records through slot 477106422 in 99.772374945s (986.8 us/record, 84957 deleted, 174533 hash changes, 232218719 value bytes); store blocked 71.529528ms
+2026-12-03T21:38:58 settle timing -- pre-images 155029 carried / 0 read (100.0% carried), prefetch 155027 keys, 8/8 readers ok, 17.0s; us/record by decile: 48 63 139 142 143 149 134 156 127 128
+2026-12-03T21:38:58 flushed 93065 records through slot 477106898 in 88.838108651s (954.6 us/record, 61964 deleted, 144237 hash changes, 246961159 value bytes); store blocked 66.844508ms
+2026-12-03T21:41:34 settle timing -- pre-images 297922 carried / 0 read (100.0% carried), prefetch 297922 keys, 8/8 readers ok, 42.2s; us/record by decile: 38 65 96 107 97 78 36 464 417 499
+2026-12-03T21:41:34 flushed 140692 records through slot 477107827 in 117.316642863s (833.9 us/record, 156711 deleted, 280576 hash changes, 267732218 value bytes); store blocked 120.756406ms
+2026-12-03T21:47:43 settle timing -- pre-images 520633 carried / 0 read (100.0% carried), prefetch 520633 keys, 8/8 readers ok, 158.8s; us/record by decile: 29 26 32 31 301 594 717 352 675 495
+2026-12-03T21:47:44 flushed 282242 records through slot 477110541 in 172.626545043s (611.6 us/record, 233666 deleted, 483873 hash changes, 375711664 value bytes); store blocked 1.104339135s
+2026-12-03T21:53:49 settle timing -- pre-images 429223 carried / 0 read (100.0% carried), prefetch 429204 keys, 8/8 readers ok, 138.8s; us/record by decile: 54 78 71 77 66 814 434 826 421 804
+2026-12-03T21:53:51 flushed 357581 records through slot 477113934 in 231.743530711s (648.1 us/record, 65216 deleted, 380665 hash changes, 377735167 value bytes); store blocked 1.534147857s
+2026-12-03T21:57:53 settle timing -- pre-images 469243 carried / 0 read (100.0% carried), prefetch 469243 keys, 8/8 readers ok, 128.7s; us/record by decile: 59 43 44 46 268 304 330 638 656 367
+2026-12-03T21:57:53 flushed 278637 records through slot 477116080 in 174.578077234s (626.5 us/record, 189071 deleted, 435382 hash changes, 333802866 value bytes); store blocked 208.305711ms
+2026-12-03T22:03:38 settle timing -- pre-images 555245 carried / 0 read (100.0% carried), prefetch 555245 keys, 8/8 readers ok, 163.7s; us/record by decile: 28 30 29 28 526 273 589 535 597 318
+2026-12-03T22:03:38 flushed 252679 records through slot 477117960 in 219.619901747s (869.2 us/record, 300118 deleted, 524213 hash changes, 331447220 value bytes); store blocked 392.711116ms
+2026-12-03T22:09:16 settle timing -- pre-images 457945 carried / 0 read (100.0% carried), prefetch 457931 keys, 8/8 readers ok, 169.6s; us/record by decile: 90 108 101 119 117 764 743 530 757 408
+2026-12-03T22:09:17 flushed 286391 records through slot 477120013 in 258.043064388s (901.0 us/record, 168681 deleted, 416061 hash changes, 353174941 value bytes); store blocked 1.087277307s
+2026-12-03T22:13:45 settle timing -- pre-images 429114 carried / 0 read (100.0% carried), prefetch 429112 keys, 8/8 readers ok, 119.2s; us/record by decile: 104 95 102 106 98 311 755 426 401 835
+2026-12-03T22:13:45 flushed 295184 records through slot 477122016 in 222.331910584s (753.2 us/record, 132288 deleted, 390583 hash changes, 341634883 value bytes); store blocked 280.396372ms
+2026-12-03T22:18:51 settle timing -- pre-images 408249 carried / 0 read (100.0% carried), prefetch 408248 keys, 8/8 readers ok, 116.2s; us/record by decile: 111 104 96 115 108 307 406 733 462 802
+2026-12-03T22:18:54 flushed 364839 records through slot 477125476 in 219.537510257s (601.7 us/record, 38346 deleted, 357139 hash changes, 394368475 value bytes); store blocked 2.156345124s
+2026-12-03T22:23:33 settle timing -- pre-images 405052 carried / 0 read (100.0% carried), prefetch 405052 keys, 8/8 readers ok, 121.3s; us/record by decile: 102 80 90 94 88 438 435 444 828 426
+2026-12-03T22:23:33 flushed 245222 records through slot 477127427 in 196.111294735s (799.7 us/record, 158328 deleted, 372005 hash changes, 332818843 value bytes); store blocked 179.565841ms
+2026-12-03T22:28:42 settle timing -- pre-images 480456 carried / 1 read (100.0% carried), prefetch 480451 keys, 8/8 readers ok, 134.4s; us/record by decile: 81 94 82 85 188 329 624 348 642 630
+2026-12-03T22:28:42 flushed 328008 records through slot 477130460 in 200.015325834s (609.8 us/record, 147656 deleted, 434788 hash changes, 380323444 value bytes); store blocked 262.210808ms
+2026-12-03T22:34:12 settle timing -- pre-images 551179 carried / 0 read (100.0% carried), prefetch 551178 keys, 8/8 readers ok, 167.5s; us/record by decile: 53 59 56 59 571 303 541 557 545 554
+2026-12-03T22:34:13 flushed 267789 records through slot 477132670 in 224.093215035s (836.8 us/record, 280471 deleted, 513840 hash changes, 346238100 value bytes); store blocked 1.17357026s
+2026-12-03T22:39:26 settle timing -- pre-images 552981 carried / 0 read (100.0% carried), prefetch 552979 keys, 8/8 readers ok, 165.0s; us/record by decile: 60 56 58 61 527 316 533 550 540 527
+2026-12-03T22:39:26 flushed 274149 records through slot 477134917 in 237.551383185s (866.5 us/record, 274921 deleted, 513217 hash changes, 354902863 value bytes); store blocked 333.520646ms
+2026-12-03T22:44:23 settle timing -- pre-images 553445 carried / 0 read (100.0% carried), prefetch 553444 keys, 8/8 readers ok, 164.0s; us/record by decile: 49 61 74 61 516 294 536 559 541 284
+2026-12-03T22:44:24 flushed 258599 records through slot 477137143 in 234.982803401s (908.7 us/record, 293375 deleted, 517999 hash changes, 348477973 value bytes); store blocked 498.416834ms
+2026-12-03T22:49:46 settle timing -- pre-images 608950 carried / 0 read (100.0% carried), prefetch 608949 keys, 8/8 readers ok, 197.3s; us/record by decile: 43 53 54 55 496 477 520 588 482 494
+2026-12-03T22:49:57 flushed 277257 records through slot 477139659 in 248.800227947s (897.4 us/record, 329040 deleted, 570112 hash changes, 356495015 value bytes); store blocked 10.526044561s
+2026-12-03T22:55:48 settle timing -- pre-images 486652 carried / 129193 read (79.0% carried), prefetch 615845 keys, 8/8 readers ok, 193.2s; us/record by decile: 28 27 32 211 628 423 419 440 681 448
+2026-12-03T22:55:54 flushed 255165 records through slot 477141991 in 256.28917474s (1004.4 us/record, 353944 deleted, 577674 hash changes, 382482295 value bytes); store blocked 5.476777204s
+2026-12-03T22:59:22 settle timing -- pre-images 456428 carried / 0 read (100.0% carried), prefetch 456428 keys, 8/8 readers ok, 116.9s; us/record by decile: 36 34 32 35 278 542 526 273 502 561
+2026-12-03T22:59:22 flushed 195757 records through slot 477144188 in 200.205449151s (1022.7 us/record, 260411 deleted, 432707 hash changes, 319550005 value bytes); store blocked 183.083514ms
+2026-12-03T23:05:06 settle timing -- pre-images 560572 carried / 0 read (100.0% carried), prefetch 560571 keys, 8/8 readers ok, 185.5s; us/record by decile: 80 90 101 271 477 529 518 495 493 502
+2026-12-03T23:05:07 flushed 236616 records through slot 477146575 in 248.136107678s (1048.7 us/record, 321897 deleted, 526592 hash changes, 531707211 value bytes); store blocked 307.273922ms
+2026-12-03T23:09:55 settle timing -- pre-images 549576 carried / 0 read (100.0% carried), prefetch 549576 keys, 8/8 readers ok, 161.2s; us/record by decile: 60 34 30 227 535 427 447 516 439 421
+2026-12-03T23:09:56 flushed 236825 records through slot 477148709 in 237.057032316s (1001.0 us/record, 311262 deleted, 517651 hash changes, 398473072 value bytes); store blocked 488.619221ms
+2026-12-03T23:14:37 settle timing -- pre-images 530008 carried / 0 read (100.0% carried), prefetch 530008 keys, 8/8 readers ok, 145.4s; us/record by decile: 58 32 33 37 472 450 452 450 492 493
+2026-12-03T23:14:37 flushed 201710 records through slot 477150592 in 218.309897682s (1082.3 us/record, 327311 deleted, 501255 hash changes, 330236480 value bytes); store blocked 245.686285ms
+2026-12-03T23:18:40 settle timing -- pre-images 380453 carried / 0 read (100.0% carried), prefetch 380453 keys, 8/8 readers ok, 76.9s; us/record by decile: 71 44 42 45 44 201 323 613 328 619
+2026-12-03T23:18:40 flushed 162761 records through slot 477151993 in 157.537601097s (967.9 us/record, 216432 deleted, 360051 hash changes, 285526441 value bytes); store blocked 167.146668ms
+2026-12-03T23:24:06 settle timing -- pre-images 384780 carried / 7017 read (98.2% carried), prefetch 391797 keys, 8/8 readers ok, 98.7s; us/record by decile: 22 67 92 92 93 361 560 315 597 347
+2026-12-03T23:24:06 flushed 175856 records through slot 477153424 in 173.381039421s (985.9 us/record, 213343 deleted, 367826 hash changes, 273778931 value bytes); store blocked 182.064559ms
+2026-12-03T23:29:13 settle timing -- pre-images 391566 carried / 0 read (100.0% carried), prefetch 391566 keys, 8/8 readers ok, 88.7s; us/record by decile: 49 32 32 32 31 553 301 609 328 607
+2026-12-03T23:29:13 flushed 171701 records through slot 477154894 in 164.649363555s (958.9 us/record, 217517 deleted, 368179 hash changes, 313635248 value bytes); store blocked 202.567318ms
+2026-12-03T23:34:13 settle timing -- pre-images 384221 carried / 0 read (100.0% carried), prefetch 384221 keys, 8/8 readers ok, 82.4s; us/record by decile: 21 62 73 64 66 279 281 607 350 643
+2026-12-03T23:34:13 flushed 167118 records through slot 477156290 in 164.388890047s (983.7 us/record, 215138 deleted, 360654 hash changes, 274009152 value bytes); store blocked 168.590036ms
+2026-12-03T23:39:36 settle timing -- pre-images 390392 carried / 0 read (100.0% carried), prefetch 390392 keys, 8/8 readers ok, 77.9s; us/record by decile: 21 20 22 160 150 442 452 195 204 630
+2026-12-03T23:39:36 flushed 161962 records through slot 477157810 in 163.545367051s (1009.8 us/record, 226267 deleted, 367993 hash changes, 264432443 value bytes); store blocked 285.093107ms
+2026-12-03T23:45:05 settle timing -- pre-images 419423 carried / 0 read (100.0% carried), prefetch 419423 keys, 8/8 readers ok, 110.0s; us/record by decile: 61 54 51 57 305 305 553 341 570 622
+2026-12-03T23:45:10 flushed 177372 records through slot 477159231 in 187.362349963s (1056.3 us/record, 237849 deleted, 393798 hash changes, 333828643 value bytes); store blocked 4.762348214s
+2026-12-03T23:50:14 settle timing -- pre-images 358711 carried / 104461 read (77.4% carried), prefetch 463172 keys, 8/8 readers ok, 122.2s; us/record by decile: 57 40 37 44 270 531 532 312 555 488
+2026-12-03T23:50:14 flushed 173145 records through slot 477160630 in 195.860459275s (1131.2 us/record, 288006 deleted, 439599 hash changes, 312329859 value bytes); store blocked 267.013083ms
+2026-12-03T23:54:53 settle timing -- pre-images 394321 carried / 0 read (100.0% carried), prefetch 394321 keys, 8/8 readers ok, 85.4s; us/record by decile: 49 66 73 68 65 209 341 628 341 644
+2026-12-03T23:54:56 flushed 176030 records through slot 477162057 in 170.53994634s (968.8 us/record, 217042 deleted, 370429 hash changes, 265176130 value bytes); store blocked 3.50717011s
+2026-12-04T00:00:34 settle timing -- pre-images 358472 carried / 112932 read (76.0% carried), prefetch 471404 keys, 8/8 readers ok, 129.7s; us/record by decile: 39 62 123 118 328 453 280 534 537 288
+2026-12-04T00:00:38 flushed 185844 records through slot 477163471 in 206.490105317s (1111.1 us/record, 283895 deleted, 448930 hash changes, 273145160 value bytes); store blocked 4.044097863s
+2026-12-04T00:06:03 settle timing -- pre-images 327453 carried / 190488 read (63.2% carried), prefetch 517941 keys, 8/8 readers ok, 142.4s; us/record by decile: 47 39 44 46 470 490 281 519 528 517
+2026-12-04T00:06:07 flushed 220181 records through slot 477164838 in 211.757652231s (961.7 us/record, 295786 deleted, 493555 hash changes, 301301623 value bytes); store blocked 3.458402356s
+2026-12-04T00:11:23 settle timing -- pre-images 281768 carried / 170210 read (62.3% carried), prefetch 451967 keys, 8/8 readers ok, 106.8s; us/record by decile: 35 37 39 39 35 587 309 616 354 604
+2026-12-04T00:11:27 flushed 207440 records through slot 477166258 in 198.937432567s (959.0 us/record, 240019 deleted, 423674 hash changes, 309173659 value bytes); store blocked 4.022245153s
+2026-12-04T00:16:33 settle timing -- pre-images 257940 carried / 170945 read (60.1% carried), prefetch 428885 keys, 8/8 readers ok, 106.6s; us/record by decile: 61 44 45 45 41 314 645 390 589 320
+2026-12-04T00:16:37 flushed 201553 records through slot 477167748 in 189.828928755s (941.8 us/record, 225806 deleted, 405717 hash changes, 273144346 value bytes); store blocked 4.095428582s
+2026-12-04T00:22:29 settle timing -- pre-images 278259 carried / 170166 read (62.1% carried), prefetch 448425 keys, 8/8 readers ok, 112.2s; us/record by decile: 63 50 50 54 52 264 637 342 676 324
+2026-12-04T00:22:33 flushed 200352 records through slot 477169185 in 197.393748492s (985.2 us/record, 244962 deleted, 422585 hash changes, 312646239 value bytes); store blocked 4.181760596s
+2026-12-04T00:28:54 settle timing -- pre-images 299970 carried / 188960 read (61.4% carried), prefetch 488930 keys, 8/8 readers ok, 126.0s; us/record by decile: 52 42 41 47 241 301 547 301 693 330
+2026-12-04T00:28:58 flushed 219689 records through slot 477170664 in 201.320831059s (916.4 us/record, 264222 deleted, 459330 hash changes, 308887527 value bytes); store blocked 3.929989642s
+2026-12-04T00:35:11 settle timing -- pre-images 310024 carried / 172492 read (64.3% carried), prefetch 482511 keys, 8/8 readers ok, 135.1s; us/record by decile: 46 53 46 50 37 566 597 358 719 616
+2026-12-04T00:35:15 flushed 204416 records through slot 477172097 in 217.361667897s (1063.3 us/record, 274234 deleted, 455271 hash changes, 274583636 value bytes); store blocked 4.081549014s
