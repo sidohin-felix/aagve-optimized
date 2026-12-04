@@ -81,6 +81,22 @@ times out, which reads like a slow node rather than a disabled feature — and
 with no bank snapshot ever written the store's checkpoint marches past the
 newest bank and the node cannot start at all.
 
+**No `Restart=no` drop-in may survive.** The unit sets
+`Restart=on-failure` and `RestartSec=30` itself, and since `0048` that is load
+bearing: a lost write exits on purpose, and the whole value of exiting is the
+node returning at a checkpoint minutes old instead of drifting until Alpenglow
+will no longer let it replay its backlog. A `99-no-restart.conf` written for a
+supervised debugging run turns `0048` into a node that stops and stays stopped
+-- more honest than wedging silently, no cheaper. Check the effective value,
+never the unit file: `systemctl show solana -p Restart`. Found on blockchain3 on
+2026-12-04, two hours after `0048` was installed there.
+
+Do not fix it by adding a drop-in that re-asserts `Restart=on-failure`; the unit
+already says that. Delete the one overriding it. And do not clear `ExecStop` or
+force `SIGKILL` while in there: doing both once made every stop unclean, so
+`0027` never wrote a final fastboot bank snapshot and the store ended up ahead
+of every bank a restart could load, which cost a re-bootstrap.
+
 **Never enable `solana-fastboot.timer`.** `0041` replaced it with a flush every
 3,000 roots. Since `0043` it is destructive rather than redundant: the seam
 cuts at the boundary of the slot `0041` told it to expect and holds that cut, so
