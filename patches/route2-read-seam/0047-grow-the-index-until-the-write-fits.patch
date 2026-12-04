@@ -1,0 +1,144 @@
+From 79a8105251f7b4e1b5312a111691251e4b43aa4a Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 18:21:02 +0100
+Subject: [PATCH] Grow the index until the write fits, not once
+
+A lost write on 2026-12-04 took the node out: the index refused an insert, the handler grew the table once from 2^26 to 2^27, retried once, failed, and declared the write lost. In authoritative mode that stops the store serving, and replay with no accounts index to fall back on halts outright -- 32 minutes with no bank frozen while the node went on ingesting shreds and finalising blocks, so every external sign said healthy.
+
+One attempt was never a reasoned bound. TableFull is a statement about probe length, not free space: compact_index already records that inserts start failing above ~60 percent OCCUPANCY, and occupancy counts tombstones, so a table with plenty of free slots refuses inserts. Whether a single rebuild clears the offending chain is luck.
+
+Now up to INDEX_GROW_ATTEMPTS=4. Compaction is tried first when tombstones are present, because that is a rebuild at the same size where growing is a rebuild into twice the memory, and tombstones are the usual reason a table with free slots refuses. Four doublings is 16x the table; if that will not admit one key the problem is not capacity.
+
+The failure log now reports live, tombstones and occupancy rather than the slot count alone. The original message gave only slots, which is why the first failure was not diagnosable from the log -- the number that decides the outcome was the one it omitted.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 98 +++++++++++++++++++++++++++++------
+ 1 file changed, 82 insertions(+), 16 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 4d4f8862a..f00d4a89b 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -163,6 +163,26 @@ pub struct StateStoreSource {
+     report_every: u64,
+ }
+ 
++/// How many times a refused insert may grow or compact the index before the
++/// write is declared lost.
++///
++/// One was the old budget, and on 2026-12-04 it ended the node: the table had
++/// already reached 2^27 slots, a single further doubling did not admit the
++/// key, and the write was lost. In authoritative mode a lost write stops the
++/// store serving, and replay with no accounts index to fall back on simply
++/// halts -- 32 minutes with no blocks replayed before anyone looked, while the
++/// node went on ingesting shreds so every external sign said healthy.
++///
++/// One was never a reasoned bound. `TableFull` is a statement about probe
++/// length, not about free space: `compact_index`'s own doc records that an
++/// insert starts failing somewhere above 60% **occupancy**, and occupancy
++/// counts tombstones, so a table with plenty of free slots refuses inserts.
++/// Whether one rebuild clears the offending chain is luck.
++///
++/// Four doublings is 16x the table. If that does not admit one key the problem
++/// is not capacity and losing the write is the honest outcome.
++const INDEX_GROW_ATTEMPTS: usize = 4;
++
+ impl fmt::Debug for StateStoreSource {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("StateStoreSource")
+@@ -1109,29 +1129,75 @@ impl ShadowAccountSource for StateStoreSource {
+                 // Eviction bounds *memory*; it is not a remedy for a refused
+                 // insert. Those are different problems and 0031 conflated them.
+                 drop(guard);
+-                let slots = match self.store.write() {
+-                    Ok(mut guard) => guard.grow_index(),
+-                    Err(_) => {
++                // Keep going until it fits. See `INDEX_GROW_ATTEMPTS` for why
++                // one attempt was not a bound but a guess.
++                //
++                // Compaction comes first when tombstones are what is in the
++                // way: it is a rebuild at the SAME size, where growing is a
++                // rebuild into twice the memory, and tombstones are the usual
++                // reason a table with free slots refuses an insert. If that
++                // does not do it, double.
++                let mut placed = false;
++                for attempt in 1..=INDEX_GROW_ATTEMPTS {
++                    let (slots, note) = match self.store.write() {
++                        Ok(mut g) => {
++                            let before = g.index_report();
++                            if before.tombstones > 0 && attempt == 1 {
++                                let dropped = g.compact_index();
++                                (g.index_report().slots, format!("compacted {dropped} tombstones"))
++                            } else {
++                                (g.grow_index(), "grew".to_string())
++                            }
++                        }
++                        Err(_) => {
++                            self.lose_track("the store lock is poisoned");
++                            return;
++                        }
++                    };
++                    let Ok(g) = self.store.read() else {
+                         self.lose_track("the store lock is poisoned");
+                         return;
++                    };
++                    let outcome = g.put(retry.clone());
++                    let after = g.index_report();
++                    drop(g);
++                    match outcome {
++                        Ok(()) => {
++                            log::warn!(
++                                "state-store source: index full at slot {slot} ({e:?}); \
++                                 {note}, now {slots} slots, {:.1}% occupancy; placed on \
++                                 attempt {attempt}",
++                                after.occupancy * 100.0
++                            );
++                            self.index_grown.fetch_add(1, Ordering::Relaxed);
++                            placed = true;
++                            break;
++                        }
++                        Err(again) => {
++                            // Report occupancy, not just the slot count: the
++                            // number that decides whether an insert succeeds is
++                            // live plus tombstones, and the old message gave
++                            // neither, which is why the first failure was not
++                            // diagnosable from the log.
++                            log::warn!(
++                                "state-store source: attempt {attempt}/{} at slot {slot} \
++                                 failed after {note} to {slots} slots \
++                                 ({} live, {} tombstones, {:.1}% occupancy): {again}",
++                                INDEX_GROW_ATTEMPTS,
++                                after.live,
++                                after.tombstones,
++                                after.occupancy * 100.0
++                            );
++                        }
+                     }
+-                };
+-                log::warn!(
+-                    "state-store source: index full at slot {slot} ({e:?}); grew to {slots} slots"
+-                );
+-                let Ok(guard) = self.store.read() else {
+-                    self.lose_track("the store lock is poisoned");
+-                    return;
+-                };
+-                if let Err(e) = guard.put(retry) {
+-                    drop(guard);
++                }
++                if !placed {
+                     self.lose_track(&format!(
+-                        "put failed at slot {slot} even after growing to {slots} slots: {e}"
++                        "put failed at slot {slot} after {INDEX_GROW_ATTEMPTS} grow/compact \
++                         attempts"
+                     ));
+                     return;
+                 }
+-                drop(guard);
+-                self.index_grown.fetch_add(1, Ordering::Relaxed);
+             }
+             Err(state_store::StoreError::RamFull(e)) => {
+                 // A full *slab* is real memory pressure, and there eviction is
+-- 
+2.43.0
+
