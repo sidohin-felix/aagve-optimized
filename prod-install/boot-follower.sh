@@ -280,6 +280,42 @@ json.dump(d, open(p, "w"), indent=2)
   rm -f "$STATE"
 fi
 
+# --- about to bootstrap, by either route ----------------------------------
+#
+# Reached whenever there is no checkpoint, so `follower-up` is about to build
+# the store from an archive -- whether this run fetched that archive or found
+# it already there. Both cases need the same two things, and doing them only in
+# the fetch branch was a real gap: blockchain2 on 2026-12-04 was about to take
+# the archive-already-present path with no_snapshot_fetch still false.
+#
+# `no_snapshot_fetch=true`: Agave re-downloads any local snapshot older than
+# --maximum-local-snapshot-age (2500 slots). Leave fetching on and the node
+# boots a bank at a NEWER slot than the store's checkpoint, which is the
+# mismatch this whole procedure exists to cure.
+#
+# Clearing accounts/ and snapshots/snapshots/: the bank has to be rebuilt from
+# the archive so that the bank and the checkpoint are the same slot. A bank
+# snapshot left from an earlier run sits above the archive's slot.
+#
+# Guarded on HAVE_CP being 0 on purpose. On an ordinary restart the store HAS a
+# checkpoint, and accounts/ and the bank snapshots are what the node boots
+# from -- clearing them there would turn every restart into a re-bootstrap.
+if [ "$HAVE_CP" = 0 ]; then
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+if d["validator"].get("no_snapshot_fetch") is not True:
+    d["validator"]["no_snapshot_fetch"] = True
+    json.dump(d, open(p, "w"), indent=2)
+    print("changed")
+' "$CONFIG" | grep -q changed && say prep "no_snapshot_fetch=true (it was not)"
+  if [ -n "$(ls -A "$ACCOUNTS" 2>/dev/null)" ] || [ -n "$(ls -A "$SNAPSHOTS/snapshots" 2>/dev/null)" ]; then
+    rm -rf "${ACCOUNTS:?}"/* "${SNAPSHOTS:?}"/snapshots/* 2>/dev/null
+    say prep "cleared accounts/ and snapshots/snapshots/ so the bank is rebuilt from the archive"
+  fi
+fi
+
 # --- hand over ------------------------------------------------------------
 #
 # follower-up extracts, loads the store, verifies it against the checksum in
