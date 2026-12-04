@@ -1,8 +1,9 @@
 # A follower cannot replay a backlog Alpenglow has already timed out
 
-**Status:** diagnosed, not fixed, and probably not ours to fix. The recovery is
-a re-bootstrap. This is recorded because the symptom looks exactly like two
-failures we *have* fixed, and the usual diagnosis sends you the wrong way.
+**Status:** diagnosed, not fixed, and probably not ours to fix. The recovery
+used here was a re-bootstrap; a blockstore purge may be enough and is untested,
+see **The recovery**. This is recorded because the symptom looks exactly like
+two failures we *have* fixed, and the usual diagnosis sends you the wrong way.
 
 ## Why this one needs its own page
 
@@ -137,9 +138,42 @@ In order, and the first three are cheap:
 ## The recovery
 
 A fresh bootstrap near the tip — `dist/DEPLOY.md`, "Re-bootstrapping from the
-tip". There is no cheaper path: in authoritative mode the store *is* the state,
-so the bank cannot be fast-forwarded with a newer snapshot without rebuilding
-the store from that same snapshot.
+tip". A newer snapshot alone cannot fast-forward the bank: in authoritative
+mode the store *is* the state, so the bank and the checkpoint have to be the
+same slot, which means rebuilding the store from that same snapshot.
+
+**But try purging the blockstore above the root first.** This page originally
+said there was no cheaper path, and the numbers do not support that:
+
+| | gap at node start | outcome |
+| --- | --- | --- |
+| 2026-12-04 morning, after a bootstrap | ~19,750 slots | caught up, tip in 68 min |
+| 2026-12-04 afternoon, after a restart | ~21,000 slots | wedged, 0 slots in 35 min |
+
+Those are far too close together for the distance to be what decides it. A node
+19,750 slots behind replayed its way to the tip at up to 18 slots/s the same
+day. So "too far behind to catch up" is the wrong model.
+
+What differed is the **blockstore**, not the gap:
+
+- In the morning the blockstore was freshly fetched and empty above the root.
+  Repair requested root+1, got it, replay froze it, the root advanced, and the
+  loop turned. Every block arrived in order and was replayed on arrival.
+- In the afternoon the blockstore held 144,457 slots, 120,611 of them rooted,
+  and roughly 22,000 **unrooted blocks already sitting above the root** — put
+  there by the 32 minutes of shred ingestion while replay was dead. Repair
+  therefore never asks for them (it already has them) and votor skips them
+  (they are stale), so nothing drives replay forward at all.
+
+If that reading is right, `agave-ledger-tool purge <root+1> <max>` followed by a
+restart puts the node back in the morning's configuration for the cost of a
+purge rather than a two-hour re-bootstrap, and repair walks forward from the
+root as it did then.
+
+**This is a hypothesis, not a result.** It was not tested on 2026-12-04 —
+blockchain3's blockstore had already been wiped by the time the contradiction in
+the two numbers was noticed. Test it the next time this happens, before
+committing to the long path, and record what it does here.
 
 ## Open problems
 
