@@ -439,8 +439,26 @@ follower-up [bootstrap] hash matches the archive filename
 state-store source: opened ..., checkpoint Some(N), serving=true authoritative=true
 ```
 
-Re-enable the fastboot timer once the node is replaying, not before: a
-snapshot request during the bootstrap is noise at best.
+**Do not re-enable the fastboot timer.** This instruction used to say to turn
+it back on once the node was replaying, and that is now wrong twice over.
+`0041` replaced the timer with a flush every 3,000 roots, so leaving both
+enabled re-adds a 5-minute trigger that defeats the slot cadence -- and
+`OnUnitActiveSec` is a systemd *list*, so the shortest interval wins and the
+unit's own `5min` keeps firing whatever a drop-in says.
+
+Worse, since `0043` the timer is not merely redundant but destructive. The
+seam takes its cut at the boundary of the slot `0041` told it to expect, and
+holds it. A timer-driven request names whatever slot ABS happens to be at, so
+`settle_through` finds a cut tagged for a different slot, **hands it back**,
+takes a fresh one, and has it refused by `flush_write` for reaching past the
+label. The node would settle nothing and log a discard every five minutes.
+
+Check it is off before the final start, and check with `systemctl show`
+rather than by reading the drop-in:
+
+```bash
+systemctl is-enabled solana-fastboot.timer; systemctl show solana-fastboot.timer -p OnUnitActiveSec
+```
 
 ### Pairing the incremental instead of deleting it
 
