@@ -1,0 +1,582 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2.6cm]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{microtype}
+% Long typewriter identifiers (generate_index_from and friends) cannot be
+% hyphenated; let TeX stretch a line rather than run into the margin.
+\emergencystretch=2.5em
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepgfplotslibrary{groupplots}
+
+% One palette, used by every figure, so the charts read as one system.
+\definecolor{cBefore}{HTML}{B4543A}
+\definecolor{cAfter}{HTML}{2E6F6A}
+\definecolor{cRef}{HTML}{8A8A8A}
+\definecolor{cAccent}{HTML}{3D5A80}
+
+\newcommand{\slotsps}{slots\,s\textsuperscript{--1}}
+\newcommand{\us}{\textmu s}
+
+\title{Running a Mainnet Solana Follower Without an Accounts Index\\
+\large An authoritative account store at tier three of the load path}
+\author{aagve-migration}
+\date{4 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Agave keeps one index entry in RAM for every account that exists on the Solana
+mainnet chain. At roughly $1.23\times10^{9}$ accounts that index is on the
+order of $100$--$150$\,GB, and the client's documented minimum host
+specification is $256$\,GB of RAM. This project replaces that index, and the
+append-vec storage underneath it, with a single collapsed account store keyed
+by public key: an $8$-byte-per-entry ``coloured pointer'' index over the
+accounts currently resident in RAM, backed by an MDBX B+tree on NVMe whose own
+interior pages serve as the index for cold state. The node runs in
+\emph{authoritative} mode: no append-vec is written and no accounts-index entry
+is made, at write time or at startup. The result is a verifying mainnet
+follower that tracks the chain tip on a $61$\,GB host shared with two other
+blockchain nodes, and whose computed blocks have been checked equal to the
+cluster's. This note records the rationale, the specific techniques that
+removed the memory, the measurements that support the claims, and what remains
+unsolved.
+\end{abstract}
+
+\section{Rationale}
+
+\subsection{Where the memory goes}
+
+Agave's accounts index is unbounded by default. The
+\texttt{--accounts-index-limit} flag defaults to \emph{unlimited}, which
+selects \texttt{IndexLimit::InMemOnly}; the disk-backed index exists in the
+codebase but is only ever constructed for \texttt{IndexLimit::Threshold}. The
+practical consequence is that every index entry is held in memory for the life
+of the process. The flag's available settings run
+$25/50/100/200/400/800$\,GB, and that ceiling is itself informative about the
+scale the client expects.
+
+Table~\ref{tab:budget} gives the host memory budget before and after this work.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lll}
+\toprule
+Consumer & Stock Agave & This project \\
+\midrule
+accounts-db write cache & $15$\,GB (compiled default) & $2$\,GB \\
+accounts index & unlimited; entire index in RAM & not built \\
+this store, $33.5$\,M resident accounts & --- & ${\sim}9$\,GB \\
+\bottomrule
+\end{tabular}
+\caption{Where the memory goes. The middle column is the stock configuration;
+the right column is the authoritative-mode follower.}
+\label{tab:budget}
+\end{table}
+
+\subsection{The objective, stated so it can fail}
+
+Run a \emph{verifying} mainnet follower --- one that replays every block and
+computes the same bank hashes as the cluster --- on a $64$\,GB host, with the
+account state served entirely from our own store. Verifying is the load-bearing
+word. A node that merely keeps up without checking its own arithmetic proves
+nothing, so the accounts lattice hash is maintained continuously and the bank
+hash it feeds is compared against the cluster's.
+
+\subsection{Why a collapsed store, and what it costs}
+
+Agave's append-vecs are an append-only log of account versions; the index maps
+a public key to the newest version's location. Our store is instead \emph{one
+collapsed view keyed by public key}: exactly one current value per account,
+updated in place. That is what makes an $8$-byte index entry sufficient, and it
+is also the design's central liability, which Section~\ref{sec:open} returns
+to: a collapsed view \textbf{cannot be rolled back to an earlier slot}, because
+the intermediate values are not retained. Every correctness problem encountered
+in this work descends from that one property.
+
+\section{How the memory was removed}
+
+\subsection{Coloured pointers, borrowed from ZGC}
+
+The central technique is not ours. It is the one the JVM's Z Garbage Collector
+uses, applied to a different problem.
+
+ZGC stores collector metadata \emph{inside} the unused high bits of a $64$-bit
+object pointer --- the \emph{colour}: marked, remapped, finalizable --- so that
+a thread learns an object's state from the reference it already holds, without
+dereferencing the object or touching a header. A load barrier reads the colour
+and acts on it. Changing the state of a billion objects is then a question of
+how pointers are interpreted, not of visiting a billion objects.
+
+The problem here has the same shape. Agave must know, for every account,
+whether it is resident, where it lives, whether it has unflushed changes, and
+whether it may be evicted --- and the naive encoding of that is a key, a
+location, and a pile of flags per account, which is precisely the
+${\sim}100$\,GB being removed. So the metadata is packed into the pointer
+instead:
+
+\begin{center}
+\begin{tikzpicture}[x=1.03mm,y=5.4mm,font=\footnotesize]
+  \definecolor{fTier}{HTML}{3D5A80}
+  \definecolor{fFlag}{HTML}{B4543A}
+  \definecolor{fFp}{HTML}{6B8F71}
+  \definecolor{fAddr}{HTML}{2E6F6A}
+  % 64 bits wide, drawn MSB-left
+  \fill[fTier]  (0,0)  rectangle (4,1);
+  \fill[fFlag]  (4,0)  rectangle (10,1);
+  \fill[fFp]    (10,0) rectangle (32,1);
+  \fill[fAddr]  (32,0) rectangle (128,1);
+  \draw[white,thick] (4,0)--(4,1) (10,0)--(10,1) (32,0)--(32,1);
+  \draw (0,0) rectangle (128,1);
+  \node[white] at (2,0.5)   {\tiny 2};
+  \node[white] at (7,0.5)   {\tiny 3};
+  \node[white] at (21,0.5)  {fingerprint, 11};
+  \node[white] at (80,0.5)  {arena slot, 48 bits};
+  \node[anchor=south] at (2,1.05)  {\tiny tier};
+  \node[anchor=south] at (7,1.08)  {\tiny D\,R\,P};
+  \node[anchor=north,fTier] at (2,-0.1) {\tiny 63};
+  \node[anchor=north,fAddr] at (128,-0.1) {\tiny 0};
+\end{tikzpicture}
+\end{center}
+
+The payoffs are the same ones ZGC gets, in storage terms rather than
+collection terms:
+
+\begin{itemize}
+  \item \textbf{State without dereference.} The tier bits say whether an
+  account is resident, known-absent, being loaded, or a tombstone, without
+  following the pointer. A negative-cache hit therefore costs no disk read and
+  no record access at all.
+  \item \textbf{One CAS mutates state and location together.} The entry is a
+  single word, so marking dirty, setting referenced for CLOCK, and repointing
+  at a new record are all one atomic operation. No entry needs a lock, and a
+  reader can never observe a torn entry. Lookups take no locks whatsoever.
+  \item \textbf{The fingerprint kills the probe cost.} Eleven bits of hash let
+  an open-addressed probe reject a wrong slot without touching the record to
+  compare a $32$-byte key. Measured false-positive rate: $0.033\%$.
+  \item \textbf{Zero is a valid empty table.} An all-zero word means empty, so
+  a hundreds-of-megabytes table can be mapped lazily rather than written once.
+\end{itemize}
+
+The one structural difference is worth stating: ZGC colours a pointer to an
+object that already exists in the heap it manages. Here the $48$-bit field
+addresses a slot in our own record arena, and the account's real identity --- the
+public key --- is kept only in the record, never in the index. That is what
+takes the entry from $40+$ bytes to $8$, and it is only sound because the
+fingerprint makes a full key compare rare enough to afford.
+
+\medskip
+The index entry is therefore a single $64$-bit word, mutated only by
+compare-and-swap so that readers never observe a torn entry and no entry needs
+a lock:
+
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+Field & Bits & Purpose \\
+\midrule
+tier & $2$ & RAM / absent / in-flight / tombstone \\
+dirty, referenced, pinned & $3$ & settle bookkeeping and CLOCK eviction \\
+fingerprint & $11$ & skip a full key compare on a probe miss \\
+arena slot & $48$ & where the record lives \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two choices matter. First, an all-zero word means \emph{empty}, so a freshly
+zeroed allocation is already a valid empty table --- which matters when the
+table is hundreds of megabytes, because it can then be mapped lazily rather
+than written once up front. Second, the index covers only accounts
+\emph{resident in RAM}. Everything else is found on NVMe. An active set of
+$50$\,M accounts therefore costs about $400$\,MB of index, against the
+${\sim}100$\,GB Agave would spend indexing a billion accounts --- a reduction of
+roughly $250\times$ on that line item.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.2cm, height=4.6cm,
+  xbar, xmode=log,
+  xmin=0.2, xmax=400,
+  xlabel={RAM for the account index (GB, log scale)},
+  symbolic y coords={Ours, Agave},
+  ytick={Agave,Ours}, y dir=reverse,
+  nodes near coords, nodes near coords align={horizontal},
+  point meta=explicit symbolic,
+  enlarge y limits=0.6,
+  bar width=15pt,
+  axis lines*=left, tick align=outside,
+  xmajorgrids, grid style={cRef!30},
+]
+\addplot[fill=cBefore,draw=cBefore] coordinates {(100,Agave) [100 GB]};
+\addplot[fill=cAfter,draw=cAfter]  coordinates {(0.4,Ours)  [0.4 GB]};
+\end{axis}
+\end{tikzpicture}
+\caption{The line item this project exists to remove. Agave indexes every
+account on chain (${\sim}1.23\times10^{9}$) in RAM; the coloured-pointer index
+covers only the resident set, at $8$ bytes an entry --- ${\sim}400$\,MB for a
+$50$\,M active set. Roughly $250\times$ less, on a log axis.}
+\label{fig:indexram}
+\end{figure}
+
+\subsection{Let the B+tree be the index}
+
+Cold state needs no RAM index at all, because MDBX's own interior pages already
+are one. The question was how large those interior pages are at mainnet scale.
+Measured on real data and extrapolated to $10^{9}$ accounts, the branch pages
+come to about $3.3$\,GB, against the design note's prediction of $5$--$6$\,GB
+(Table~\ref{tab:btree}). The whole store extrapolates to roughly $690$\,GB,
+inside the design's $500$--$750$\,GB range.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+Value size & Accounts & Accounts/leaf & Bytes/account & Branch pages at $10^{9}$ \\
+\midrule
+$200$\,B & $3{,}000{,}000$ & $13.0$ & $318$ & $3.3$\,GB \\
+$500$\,B & $1{,}000{,}000$ & $6.0$ & $690$ & $3.5$\,GB \\
+$8$\,KB & $100{,}000$ & $88.0$ & $12{,}335$ & $0.5$\,GB \\
+\bottomrule
+\end{tabular}
+\caption{Measured B+tree structure. The branch share of tree pages is
+${\sim}1.04\%$ at small values, which is what makes keeping the index out of RAM
+viable.}
+\label{tab:btree}
+\end{table}
+
+\subsection{Authoritative mode, at both ends}
+
+Switching off the index at write time is the obvious half and the insufficient
+one. \texttt{generate\_index\_from} runs at startup and populates the index
+directly, before replay begins, by scanning every append-vec. A node with only
+the write bypass therefore builds the entire index once and then stops using
+it --- paying all of the memory and none of the benefit. Both paths had to be
+bypassed. Startup now answers Agave's index-generation query from four
+metadata keys the store already maintains, in $8.3$\,s, replacing a scan
+measured at $2{,}237$\,s on a $190$\,GB store.
+
+\subsection{Share the account buffer instead of copying it}
+
+Account data is held as \texttt{Arc<Vec<u8>>} rather than \texttt{Box<[u8]>}.
+With an owned box, the read path copied each account twice --- once cloning the
+record out of the RAM tier, once more into the \texttt{AccountSharedData} that
+Agave wants --- and those two memcpys dominated replay: $1.94$\,M minor page
+faults per slot, about $7.75$\,GB of fresh anonymous memory touched per slot,
+with page allocation and zeroing consuming $80\%$ of process CPU while only
+$8\%$ was in validator code. Sharing the allocation raised replay throughput
+$21.9\times$ over control, to $12.19$~\slotsps{} against a cluster rate of
+$4.87$.
+
+\subsection{Carry the pre-image instead of reading it back}
+
+Committing a batch requires each account's \emph{previous} value, for the
+subtractive half of the lattice hash and for the running totals. Read back from
+the tree, that was $200{,}000$--$400{,}000$ random reads per cycle in a
+$523$\,GB B+tree. Since the write path has already displaced that value, it
+carries it forward in the record. In steady state the previous value is then a
+struct field rather than a disk read. The carry rate is also, unexpectedly, the
+cheapest memory-pressure gauge in the system: a value only arrives at the
+commit as \emph{unknown} if CLOCK evicted its predecessor between two writes,
+so the miss count \emph{is} the arena eviction count.
+
+\subsection{Lattice hashing, so the hash never needs a rescan}
+
+The accounts lattice hash is additive and subtractive, so per-account deltas
+telescope: the hash of the whole state is maintained incrementally from the
+changes in each batch, and never requires a full pass. It is the correctness
+oracle for everything above --- verified equal to a real validator's recorded
+hash, and checked against a full rescan after every commit in the test suite.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=13.2cm, height=6.0cm,
+  ybar=2pt,
+  ymin=0, ymax=14,
+  ylabel={replay throughput (\slotsps{})},
+  symbolic x coords={%
+    {ZFS cache mode},{Buffer sharing},{Switch-walk bound}},
+  xtick=data, x tick label style={align=center,font=\footnotesize},
+  bar width=17pt,
+  nodes near coords, nodes near coords style={font=\scriptsize},
+  legend style={at={(0.02,0.97)},anchor=north west,font=\footnotesize,draw=none,fill=none},
+  axis lines*=left, tick align=outside,
+  ymajorgrids, grid style={cRef!30},
+]
+\addplot[fill=cBefore,draw=cBefore] coordinates
+  {({ZFS cache mode},0.248) ({Buffer sharing},0.557) ({Switch-walk bound},3.15)};
+\addplot[fill=cAfter,draw=cAfter] coordinates
+  {({ZFS cache mode},1.465) ({Buffer sharing},12.19) ({Switch-walk bound},10.41)};
+\draw[cRef,thick,dashed] ({axis cs:{ZFS cache mode},4.87}) --
+                         ({axis cs:{Switch-walk bound},4.87});
+\node[cRef,anchor=south east,font=\scriptsize] at ({axis cs:{Switch-walk bound},4.87}) {cluster rate 4.87};
+\legend{before, after}
+\end{axis}
+\end{tikzpicture}
+\caption{Three measured interventions, each before and after. They are
+\emph{not} cumulative --- each was measured against a different state of the
+system --- so the figure shows three independent factors of $5.9\times$,
+$21.9\times$ and $3.3\times$ rather than their product. The dashed line is the
+cluster's own slot rate: anything above it closes the gap, anything below it
+falls behind however good the other numbers look.}
+\label{fig:replay}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+  group style={group size=2 by 1, horizontal sep=2.4cm},
+  width=6.2cm, height=4.8cm,
+  axis lines*=left, tick align=outside,
+  ymajorgrids, grid style={cRef!30},
+]
+\nextgroupplot[
+  ybar, ymode=log, ymin=3, ymax=20000,
+  ylabel={index generation (s, log)},
+  symbolic x coords={Scan, Metadata}, xtick={Scan,Metadata},
+  bar width=20pt,
+  % nodes near coords on a log axis labels the LOGARITHM unless the meta is
+  % given explicitly -- it printed 7.71 and 2.12 for 2237 and 8.3.
+  point meta=explicit symbolic,
+  nodes near coords, nodes near coords style={font=\scriptsize},
+]
+\addplot[fill=cBefore,draw=cBefore] coordinates {(Scan,2237) [2{,}237\,s]};
+\addplot[fill=cAfter,draw=cAfter]  coordinates {(Metadata,8.3) [8.3\,s]};
+
+\nextgroupplot[
+  xlabel={concurrent readers}, ylabel={4\,KiB IOPS},
+  xmin=0.5, xmax=8.5, ymin=0, ymax=90000,
+  scaled y ticks=false, yticklabel style={/pgf/number format/fixed},
+  mark size=1.8pt,
+]
+\addplot[cAccent,thick,mark=*] coordinates {(1,8477) (8,82185)};
+\addplot[cRef,dashed,thick] coordinates {(1,8477) (8,67816)};
+\node[cAccent,anchor=east,font=\scriptsize] at (axis cs:8,82185) {9.7$\times$};
+\node[cRef,anchor=north west,font=\scriptsize] at (axis cs:4.2,33000) {linear};
+\end{groupplot}
+\end{tikzpicture}
+\caption{Left: startup index generation, answered from four metadata keys
+instead of scanning every storage file --- ${\sim}270\times$, paid on every
+start. Right: the device scales almost linearly with concurrent readers, which
+is why the commit path issues reads from eight threads rather than one; a
+serial read path leaves $8/9$ of the hardware idle.}
+\label{fig:startup}
+\end{figure}
+
+\section{Why this is an achievement}
+
+The claim is narrow and checkable: \emph{a verifying mainnet follower, with no
+accounts index and no append-vecs, tracking the chain tip on a $61$\,GB host
+shared with two other blockchain nodes.} Agave's documented minimum is
+$256$\,GB. Four pieces of evidence support it.
+
+\paragraph{It computes the cluster's blocks.} At slot $477{,}340{,}375$ the
+node's own blockhash was
+\texttt{519Ps3BMDTSgrZ4GRp5KHuPJmCd1w1yZHJ9hqxZergzc}, identical to the value
+the cluster reports for that slot. Across the run there were zero bank-hash
+mismatches, zero dead slots, zero lost writes.
+
+\paragraph{It tracks the tip.} From a cold store at slot $477{,}283{,}698$ the
+node closed a ${\sim}32{,}000$-slot deficit in $68$ minutes, peaking at
+$+18.01$~\slotsps{} net against the cluster, then held the tip with a gap of
+$1$--$2$ slots at exactly cluster rate ($4.68$~\slotsps{}).
+
+\paragraph{It restarts.} An authoritative store whose contents disagree with
+its recorded checkpoint cannot be booted at all, so restartability is the real
+test of the write path. Two consecutive clean restarts were performed, each
+verified beforehand: checkpoint slot equal to the newest bank snapshot, and the
+store's capitalization equal to the bank's to the lamport
+($638{,}649{,}751{,}510{,}788{,}132$). On boot, the data length generated from
+the store matched the snapshot's exactly ($355{,}158{,}849{,}241$).
+
+\paragraph{It starts quickly.} Index generation takes $8.3$\,s from metadata
+instead of a $2{,}237$\,s scan --- a startup cost reduction of about $270\times$,
+on every start.
+
+\section{Metrics}
+
+Table~\ref{tab:metrics} collects every figure quoted in this note in one place.
+Each row is an observation on a mainnet node or a benchmark against real data.
+The two exceptions are marked: the B+tree sizes in Table~\ref{tab:btree} are
+extrapolations from measured structure, and the ${\sim}100$\,GB index figure is
+Agave's own documented scale rather than something measured here.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{llr}
+\toprule
+Area & Quantity & Measured \\
+\midrule
+Index & entry size & $8$\,B \\
+      & $50$\,M active accounts & ${\sim}400$\,MB \\
+      & lookup, hit, $1$ thread & $19.2$\,M\,op/s \\
+      & lookup, $8$ threads & $15.5$\,M\,op/s \\
+      & insert & $18.7$\,M\,op/s \\
+      & evict & $64.9$\,M\,op/s \\
+      & fingerprint false positives & $0.033\%$ \\
+\midrule
+Churn & distinct accounts written per slot & $1{,}086$ \\
+      & design assumption & $50{,}000$ \\
+      & dedup ratio over $150$ slots & $0.308$ \\
+\midrule
+Store & records loaded at bootstrap & $1.23\times10^{9}$ \\
+      & bootstrap load time & $4{,}403$\,s \\
+      & file size / on disk after lz4 & $518$\,GB / ${\sim}216$\,GB \\
+      & lz4 compression ratio & $2.4\times$ \\
+\midrule
+Replay & \texttt{primarycache=metadata} vs \texttt{=all} & $0.248$ vs $1.465$~\slotsps{} \\
+       & buffer sharing (patch 0023) & $12.19$~\slotsps{}, $21.9\times$ control \\
+       & page-fault reduction (patch 0022) & $1.85\times$ replay, $-54\%$ faults \\
+       & bounded switch walk (patch 0039) & $3.15 \to 10.41$~\slotsps{} \\
+       & at the tip & gap $1$--$2$ slots at $4.68$~\slotsps{} \\
+\midrule
+Storage & ledger dataset $32$K $\to$ $16$K recordsize & $130.1 \to 113.3$~\us{}/read \\
+        & random $4$\,KiB IOPS, $1 \to 8$ threads & $8{,}477 \to 82{,}185$ \\
+        & ARC $8 \to 16$\,GiB, demand-data hit rate & $75\% \to 99\%$ \\
+\midrule
+Commit & records per cycle ($3{,}000$ roots) & ${\sim}250{,}000$ \\
+       & cycle duration & $105$--$175$\,s \\
+       & dedup curve flattens at & ${\sim}3{,}000$ slots \\
+       & write amplification vs encoded values & $20.4\times$ \\
+\midrule
+Startup & index generation, metadata fast path & $8.3$\,s \\
+        & the scan it replaces & $2{,}237$\,s \\
+\bottomrule
+\end{tabular}
+\caption{Measured figures. Every row is an observation on a mainnet node or a
+benchmark against real data, not a projection, except the B+tree
+extrapolations in Table~\ref{tab:btree}.}
+\label{tab:metrics}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=12.4cm, height=5.0cm,
+  xlabel={batch window (slots)}, ylabel={records written per slot},
+  xmin=0, xmax=3600, ymin=0, ymax=220,
+  axis lines*=left, tick align=outside,
+  ymajorgrids, grid style={cRef!30},
+  mark size=1.7pt,
+  legend style={at={(0.98,0.97)},anchor=north east,font=\footnotesize,draw=none,fill=none},
+]
+\addplot[cAccent,thick,mark=*] coordinates
+  {(476,196) (605,167) (929,151) (2146,130) (2714,104) (3393,105)};
+\addlegendentry{measured}
+\draw[cBefore,thick,dashed] (axis cs:2700,0) -- (axis cs:2700,220);
+\node[cBefore,anchor=south west,font=\scriptsize,rotate=90] at (axis cs:2700,8) {curve flattens};
+\end{axis}
+\end{tikzpicture}
+\caption{Why the commit cadence is $3{,}000$ slots. An account written in
+several slots is committed once, so a longer window amortises: $196$ records
+per slot at a $476$-slot window falls to $104$ at $2{,}714$. Above
+${\sim}2{,}700$ the curve is flat, so a longer window buys no throughput and
+costs linearly more pinned memory and crash exposure. $3{,}000$ takes all of
+the dedup and none of that.}
+\label{fig:dedup}
+\end{figure}
+
+\section{What this does not prove}
+
+\begin{itemize}
+  \item \textbf{It is a follower, not a validator.} It does not vote, produce
+  blocks, or serve repair. It verifies and tracks.
+  \item \textbf{\texttt{getProgramAccounts} does not work}, and will not. That
+  call is answered from the index's secondary owner map; this store is keyed by
+  public key alone. The node refuses to enter authoritative mode unless the
+  operator acknowledges this explicitly.
+  \item \textbf{One node, one configuration.} Every figure above comes from a
+  single host. A second node is in preparation on hardware whose pool was
+  created with $512$-byte sectors (\texttt{ashift=9}) rather than $4$\,KiB; all
+  storage tuning here was measured at \texttt{ashift=12} and the penalty is
+  unquantified.
+  \item \textbf{Memory pressure is managed, not eliminated.} The reference host
+  runs with ${\sim}12$\,GB of the validator's pages in swap. It tracks the tip
+  through that, but the headroom is not large.
+\end{itemize}
+
+\section{Open problems and next steps}
+\label{sec:open}
+
+\subsection{The commit is the remaining cost}
+
+A commit cycle writes ${\sim}250{,}000$ records in $105$--$175$\,s, split
+roughly evenly between the record loop and the MDBX transaction commit. Write
+amplification against the encoded values is $20.4\times$ --- $52.7$\,KB of
+device writes per $2{,}654$-byte record --- which is one leaf page per record at
+$1.23\times10^{9}$ records. Whether a smaller MDBX page size improves this is
+open; the analogous ZFS \texttt{recordsize} experiment was predicted to help
+and measured not to, so the question deserves a benchmark rather than an
+argument.
+
+\subsection{Commit liveness under load}
+
+The checkpoint a commit records must describe exactly the state it commits.
+Agave's own comment in \texttt{handle\_snapshot\_requests} names the condition
+that breaks this: the routine accounts-cache flush can advance past the
+snapshot slot once more than \texttt{MAX\_CACHE\_SLOT} rooted slots have
+accumulated, which happens when the node is far behind. The store then holds
+writes above the slot it is being asked to label, and because a collapsed view
+cannot represent an earlier slot, the only correct action is to \emph{refuse}
+the commit. The guard that does so is in place and has refused nothing in
+normal operation. Avoiding the condition altogether is a throughput problem,
+which reframes the commit cost above as a correctness enabler rather than a
+performance nicety.
+
+Three attempts to make the commit succeed in that state --- by cutting the
+batch at a slot boundary and holding it --- were built, measured inert, and
+reverted. The mechanism could not work: the commit and the account-write
+application share one thread, so a commit waiting for a write-path boundary
+blocks the only thread that could reach it.
+
+\subsection{The memory safety valve}
+
+If commits stop landing, the dirty set grows without bound. A valve commits
+anyway at a slot with no bank snapshot, bounding memory at the cost of
+requiring a rebuild --- and saying so in its own error message. It is a
+deliberate trade against being killed by the OOM reaper, and it is reached only
+after roughly $16$ missed cycles (${\sim}2.8$ hours). It remains the one path
+that can produce an unbootable store from correct contents.
+
+\subsection{Next steps, in order}
+
+\begin{enumerate}
+  \item Benchmark MDBX page size against the $20.4\times$ write amplification.
+  \item Close the safety-valve path so it cannot record a checkpoint without a
+  matching bank.
+  \item Bring the second node to the tip and compare, which also measures the
+  \texttt{ashift=9} penalty.
+  \item Quantify the headroom: how small a host still tracks the tip, and
+  which figure binds first.
+\end{enumerate}
+
+\section*{A note on method}
+
+Several conclusions in this project were wrong before they were right, and the
+pattern is consistent enough to record. A \texttt{perf} reading of $0.72\%$
+\emph{of cycles} was read as a share of wall-clock time and cost a day. A
+process's resident set size was read as committed memory when four fifths of it
+was reclaimable mapped pages, producing a cache size wrong by $4\times$. Three
+patches were written against an ordering assumption that one unread function
+would have refuted. In each case the correction came from a measurement that
+was available throughout.
+
+The practice that survived is narrow: read the function before describing its
+behaviour, write the test that should fail before writing the fix, and prefer
+the metric that measures the structure in question over the one that is easy to
+obtain. A regression test that passes before the fix is a disproof, and twice
+here it was the only thing that told the truth.
+
+\end{document}
