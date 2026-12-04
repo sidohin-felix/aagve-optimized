@@ -2398,10 +2398,7 @@ fn a_mid_flush_close_and_recreate_still_commits_the_batch_s_value() {
 }
 
 #[test]
-#[ignore = "demonstrates an unfixed bug: the settle commits content above its \
-            checkpoint label. Run with --ignored. Deleting this attribute is \
-            the acceptance criterion for the fix."]
-fn a_settle_labelled_with_an_older_slot_commits_the_newer_writes_anyway() {
+fn a_settle_labelled_with_an_older_slot_is_refused_not_committed() {
     // The checkpoint label and the committed content are decoupled.
     // `settle_through(X)` passes X to `flush_write` as the checkpoint, where X
     // is the bank slot of the snapshot request that asked for the settle, while
@@ -2435,22 +2432,45 @@ fn a_settle_labelled_with_an_older_slot_commits_the_newer_writes_anyway() {
         store.put(r).expect("put at slot 20");
     }
 
-    // The settle a snapshot request for bank slot 10 produces.
-    let report = store.flush(10).expect("flush");
-    assert_eq!(report.checkpoint_slot, 10, "labelled for the bank at slot 10");
+    // The settle a snapshot request for bank slot 10 produces. The batch
+    // reaches slot 20, so committing it under slot 10 would leave the store
+    // holding state from after the slot it claims.
+    let err = store.flush(10).expect_err("must refuse, not commit");
+    match err {
+        StoreError::BatchAboveCheckpoint {
+            checkpoint,
+            batch_reaches,
+        } => {
+            assert_eq!(checkpoint, 10);
+            assert_eq!(batch_reaches, 20);
+        }
+        other => panic!("refused for the wrong reason: {other}"),
+    }
 
-    let only_slot_10: u64 = (0..20u64).map(|n| 1_000 + n).sum();
-    let both: u64 = only_slot_10 + (20..40u64).map(|n| 5_000 + n).sum::<u64>();
-
-    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    // Nothing was committed, so the store is still bootable at whatever it
+    // held before -- here, nothing.
     assert_eq!(
-        info.capitalization, only_slot_10,
-        "the store committed {} lamports under a checkpoint of slot 10, but \
-         slot 10's state is {} -- the extra {} belongs to slot 20, which has \
-         no bank snapshot. A bank at slot 10 will refuse this store with a \
-         bare capitalization mismatch.",
-        info.capitalization,
-        only_slot_10,
-        both - only_slot_10,
+        store.checkpoint().unwrap(),
+        None,
+        "a refused settle must not move the checkpoint"
+    );
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    assert_eq!(info.capitalization, 0, "and must not write records either");
+
+    // And the writes are not lost: the marks were restored, so the settle the
+    // caller asks for next picks all of them up.
+    assert_eq!(
+        store.dirty_len(),
+        40,
+        "refusing has to restore the dirty marks or the writes are dropped"
+    );
+    let report = store.flush(20).expect("settling at the slot it reaches");
+    assert_eq!(report.checkpoint_slot, 20);
+    let info = store.scan_for_bootstrap(&[]).expect("scan");
+    let both: u64 =
+        (0..20u64).map(|n| 1_000 + n).sum::<u64>() + (20..40u64).map(|n| 5_000 + n).sum::<u64>();
+    assert_eq!(
+        info.capitalization, both,
+        "all forty land once the label matches the content"
     );
 }

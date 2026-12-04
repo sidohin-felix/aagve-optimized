@@ -259,6 +259,17 @@ pub struct FlushBatch {
     dirty: Vec<u64>,
     /// `(key, arena slot)`, sorted by key.
     batch: Vec<(Pubkey, u64)>,
+    /// The highest `AccountRecord::slot` in the batch, or `None` when it is
+    /// empty.
+    ///
+    /// This is what makes the checkpoint checkable. A commit labelled slot `X`
+    /// claims the store holds the state as of `X`, and the label comes from the
+    /// caller -- the bank slot of whichever snapshot request asked for the
+    /// settle -- while the batch is simply everything dirty. Nothing connected
+    /// the two, so a batch reaching past `X` was committed under `X` and the
+    /// store then held state from after the slot it claimed. Recorded here at
+    /// no cost, because `flush_prepare` already has every record in hand.
+    reaches: Option<u64>,
 }
 
 impl FlushBatch {
@@ -271,6 +282,15 @@ impl FlushBatch {
     /// phase entirely. Writing it anyway is also correct and does nothing.
     pub fn is_empty(&self) -> bool {
         self.dirty.is_empty()
+    }
+
+    /// The newest slot this batch would commit, or `None` when it is empty.
+    ///
+    /// A caller deciding which checkpoint to ask for wants this: a batch that
+    /// reaches past the slot a bank snapshot is being written for cannot be
+    /// committed under that slot, and [`StateStore::flush_write`] refuses it.
+    pub fn reaches(&self) -> Option<u64> {
+        self.reaches
     }
 }
 
@@ -457,6 +477,16 @@ pub enum StoreError {
     BadConfig { records: usize, active: usize },
     #[error("the stored accounts lattice hash is unreadable: {0}")]
     BadLtHash(String),
+    #[error(
+        "refusing to commit a checkpoint of slot {checkpoint} for a batch that \
+         reaches slot {batch_reaches}: the store would hold state from after \
+         the slot it claims, and a collapsed view cannot be rolled back to meet \
+         a bank"
+    )]
+    BatchAboveCheckpoint {
+        checkpoint: u64,
+        batch_reaches: u64,
+    },
 }
 
 /// The index's internal state. See [`StateStore::index_report`].
@@ -992,16 +1022,22 @@ impl StateStore {
     pub fn flush_prepare(&self) -> FlushBatch {
         let dirty = self.index.take_dirty();
         // Collect and sort by key for page locality.
+        let mut reaches: Option<u64> = None;
         let mut batch: Vec<(Pubkey, u64)> = dirty
             .iter()
             .filter_map(|s| {
                 let slot32 = u32::try_from(*s).ok()?;
                 let rec = self.records.get(slot32)?;
+                reaches = Some(reaches.map_or(rec.slot, |r: u64| r.max(rec.slot)));
                 Some((rec.key, *s))
             })
             .collect();
         batch.sort_unstable_by_key(|(key, _)| *key);
-        FlushBatch { dirty, batch }
+        FlushBatch {
+            dirty,
+            batch,
+            reaches,
+        }
     }
 
     /// Write a prepared batch and commit it, without needing the store
@@ -1030,6 +1066,36 @@ impl StateStore {
                 spent: Vec::new(),
                 new_lt_hash: None,
             });
+        }
+
+        // The checkpoint must describe what is being committed under it.
+        //
+        // The label is the caller's: the bank slot of whichever snapshot
+        // request asked for this settle. The batch is everything that was
+        // dirty. Those are set minutes apart -- a snapshot request is created
+        // when its bank roots and the flush may not start until a previous one
+        // finishes -- and replay keeps rooting slots in between, so the batch
+        // routinely reaches past the label. Committed anyway, the store holds
+        // state from after the slot it claims, and because this is one
+        // collapsed view keyed by pubkey it cannot be rolled back to meet a
+        // bank: the pair is unbootable and costs a re-bootstrap. Measured once
+        // at 196 GB, with the checkpoint at 477172097 and the batch reaching
+        // 477172740 -- 0.78 SOL of fee burn apart, which is all the error
+        // message said.
+        //
+        // Refusing is the right outcome and not a new one: the caller already
+        // declines to take a snapshot it cannot vouch for, and the slots above
+        // the last bank are re-replayed from the blockstore on the next start.
+        // `flush_write` restores the dirty marks on the way out, so nothing is
+        // lost by refusing -- the next settle retries them.
+        if let Some(reaches) = prepared.reaches {
+            if reaches > slot {
+                self.index.restore_dirty(&prepared.dirty);
+                return Err(StoreError::BatchAboveCheckpoint {
+                    checkpoint: slot,
+                    batch_reaches: reaches,
+                });
+            }
         }
 
         // The batch is sorted, so the window readers walk the tree in key
