@@ -1,0 +1,140 @@
+From 5938b41209dfe6754485a408f85f8d3464821128 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 19:48:19 +0100
+Subject: [PATCH] A lost write ends the process instead of being survived
+
+lose_track logged an error and returned, and Agave carried on. On 2026-12-04
+that cost a re-bootstrap. The store stopped serving at 16:45 and replay died
+with it -- in authoritative mode there is no accounts index to fall back on --
+while the node went on ingesting shreds, finalising blocks and answering RPC
+for 32 minutes. Every external check said healthy. By the time anyone looked
+the node had drifted from "restart it" to "rebuild it", because Alpenglow will
+not let a node replay a backlog once votor has dropped.
+
+Restarting is cheap. Drifting is not. So drift is what to make impossible:
+lose_track now exits.
+
+Exiting is sound rather than drastic. serving and authoritative are already
+false by the time it is reached, so every read would have to come from an index
+nothing has been writing. There is no degraded mode left to stay up in.
+
+The one real hazard is WHEN it exits. The seam commits MDBX and ABS packages
+the bank snapshot afterwards, so dying between those two leaves the checkpoint
+above the newest bank -- the single state the node cannot start from, and the
+re-bootstrap this change exists to prevent. lost is already set and the settle
+caller checks is_trustworthy, so no new settle can begin; only one already
+running is left. die() waits that out, then gives ABS a grace period for the
+bank.
+
+It waits with try_lock in a loop and never lock, because lose_track is
+reachable from the settle path itself, where this thread already holds
+settling and lock would deadlock a node whose only remaining job is to die.
+Blocking the write funnel there costs nothing, since nothing it writes is kept.
+
+Needs Restart=on-failure on the unit to be worth anything; with Restart=no it
+turns a silently wedged node into a stopped one.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 77 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index f00d4a89b..474ec8922 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -183,6 +183,16 @@ pub struct StateStoreSource {
+ /// is not capacity and losing the write is the honest outcome.
+ const INDEX_GROW_ATTEMPTS: usize = 4;
+ 
++/// How long a fatal exit waits for a settle that was already running.
++///
++/// Long, because the thing being waited for takes 130-253 s on a mainnet
++/// follower and exiting early is the expensive mistake, not waiting.
++const FATAL_SETTLE_WAIT_SECS: u64 = 300;
++
++/// How long it then gives Agave to write the bank snapshot belonging to a
++/// settle that committed just before the write was lost.
++const FATAL_BANK_GRACE_SECS: u64 = 45;
++
+ impl fmt::Debug for StateStoreSource {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("StateStoreSource")
+@@ -479,7 +489,74 @@ impl StateStoreSource {
+                 "state-store source: lost a write ({why}); no longer serving and \
+                  no longer reporting verdicts"
+             );
++            self.die(why);
++        }
++    }
++
++    /// Exit the process, because a store that has lost a write has nothing
++    /// left it can correctly do.
++    ///
++    /// `lose_track` used to log and return, and Agave carried on. On
++    /// 2026-12-04 that cost a re-bootstrap: the store stopped serving at
++    /// 16:45, replay died with it -- in authoritative mode there is no
++    /// accounts index to fall back on -- and the node went on ingesting
++    /// shreds, finalising blocks and answering RPC for 32 minutes. Every
++    /// external check said healthy. By the time anyone looked, the node had
++    /// drifted from "restart it" to "rebuild it", because Alpenglow will not
++    /// let a node replay a backlog once votor has dropped. Restarting is
++    /// cheap; drifting is not. So drift is the thing to make impossible.
++    ///
++    /// Exiting is sound rather than drastic: `serving` and `authoritative` are
++    /// already false, which means every read now has to come from an index
++    /// that nothing has been writing. There is no degraded mode left to stay
++    /// up in.
++    ///
++    /// This needs `Restart=on-failure` on the unit to be worth anything. With
++    /// `Restart=no` it converts a silently wedged node into a stopped one,
++    /// which is more honest but no cheaper.
++    fn die(&self, why: &str) -> ! {
++        // Do not exit between a settle's MDBX commit and the bank snapshot
++        // Agave writes afterwards. The seam commits first and ABS packages the
++        // bank second, so a death in that window leaves the checkpoint ABOVE
++        // the newest bank -- the one state the node cannot start from, and
++        // exactly the re-bootstrap this change exists to avoid. `lost` is
++        // already set and the settle caller checks `is_trustworthy`, so no new
++        // settle can begin; what is left is one that was already running.
++        //
++        // `try_lock` in a loop, never `lock`: `lose_track` is reachable from
++        // the settle path itself (the `flush at slot` arm), where this thread
++        // already holds `settling` and `lock` would deadlock a node whose only
++        // remaining job is to die. Blocking the write funnel meanwhile costs
++        // nothing -- nothing it writes from here is kept.
++        let deadline = std::time::Instant::now()
++            + std::time::Duration::from_secs(FATAL_SETTLE_WAIT_SECS);
++        let mut quiesced = false;
++        while std::time::Instant::now() < deadline {
++            if self.settling.try_lock().is_ok() {
++                quiesced = true;
++                break;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(500));
+         }
++        if quiesced {
++            // A settle may have committed moments ago with its bank still
++            // being written. Nothing here can observe that, so give it time
++            // rather than racing it.
++            std::thread::sleep(std::time::Duration::from_secs(FATAL_BANK_GRACE_SECS));
++        }
++        log::error!(
++            "state-store source: exiting because a write was lost ({why}); \
++             settle quiesced: {quiesced}. A store that has lost a write cannot \
++             serve and cannot be the durable tier, so replay cannot proceed and \
++             staying up only widens the gap until no restart can close it. If \
++             the node now refuses to start with the checkpoint above the newest \
++             bank, this died inside the settle's bank-snapshot window and a \
++             re-bootstrap is the way out."
++        );
++        // `exit` runs no destructors and the logger buffers, so flush first or
++        // the message that explains the exit is the one thing lost by it.
++        log::logger().flush();
++        std::process::exit(1);
+     }
+ 
+     pub fn is_trustworthy(&self) -> bool {
+-- 
+2.43.0
+
