@@ -1,0 +1,61 @@
+From 7c8ec2d04812aa853faea845027f80c0f1515273 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 20:03:51 +0100
+Subject: [PATCH] Report how many pre-images were carried rather than read
+
+The companion to shadow-run 0589aee, which makes `put` carry the disk value
+forward so the settle no longer reads 200,000-400,000 pre-images per cycle
+out of a 523 GB tree.
+
+One number per settle says whether it is working: the share carried. In
+steady state it should be nearly all of them, because an account being
+written was just read and is therefore resident and clean. A large read
+share means the RAM tier is being evicted between a write and its settle,
+which is a memory-sizing problem rather than a store problem, and is worth
+being able to tell apart at a glance.
+
+Also fills in the field on the seam's own write path. Fresh from Agave, so
+Unknown -- put() replaces it from the index lookup, and Unknown means "ask
+the disk", which is the old behaviour and cannot be wrong.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index d8602af23..31830e39c 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -571,9 +571,18 @@ impl StateStoreSource {
+         // and the keys warmed first are the ones waited on longest.
+         let tm = *commit.timing();
+         let per = tm.decile_us_per_record();
++        let considered = tm.pre_image_hits + tm.pre_image_reads;
+         log::info!(
+-            "state-store source: settle timing -- prefetch {} keys, {}/{} readers ok, {:.1}s; \
++            "state-store source: settle timing -- pre-images {} carried / {} read \
++             ({:.1}% carried), prefetch {} keys, {}/{} readers ok, {:.1}s; \
+              us/record by decile: {}",
++            tm.pre_image_hits,
++            tm.pre_image_reads,
++            if considered > 0 {
++                100.0 * tm.pre_image_hits as f64 / considered as f64
++            } else {
++                0.0
++            },
+             tm.prefetch.keys,
+             tm.prefetch.readers_ok,
+             tm.prefetch.readers_ok + tm.prefetch.readers_failed,
+@@ -1024,6 +1033,8 @@ impl ShadowAccountSource for StateStoreSource {
+         }
+ 
+         let record = colored_index::AccountRecord {
++            // Fresh from Agave; put() fills this in from the index lookup.
++            pre_image: colored_index::PreImage::Unknown,
+             key: pubkey.to_bytes(),
+             lamports,
+             owner: owner.to_bytes(),
+-- 
+2.43.0
+
