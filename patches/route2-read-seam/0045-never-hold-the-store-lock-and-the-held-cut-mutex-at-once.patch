@@ -1,0 +1,142 @@
+From 61c717921f61ce8ea82c18fb6439fa8fdf9d4f65 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 11:31:53 +0100
+Subject: [PATCH] Never hold the store lock and the held-cut mutex at once
+
+A lock-order inversion, present since 0043 and made far more likely by 0044. The write path took store.read() and then held_cut.lock(); take_cut_for took held_cut.lock() and then store.read() to hand back a stale cut.
+
+Both are reader-side, so they coexist -- until flush_install queues for store.write(). An RwLock that blocks new readers behind a waiting writer then deadlocks the pair: the write path holds store.read() waiting for the mutex while the settle holds the mutex waiting for store.read() behind the writer. 0043 survived 11 discards on this, which is luck and not safety, and 0044 turned one check per settle into up to 600.
+
+Neither path now holds both. Each takes the value out of the mutex, lets the guard drop at the end of the match, and only then acquires the store lock to discard.
+
+Found by reading the patch for deployability rather than by it failing, which is the first time that order has held today.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 90 +++++++++++++++++++++++------------
+ 1 file changed, 59 insertions(+), 31 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index b52fd1592..1d2f29b13 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -560,26 +560,37 @@ impl StateStoreSource {
+     fn take_cut_for(&self, slot: Slot, wait_ms: u64) -> Option<state_store::FlushBatch> {
+         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+         loop {
+-            // Scoped, so the lock is never held across the sleep below.
+-            {
+-                match self.held_cut.lock() {
+-                    Ok(mut g) => match g.take() {
+-                        Some((tag, cut)) if tag == slot => return Some(cut),
+-                        Some((tag, stale)) => {
+-                            if let Ok(guard) = self.store.read() {
+-                                let back = guard.flush_discard(stale);
+-                                log::warn!(
+-                                    "state-store source: discarding the cut held for slot \
+-                                     {tag}; a snapshot was asked for slot {slot} instead. \
+-                                     {back} records go back on the dirty set"
+-                                );
+-                            }
+-                        }
+-                        None => {}
+-                    },
+-                    Err(_) => return None,
++            // Take what is there and DROP the mutex before touching the store
++            // lock. Holding both inverts the order the write path uses -- it
++            // takes `store.read()` first and then this mutex -- and two
++            // reader-side acquisitions coexist only until `flush_install`
++            // queues for `store.write()`. An `RwLock` that blocks new readers
++            // behind a waiting writer then deadlocks the pair: the write path
++            // holds `store.read()` waiting for this mutex, while this waits for
++            // `store.read()` behind the writer. So neither path ever holds both.
++            let mut found: Option<state_store::FlushBatch> = None;
++            let mut stale: Option<(Slot, state_store::FlushBatch)> = None;
++            match self.held_cut.lock() {
++                Ok(mut g) => match g.take() {
++                    Some((tag, cut)) if tag == slot => found = Some(cut),
++                    Some(other) => stale = Some(other),
++                    None => {}
++                },
++                Err(_) => return None,
++            }
++            if let Some((tag, cut)) = stale {
++                if let Ok(guard) = self.store.read() {
++                    let back = guard.flush_discard(cut);
++                    log::warn!(
++                        "state-store source: discarding the cut held for slot {tag}; a \
++                         snapshot was asked for slot {slot} instead. {back} records go \
++                         back on the dirty set"
++                    );
+                 }
+             }
++            if found.is_some() {
++                return found;
++            }
+             if std::time::Instant::now() >= deadline {
+                 return None;
+             }
+@@ -1171,19 +1182,22 @@ impl ShadowAccountSource for StateStoreSource {
+             // `ShadowAccountSource::expect_snapshot_at`.
+             if previous > 0 && self.expecting.load(Ordering::Relaxed) == previous {
+                 self.expecting.store(0, Ordering::Relaxed);
+-                if let Ok(guard) = self.store.read() {
+-                    let cut = guard.flush_prepare();
++                // Make the cut, drop the store guard, THEN touch the mutex.
++                // See `take_cut_for` for why neither path may hold both.
++                let fresh = match self.store.read() {
++                    Ok(guard) => Some(guard.flush_prepare()),
++                    Err(_) => {
++                        self.lose_track("the store lock is poisoned");
++                        None
++                    }
++                };
++                if let Some(cut) = fresh {
+                     let n = cut.len();
++                    let mut discard: Option<(Slot, state_store::FlushBatch)> = None;
++                    let mut poisoned = false;
+                     match self.held_cut.lock() {
+                         Ok(mut g) => {
+-                            if let Some((tag, stale)) = g.take() {
+-                                let back = guard.flush_discard(stale);
+-                                log::warn!(
+-                                    "state-store source: a cut was still held for slot \
+-                                     {tag} when one was taken for {previous}; {back} \
+-                                     records go back on the dirty set"
+-                                );
+-                            }
++                            discard = g.take();
+                             log::info!(
+                                 "state-store source: cut {n} records at the boundary of \
+                                  slot {previous}, waiting for its bank snapshot"
+@@ -1191,10 +1205,24 @@ impl ShadowAccountSource for StateStoreSource {
+                             *g = Some((previous, cut));
+                         }
+                         Err(_) => {
++                            discard = Some((previous, cut));
++                            poisoned = true;
++                        }
++                    }
++                    if let Some((tag, cut)) = discard {
++                        if let Ok(guard) = self.store.read() {
+                             let back = guard.flush_discard(cut);
+-                            self.lose_track(&format!(
+-                                "the held-cut lock is poisoned; {back} records restored"
+-                            ));
++                            if poisoned {
++                                self.lose_track(&format!(
++                                    "the held-cut lock is poisoned; {back} records restored"
++                                ));
++                            } else {
++                                log::warn!(
++                                    "state-store source: a cut was still held for slot \
++                                     {tag} when one was taken for {previous}; {back} \
++                                     records go back on the dirty set"
++                                );
++                            }
+                         }
+                     }
+                 }
+-- 
+2.43.0
+
