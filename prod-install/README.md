@@ -1,0 +1,159 @@
+# prod-install
+
+Everything needed to stand this node up on a new machine, with the defaults
+already set to what the live host actually runs.
+
+```bash
+sudo ./install.sh --check     # verify, change nothing
+sudo ./install.sh             # do it
+sudo ./install.sh zfs arc     # named phases only
+```
+
+`defaults.env` holds every value with the reason it is that value. Override by
+exporting before the run. The installer is idempotent: each phase says what it
+did or why it skipped, and re-running does only what is left.
+
+It deliberately does **not** bootstrap the store or start the node. Those take
+about two hours and want someone watching, and they are `dist/DEPLOY.md`.
+
+## Order, and why it is this order
+
+| phase | what | why it is here |
+| --- | --- | --- |
+| `preflight` | glibc, cores, RAM, disk, mount flags | fails on this host rather than at the first start |
+| `sysctl` | rmem/wmem, `max_map_count`, `nr_open` | Agave refuses to start without the first two |
+| `limits` | `/etc/security/limits.d` | for the tools you run by hand |
+| `user` | the service account | a unit naming an absent user fails without saying so |
+| `dirs` | the tree under `$SOL_ROOT` | before the datasets mount over them |
+| `zfs` | datasets, `recordsize`, `primarycache` | **before bootstrapping**, see below |
+| `arc` | `zfs_arc_max` | the largest single tuning lever |
+| `binaries` | presence and version | catches a half-copied bundle |
+| `config` | `config.json`, `state-store.env` | written at seam state 0 |
+| `systemd` | the unit, and disabling the fastboot timer | |
+| `verify` | reads everything back | |
+
+## The things that actually made this work
+
+Most of the hard-won detail is in `defaults.env` next to the value it
+justifies. These are the ones that are easy to get wrong and expensive to get
+wrong.
+
+**`recordsize` must be set before the store is bootstrapped.** It applies only
+to newly written data. Setting it afterwards changes nothing about what is
+already there, and the only fix is to copy the data out and back.
+
+**The blockstore gets its own dataset at `recordsize=16K`.** RocksDB reads
+4 KiB blocks. On the root dataset's 32K that is 8x read amplification; on 16K
+it is 4x. Measured on a quiet pool, 130.1 us/read at 32K against 113.3 at 16K
+— worth 13%. 8K measured 111.3, inside the noise, so 16K is where to stop.
+
+**The root dataset is 32K because that is the MDBX page size.** Do not
+"improve" it to 4K to match `ashift`. That was predicted to help and measured
+not to: lz4 gets nothing to work with (1.06x against 2.4x) and ZFS metadata
+multiplies roughly 8x.
+
+**`primarycache=all`, not `metadata`.** `metadata` is the textbook setting for
+a database with its own buffer cache, and this store has none — ARC is the
+only thing between it and the device. Replay throughput: 0.248 slots/s with
+`metadata`, 1.465 with `all`.
+
+**The store needs its own dataset even though it keeps the root's
+`recordsize`,** because `primarycache` has to be set on the dataset the data
+lives on. A store written into a plain subdirectory inherits the parent's
+properties silently — no error, no warning.
+
+**`ashift=12` is checked, never set.** It cannot be changed after the pool is
+created. `zpool get ashift` reports 0 for autodetect, so the installer falls
+back to `zdb -C`.
+
+**The ARC cap is not a constant.** It is a function of what else runs on the
+box. It has been wrong in both directions — 8 GiB left 12+ GB of the host idle
+with the store missing cache a quarter of the time, and 20 GiB was measurably
+*worse* than 16 because ARC grew by pushing the validator's own anonymous
+pages into swap. Size it to what is genuinely spare, and watch `VmSwap`,
+swap-in and the demand-data hit rate for that failure returning.
+
+**`snapshots_on_request_only`, never `no_snapshots`.** `no_snapshots` sets both
+archive intervals to `Disabled`, which lands on `LoadOnly`, which makes
+`should_generate_snapshots()` false and silently gates *every* snapshot
+including an explicitly requested one. The symptom is a fastboot request that
+times out, which reads like a slow node rather than a disabled feature — and
+with no bank snapshot ever written the store's checkpoint marches past the
+newest bank and the node cannot start at all.
+
+**Never enable `solana-fastboot.timer`.** `0041` replaced it with a flush every
+3,000 roots. Since `0043` it is destructive rather than redundant: the seam
+cuts at the boundary of the slot `0041` told it to expect and holds that cut, so
+a timer-driven request names a different slot, the held cut is handed back, a
+fresh one is taken, and `flush_write` refuses it for reaching past the label.
+The node would settle nothing and log a discard every five minutes. The
+installer disables it if it finds it enabled.
+
+**`OnUnitActiveSec` is a systemd list.** A drop-in *adds* a trigger rather than
+replacing one, and the shortest interval wins, so a unit's own `5min` keeps
+firing whatever the drop-in says. Three interval experiments were invalidated
+before anyone noticed. Check with `systemctl show <unit> -p OnUnitActiveSec`,
+never by reading the drop-in.
+
+**`LimitNOFILE` in the unit, not `ulimit` in a shell.** The 1024 default is the
+single most common reason an Agave node dies minutes after starting, and a
+shell `ulimit` does not apply to a unit. Separately,
+`agave-ledger-tool` inherits 1024 over SSH and cannot raise it itself — it
+exits with `Nofile { desired: 1000000, current: 1024 }` before it opens the
+blockstore, which reads like a broken tool. Always run it under
+`prlimit --nofile=1000000`.
+
+**`/data/solana` must not be on a `noexec`/`nodev` mount.** MDBX memory-maps
+its database file.
+
+**The `src:` version stamp goes stale.** `cargo` does not re-run
+`solana-version`'s build script on an ordinary build, so a binary can name the
+wrong commit while carrying newer code — observed, with a build stamped `0042`
+that contained `0043`. Build with `cargo clean -p solana-version` first, and
+verify what a binary contains by string match rather than by its stamp.
+
+**The seam goes up one state at a time.** 0 off, 1 observe, 2 serve,
+3 authoritative. State 1 is meaningless against an un-bootstrapped store — it
+reports a divergence on essentially every read, because for a store that is
+supposed to be complete, "we have no record and Agave has one" *is* a
+divergence. Bootstrap first. State 3 is the memory win and the point of no
+return: from the first flush the append-vecs no longer hold current state, so
+going back means wiping `accounts/` and re-bootstrapping, and
+`getProgramAccounts` stops working.
+
+**A validator started from a shell has no seam variables at all,** because they
+come from `EnvironmentFile`. That is deliberately useful: the fetch phase of a
+re-bootstrap runs the binary directly so no store is created and no stray
+pre-bootstrap records are written into the one being loaded. Do not edit
+`state-store.env` to achieve it.
+
+**Keep the incremental snapshot archive.** `follower-up` pairs it with the full
+one on Agave's own rule (`full.slot() == incremental.base_slot()`) and the
+store lands at the incremental's slot — tens of thousands of slots of replay
+saved. An older instruction said to delete it, from when `follower-up` ignored
+it; following that now throws away the thing it was written to protect.
+
+**Inbound UDP on the dynamic port range.** Without it the node receives no
+Turbine shreds and must repair every block. `no_port_check: true` quiets the
+check and makes the node slow and a poor peer; it does not fix anything.
+
+## Hardware
+
+| | |
+| --- | --- |
+| RAM | 64 GB works — that is what the seam is for. Agave's own minimum is 256 GB. |
+| Disk | ~1.5 TB NVMe. 134 GB archive + ~186 GB extraction + ~200 GB store + blockstore. A 300 GB box cannot sync: it downloads the archive and runs out of space unpacking it. |
+| CPU | 12–16 fast cores |
+| Network | 1 Gbit/s |
+| OS | Ubuntu 23.10+ (glibc ≥ 2.38) for the prebuilt binaries |
+
+## After the install
+
+1. `solana-keygen new -o $SOL_ROOT/identity.json` — a follower never votes, but
+   Agave still requires one.
+2. Open the dynamic port range inbound, TCP and UDP.
+3. Fetch and bootstrap: `dist/DEPLOY.md`, "Re-bootstrapping from the tip".
+4. Raise the seam one state at a time, editing only `state-store.env`.
+
+Diagnostics live in `dist/tools/node-diagnostics/`. Start with `status.sh`;
+`arc.sh` is the one that tells you whether the ARC cap is still right.
