@@ -85,31 +85,83 @@ code includes whatever the arena happens to hold when the writer arrives.
 Skipping a changed record instead would be equally wrong in the other
 direction -- it would commit a value from before S.
 
-## The fix this points at, not yet written
+## The root cause is one line, and it is not the one above
 
-The value as of prepare time is **already preserved**, at no extra cost.
-`flush_prepare` clears the dirty marks via `take_dirty()`, so a `put` landing
-after prepare sees `dirty == false` and does:
+`flush_prepare` calls `take_dirty()`, which clears the dirty bit by CAS the
+moment the batch is captured -- 217 seconds before anything is durable. Both
+the value pinning and the pre-image correctness depend on that bit meaning
+"the arena value is what is on disk", and `flush_install` says so itself:
 
-```rust
-Some(old) if !dirty => PreImage::Was(Box::new(old.clone())),
-Some(old) => old.pre_image.clone(),      // a second put carries it forward
+```
+// the records are now themselves the disk value -- their index entries are
+// clean, so the next `put` takes its pre-image from them rather than from
+// this field.
 ```
 
-`pre_image` therefore holds exactly the prepare-time value, whether the record
-was rewritten once or many times. So `flush_write` can write the pre-image
-instead of the live value for any record that is dirty when it arrives --
-dirty, after prepare cleared every mark, means precisely "rewritten since
-prepare". No extra memory, no extra clone.
+True after the commit. Asserted from prepare. For the whole flush window every
+record in the batch looks clean while holding a value that is not on disk, and
+two separate things go wrong on the back of it.
 
-The alternative -- cloning every value at prepare -- is obviously correct and
-costs ~1.3 GB per settle at the observed 482,511 records, on a box already
-running 3-14 GB available. The pre-image route is better if it holds up.
+**The value.** `put` reuses a clean resident key's arena slot in place, so a
+mid-flush write overwrites a record the in-flight batch still points at, and
+`write_batch` commits the newer value under the older checkpoint. That is the
+784,795,003 lamports.
 
-It needs a regression test that rewrites a record mid-flush and asserts the
-committed value matches the checkpoint, and it touches the subtractive lattice
-hash accounting, where a mistake diverges silently rather than loudly. That is
-not a change to write unattended and deploy before anyone has read it.
+**The hash.** Worse, and invisible. Follow one account through a settle, where
+V0 is on disk and the arena holds V2:
+
+```
+prepare        take_dirty() clears the mark; rec = V2, pre_image = Was(V0)
+put V3         sees a *clean* entry, so pre_image = Was(V2)   <- V2 is not on disk
+write_batch    writes V3, applies the delta V2 -> V3
+```
+
+Disk went V0 -> V3, but the hash moved by V3 - V2. The accounting is short by
+exactly V2 - V0, silently. Nothing logs it and no bank hash mismatched during
+the run, because the in-memory hash is what serves the running node; the hole
+only exists in what was committed.
+
+This also retires the fix suggested when this document was first written --
+"let `flush_write` use `pre_image` for any record dirty on arrival". After
+prepare, `pre_image` holds the uncommitted V2, not the on-disk V0. It would
+pin the wrong value and leave the hash hole untouched.
+
+## What a real fix has to do
+
+Keep the batch's values pinned, and keep "is this on disk" distinguishable
+from "is this dirty", until the commit succeeds. Copy-on-write against
+in-flight records is the shape:
+
+- `flush_prepare` marks the batch **in flight** rather than clean, so a
+  concurrent `put` can tell the difference.
+- A `put` to an in-flight record allocates a **new** arena slot instead of
+  overwriting, leaving the in-flight value pinned for `write_batch`, and takes
+  its pre-image from the in-flight record's own `pre_image` -- which is V0, the
+  real disk value.
+- `flush_install` clears the in-flight marks and releases pre-images only for
+  what it actually wrote, and then has one more job: the successor record's
+  pre-image is V0, but disk now holds V2, so it must be corrected to the value
+  just committed or the *next* settle inherits the same hole one step along.
+
+That last point is the open question, and it is the reason this is not being
+written unattended tonight. `flush_install` holds `&mut self` and the spent
+list, so it can reach the successors; what it does not currently keep is the
+committed value per key, which `write_batch` would have to retain -- cheap,
+since it is only the overlapping records, but it is new state in the phase
+that exists to be short.
+
+The alternative is to clone every value at `flush_prepare`, which is obviously
+correct and needs no new states: ~1.3 GB per settle at the observed 482,511
+records, on a box running 3-14 GB available. Obvious correctness for memory we
+may not have.
+
+Either way this is a concurrency fix in the subtractive lattice-hash
+accounting, where being wrong diverges silently rather than loudly -- the
+failure this document is about went unnoticed for 217 seconds and three hours
+of healthy-looking replay. It wants a regression test that rewrites a record
+mid-flush and asserts both the committed value and the committed hash against
+the checkpoint, and it wants review. It does not want to be written at 01:00
+and deployed before anyone has read it.
 
 ## Two smaller things this cost
 
