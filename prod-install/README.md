@@ -327,3 +327,54 @@ bootstraps on its own.
 longer settles, so it no longer walks the checkpoint past the bank on its way
 out. What remains is the genuine race, which is why the wait is still worth
 having.
+
+## Growing the swap file on a live node
+
+Both hosts run a 31 GB `md0` swap partition (`pri=-2`) plus a swap **file** at
+`/swap` (`pri=-3`) on the ext4 root. On 2026-12-05 `/swap` went from 24 GB to
+100 GB on both, live, taking total swap from 54 GB to 130 GB.
+
+A swap file's size is fixed at `swapon` time, so growing it means replacing it,
+and two things make the order matter.
+
+**You cannot `swapoff` a file whose pages do not fit elsewhere.** blockchain3
+had 7.6 GB in `/swap`, `md0` full and 4 GB of RAM available, so `swapoff /swap`
+on its own would have pulled 7.6 GB into 4 GB and invited the OOM killer.
+
+**You cannot rename an active swap file.** The kernel refuses `rename` and
+`unlink` on a swapfile inode with `EPERM`, which is not obvious until it
+happens mid-procedure.
+
+So there are two orders, and which one applies depends on how much is in the
+old file:
+
+```
+# Old file nearly empty, and its contents fit in RAM: stage, then swap over.
+# Leaves exactly one file, correctly named. Used on blockchain2 (1 GB in use).
+fallocate -l 100G /swap.new && chmod 600 /swap.new && mkswap /swap.new
+swapoff /swap && rm -f /swap && mv /swap.new /swap
+swapon --priority -3 /swap
+
+# Old file holds more than fits in RAM: bring the new file up FIRST so the old
+# file's pages have somewhere to go. Used on blockchain3 (7.6 GB in use).
+fallocate -l 100G /swap.new && chmod 600 /swap.new && mkswap /swap.new
+swapon --priority -3 /swap.new
+swapoff /swap && rm -f /swap
+ln /swap.new /swap        # `mv` is refused: /swap.new is live
+```
+
+The `ln` is the part worth remembering. After it, `/swap` and `/swap.new` are
+one inode, `/etc/fstab`'s existing `/swap` line resolves, and the file survives
+a reboot — which it would **not** have done if the procedure had stopped at the
+refused `mv`, because fstab would have named a path that no longer existed and
+the node would have come back with 31 GB of swap instead of 131 GB. Verify with
+`swapon --all`: `swapon failed: Device or resource busy` against the fstab path
+is the correct answer, because it means that path is already active.
+
+The duplicate name cannot be removed while the file is in use (`unlink` is
+refused for the same reason). Drop it at the next restart, once swap has
+drained:
+
+```
+swapoff /swap.new && rm -f /swap.new && swapon --priority -3 /swap
+```
