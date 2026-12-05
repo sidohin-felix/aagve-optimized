@@ -533,3 +533,40 @@ candidate: blockchain3 was reading 49 MB/s back out of swap while settling
 against 2.7 MB/s on blockchain2, with 66x the lifetime `pswpin`. The collector
 records `pswpin`, `pswpout` and the validator's own `VmSwap` from 2026-12-05
 08:16 onwards, which is the data that would decide it.
+
+## The replay-vs-cluster margin is not a defect
+
+It was briefly tracked as one, on the strength of a single figure: blockchain3
+replaying at 8.68 slot/s against a cluster measured at 4.67, a 1.86x margin,
+which looked uncomfortably close to the 1.0 where a gap stops closing at all.
+
+It is not a property of this fork. Measured on blockchain2, same binary, same
+code path, with a warm cache and no bootstrap competing for the disk:
+
+```text
+  bc3, thrashing at 49 MB/s swap-in : replay  8.68 slot/s  margin 1.86x
+  bc2, warm, nothing else running   : replay 13.53 slot/s  margin 2.86x
+```
+
+Nearly double the rate from the same code. So the margin measures how loaded
+the box is, which makes it the same question as the settle tail rather than a
+separate one -- and in both cases the evidence points at three memory-hungry
+workloads sharing one machine, not at the seam.
+
+What is worth keeping is an operational rule rather than a fix:
+
+> **If replay falls below the cluster rate, the gap never closes. Stop and
+> re-bootstrap instead of grinding.**
+
+That is not hypothetical. blockchain3 dipped to 3.00 slot/s in one minute,
+below the cluster's 4.67, and over six hours on 2026-12-05 it *lost* 52,786
+slots net -- it worked a 101,034-slot gap down to 89,011 and then three crashes
+and their rebuilds put it at 153,820, because each rebuild restarted it from
+the stale on-disk archive. The catch-up was winning per hour and losing per
+crash.
+
+The reason the rule is now cheap to follow is `boot-follower`'s staleness
+check: a re-bootstrap fetches a current archive and lands the node a few
+thousand slots from the tip, where the margin is wide and neither wall is
+close. blockchain2 came up 30,134 slots behind rather than 155,000, and closed
+that at +8.80 slot/s.
