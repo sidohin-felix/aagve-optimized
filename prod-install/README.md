@@ -297,3 +297,33 @@ check and makes the node slow and a poor peer; it does not fix anything.
 
 Diagnostics live in `dist/tools/node-diagnostics/`. Start with `status.sh`;
 `arc.sh` is the one that tells you whether the ARC cap is still right.
+
+## `restart-when-coherent`
+
+Restarts the unit only at a moment when restarting is cheap, and refuses
+otherwise.
+
+`follower-up` starts the validator only when the store's checkpoint EQUALS the
+newest **loadable** bank snapshot, and rebuilds from the archive when it does
+not: eighty minutes. That condition is transient during normal running, because
+the seam commits MDBX first and ABS packages the bank afterwards — for a window
+after every settle the newest bank directory exists but has no `version` file,
+which is the only thing `is_bank_snapshot_loadable` keys on. A restart issued
+inside that window costs eighty minutes; the same restart a minute later costs
+ten. On 2026-12-05 blockchain3 was sitting in it (checkpoint 477501671, newest
+loadable bank 477496671) while a restart was being prepared by hand.
+
+```
+sudo /data/solana/bin/restart-when-coherent          # wait, then restart
+sudo /data/solana/bin/restart-when-coherent --check   # report only
+```
+
+Waits up to `WAIT` seconds (1200 by default — settles run 220-670 s apart, so a
+window still open after twenty minutes is not a window) and exits non-zero
+rather than restarting into a rebuild. An empty store is reported as safe: it
+bootstraps on its own.
+
+`0049` removed the systematic version of this problem — an orderly exit no
+longer settles, so it no longer walks the checkpoint past the bank on its way
+out. What remains is the genuine race, which is why the wait is still worth
+having.
