@@ -102,6 +102,63 @@ while :; do
     VSWAP=$(awk '/VmSwap/{print $2}' /proc/"$VPID"/status 2>/dev/null)
   fi
 
+  # Anon forensics: name the mapping, once it is worth naming.
+  #
+  # On 2026-12-05 blockchain2's validator grew to ~81 GB of anonymous memory
+  # (RssAnon 8.9 + VmSwap 72.2) and replay collapsed from 4.67 slot/s to 1.26,
+  # below the cluster rate, so the gap could only grow. Two candidates were
+  # measured and cleared -- Agave's accounts cache at 0.74 GB over 83 slots,
+  # and RocksDB at 1.23 GB summed over all 23 column families -- and then the
+  # restart that the node needed took the evidence with it. A fresh process
+  # reads Anonymous 2.7 GB and Swap 0.0, and there is nothing left to dissect.
+  #
+  # The mistake that made it unnameable was ranking mappings by `Anonymous:`,
+  # which counts RESIDENT anon. With 89% of it swapped out the guilty mapping
+  # looked nearly empty; the top three came to 6.8 GB of 81. `Swap:` per
+  # mapping is the measure that finds it.
+  #
+  # Gated rather than continuous, for two reasons. Reading `smaps` walks the
+  # page tables of a process whose VmSize is 2,252 GB and takes mmap_lock for
+  # read while it does, so doing it every minute would be a self-inflicted
+  # stall on the thing being measured. And it is only interesting above the
+  # normal range: VmSwap sawtooths between 5 and 13 GB in healthy operation
+  # and the runaway became monotonic around 16 GB, so 20 GB is clear of normal
+  # and far below the 72 GB where the node was already unusable.
+  SMAPS_TRIGGER_GB=${SMAPS_TRIGGER_GB:-20}
+  SMAPS_EVERY=${SMAPS_EVERY:-900}
+  SMAPS_DIR=${SMAPS_DIR:-/data/solana/log}
+  STAMP=/run/collect-node.smaps-stamp
+  if [ -n "${VPID:-}" ] && [ "${VSWAP:-0}" -gt $((SMAPS_TRIGGER_GB * 1048576)) ]; then
+    LAST=$(cat "$STAMP" 2>/dev/null || echo 0)
+    NOW_S=$(date +%s)
+    if [ $((NOW_S - LAST)) -ge "$SMAPS_EVERY" ]; then
+      echo "$NOW_S" > "$STAMP"
+      F="$SMAPS_DIR/smaps-$(date -u +%Y%m%dT%H%M%SZ).txt"
+      {
+        echo "# pid $VPID  VmSwap $((VSWAP / 1048576)) GB  RSS $((RSS / 1048576)) GB"
+        echo "# ranked by Swap per mapping, which is the measure that finds a"
+        echo "# mapping whose pages have all been evicted."
+        awk '/^VmRSS|^RssAnon|^RssFile|^RssShmem|^VmSwap|^VmPTE|^VmSize/' \
+          /proc/"$VPID"/status 2>/dev/null
+        echo "--- top mappings by swap ---"
+        awk '
+          /^[0-9a-f]+-[0-9a-f]+ /{perm=$2; path=(NF<6 ? "[anon]" : $6); sz=0}
+          /^Size:/{sz=$2}
+          /^Swap:/{if ($2>0) printf "%12d %12d %s %s\n", $2, sz, perm, path}
+        ' /proc/"$VPID"/smaps 2>/dev/null \
+          | sort -rn | head -40 \
+          | awk '{printf "  swap %8.2f GB  size %8.2f GB  %s %s\n", $1/1048576, $2/1048576, $3, $4}'
+        echo "--- totals ---"
+        awk '
+          /^[0-9a-f]+-[0-9a-f]+ /{isanon=(NF<6)}
+          /^Swap:/{n++; s+=$2; if (isanon){an++; as+=$2}}
+          END{printf "  %d mappings with swap, %.1f GB total; of those %d anonymous holding %.1f GB\n", n, s/1048576, an, as/1048576}
+        ' /proc/"$VPID"/smaps 2>/dev/null
+      } > "$F" 2>&1
+      echo "collect-node: captured $F (VmSwap $((VSWAP / 1048576)) GB)" >&2
+    fi
+  fi
+
   # Swap RATE, not just free space, and the validator's own swapped-out size.
   #
   # This is the variable the settle-tail question actually needs. The ARC
