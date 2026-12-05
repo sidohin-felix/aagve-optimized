@@ -138,6 +138,33 @@ archive_slot() {
   printf '%s' "$1" | sed -nE 's/^snapshot-([0-9]+)-.*$/\1/p'
 }
 
+# Where the archives on disk would actually land the store.
+#
+# NOT the full archive's slot, when an incremental pairs with it. Agave
+# downloads the newest full snapshot it can find and an incremental on top --
+# this morning blockchain2 pulled full@477589692 while the tip was 477672564,
+# 83,000 slots apart -- and `follower-up` applies both, so the store lands at
+# the INCREMENTAL's slot. Judging staleness by the full archive alone would
+# throw away a pair that lands at the tip and spend two hours re-downloading
+# the same thing.
+#
+# The incremental only counts if it pairs: its base must be the full archive's
+# slot, which is Agave's own rule and the one `follower-up` uses. An orphaned
+# incremental from an older full is not state this node can reach.
+landing_slot() {
+  local full inc fs base islot
+  full=$1; inc=$(incremental_archive)
+  fs=$(archive_slot "$full")
+  if [ -n "$inc" ]; then
+    base=$(printf '%s' "$inc" | sed -nE 's/^incremental-snapshot-([0-9]+)-[0-9]+-.*$/\1/p')
+    islot=$(printf '%s' "$inc" | sed -nE 's/^incremental-snapshot-[0-9]+-([0-9]+)-.*$/\1/p')
+    if [ -n "$base" ] && [ "$base" = "$fs" ] && [ -n "$islot" ]; then
+      printf '%s' "$islot"; return 0
+    fi
+  fi
+  printf '%s' "$fs"
+}
+
 # The cluster's current slot, or nothing.
 #
 # Two endpoints and short timeouts, because this runs on the boot path and a
@@ -185,7 +212,7 @@ FULL=$(full_archive)
 MAX_ARCHIVE_AGE_SLOTS=${MAX_ARCHIVE_AGE_SLOTS:-25000}
 TIP=""; ASLOT=""; AGE=""; STALE=0
 if [ "$HAVE_CP" = 0 ] && [ -n "$FULL" ]; then
-  ASLOT=$(archive_slot "$FULL")
+  ASLOT=$(landing_slot "$FULL")
   TIP=$(cluster_tip) || TIP=""
   if [ -n "$TIP" ] && [ -n "$ASLOT" ]; then
     AGE=$(( TIP - ASLOT ))
@@ -214,7 +241,7 @@ if [ "$CHECK" = 1 ]; then
   say check "incremental     $(incremental_archive || echo none)"
   say check "in flight       $(live_download && echo yes || echo no)"
   say check "cluster tip     ${TIP:-unknown}"
-  say check "archive slot    ${ASLOT:-n/a}"
+  say check "archive lands   ${ASLOT:-n/a} (full $(archive_slot "${FULL:-}"), incremental $(incremental_archive || echo none))"
   say check "archive age     ${AGE:-n/a} slots (limit $MAX_ARCHIVE_AGE_SLOTS)"
   say check "validator log   ${VLOG:-none}"
   say check "attempts so far $(cat "$STATE" 2>/dev/null || echo 0)"
