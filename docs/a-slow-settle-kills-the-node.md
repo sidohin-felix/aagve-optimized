@@ -131,6 +131,13 @@ Open, and the reason this is written down rather than patched tonight:
   boundary? Incremental snapshot archives are named for the full archive's slot
   and their own, so a non-round slot looks harmless, but this needs checking
   against `snapshot_utils` before anyone writes the patch.
+- Where does the 3,000 come from? The 3,000-slot figure in this document is
+  *observed* — bank snapshot directories 3,000 or 3,001 slots apart, and ABS
+  asking for 477525673 + 3000 — not configured. The unit passes
+  `--snapshots-on-request-only` and no interval flag at all, so whoever is
+  requesting on that cadence is either an Agave default or our own settle path
+  requesting it. Which one it is decides whether "raise the interval" is even
+  a lever, so it is the first thing to check tomorrow.
 - Why did the settles slow down at all? 869,973 records in 3,000 slots is 2.5x
   the run's own normal, and until that is explained the spiral has a cause we
   only see the second half of. This is the question `collect.csv` was started
