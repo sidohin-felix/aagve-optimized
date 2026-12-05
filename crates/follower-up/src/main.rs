@@ -209,22 +209,38 @@ struct Archive {
 /// node.
 const BANK_SNAPSHOTS_DIR: &str = "snapshots";
 
-/// The newest bank snapshot slot, if any.
+/// The newest bank snapshot slot Agave could actually LOAD, if any.
 ///
 /// A bank snapshot is what fastboot loads: the serialized bank without an
 /// archive. It is the only thing that can put a bank back at the slot an
 /// authoritative store has reached.
 ///
-/// `None` covers "nothing configured", "no such directory" and "no bank
-/// snapshots in it" alike, because all three mean the same to the caller:
+/// `None` covers "nothing configured", "no such directory" and "no loadable
+/// bank snapshot in it" alike, because all three mean the same to the caller:
 /// there is nothing here to boot a bank from. A non-numeric entry is skipped
 /// rather than fatal -- Agave leaves `tmp-snapshot-archive-*` directories in
 /// there, and a check that panics on one is worse than no check.
+///
+/// Loadability is the `version` file, not the directory name. This counted
+/// directories until 2026-12-05, and that is the mistake `0033` exists
+/// because of: it shipped twenty-six bank snapshots that existed, looked
+/// right, and could not be loaded by any of them, because
+/// `is_bank_snapshot_loadable` returns false without that file. The window is
+/// real and routinely open -- ABS creates the directory, writes the bank, and
+/// adds `version` last, so for the seconds in between the newest directory is
+/// not yet a bank. Counting it then is wrong in both directions: it can report
+/// a bank Agave will refuse, and it can hide an older loadable bank that does
+/// match the checkpoint, which turns a clean restart into an 80-minute
+/// rebuild.
 fn newest_bank_snapshot_slot(snapshots_dir: Option<&Path>) -> Option<u64> {
     let dir = snapshots_dir?.join(BANK_SNAPSHOTS_DIR);
     std::fs::read_dir(dir)
         .ok()?
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u64>().ok())
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let slot = e.file_name().to_str()?.parse::<u64>().ok()?;
+            e.path().join("version").is_file().then_some(slot)
+        })
         .max()
 }
 
@@ -1138,10 +1154,16 @@ fn main() -> ExitCode {
             }
         }
 
+        // Bound once, so every message below can name the bank rather than
+        // standing in the archive's slot for it.
+        let newest_bank = newest_bank_snapshot_slot(bank_snapshots_parent.as_deref());
+        let bank_says = match newest_bank {
+            Some(slot) => slot.to_string(),
+            None => "none loadable".to_string(),
+        };
         if let (Some(checkpoint), Some(archive_slot)) = (checkpoint, archive_slot)
             && checkpoint > archive_slot
-            && newest_bank_snapshot_slot(bank_snapshots_parent.as_deref())
-                .is_none_or(|bank_slot| bank_slot != checkpoint)
+            && newest_bank.is_none_or(|bank_slot| bank_slot != checkpoint)
         {
             // Recover rather than stop, when the archives to recover from are
             // right here.
@@ -1167,15 +1189,15 @@ fn main() -> ExitCode {
             if can_rebuild {
                 eprintln!(
                     "warning: the store has moved past every bank this node can boot \
-                     (checkpoint {checkpoint}, newest bank {archive_slot}). Rebuilding it \
-                     from the archive, because the state it holds is unreachable either \
-                     way and the archives are already here. This takes as long as the \
-                     original bootstrap."
+                     (checkpoint {checkpoint}, newest loadable bank {bank_says}, newest \
+                     archive {archive_slot}). Rebuilding it from the archive, because the \
+                     state it holds is unreachable either way and the archives are \
+                     already here. This takes as long as the original bootstrap."
                 );
                 set_phase(&store_path, Phase::Failed, |st| {
                     st.error = Some(format!(
-                        "store at {checkpoint} was ahead of the newest bank at \
-                         {archive_slot}; rebuilding from the archive"
+                        "store at {checkpoint} was ahead of the newest loadable bank \
+                         ({bank_says}); rebuilding from the archive"
                     ));
                 });
                 for f in ["mdbx.dat", "mdbx.lck", "follower-up.state"] {
@@ -1233,7 +1255,8 @@ fn main() -> ExitCode {
             eprintln!(
                 "error: the store has moved past every bank this node can boot. Its \
                  checkpoint is slot {checkpoint}; the newest snapshot archive is slot \
-                 {archive_slot}, and there is no bank snapshot at slot {checkpoint}. \
+                 {archive_slot}; the newest bank snapshot it could load is {bank_says}, \
+                 and there is none at slot {checkpoint}. \
                  It has to be that slot exactly: a bank carries the capitalization and \
                  lattice hash of one moment, and the store holds the accounts of one \
                  moment, so a bank from any other slot disagrees with it in one \
@@ -1250,7 +1273,8 @@ fn main() -> ExitCode {
             );
             set_phase(&store_path, Phase::Failed, |st| {
                 st.error = Some(format!(
-                    "store at {checkpoint} is ahead of the newest bank at {archive_slot}"
+                    "store at {checkpoint} is ahead of the newest loadable bank \
+                     ({bank_says})"
                 ));
             });
             return ExitCode::FAILURE;
@@ -1303,7 +1327,28 @@ mod tests {
         // Agave leaves these behind; a check that panics on one is worse than
         // no check. Observed on the real box.
         std::fs::create_dir_all(banks.join("tmp-snapshot-archive-UT0ymr")).unwrap();
-        assert_eq!(newest_bank_snapshot_slot(Some(&dir)), Some(475287705));
+        assert_eq!(
+            newest_bank_snapshot_slot(Some(&dir)),
+            None,
+            "directories alone are not banks: without `version` Agave will not load one"
+        );
+
+        for slot in ["475287653", "475287690"] {
+            std::fs::write(banks.join(slot).join("version"), "1.2.0").unwrap();
+        }
+        assert_eq!(
+            newest_bank_snapshot_slot(Some(&dir)),
+            Some(475287690),
+            "the newest LOADABLE bank, not the newest directory -- 475287705 has no \
+             version file, which is exactly the window ABS leaves open while it writes"
+        );
+
+        std::fs::write(banks.join("475287705").join("version"), "1.2.0").unwrap();
+        assert_eq!(
+            newest_bank_snapshot_slot(Some(&dir)),
+            Some(475287705),
+            "once ABS finishes, the newest directory is a bank after all"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
