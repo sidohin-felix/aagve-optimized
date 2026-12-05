@@ -368,3 +368,100 @@ The `rm` of the archives is the part that matters: without it `boot-follower`
 finds `snapshot-477464471` and rebuilds the same wedge. With it, it takes the
 fetch path, pulls a current snapshot, and brings the node up unattended — about
 two hours. Everything else about the empty-store path is already automatic.
+
+## What was done about it: E and F
+
+Two changes, chosen because each deletes a whole class of cost rather than
+arguing with the mechanism. Neither touches the settle itself, so the crashes
+in the table above can still happen — they just stop being expensive.
+
+### F: an orderly exit must not settle (`0049`)
+
+The poison was one line in `Drop for StateStoreSource`:
+
+```rust
+let slot = self.last_slot.load(Ordering::Relaxed);
+if slot > 0 { let _ = self.flush_through(slot); }
+```
+
+A settle commits a checkpoint at the slot it is handed. `last_slot` is the
+newest slot ever written, which is far past the last slot ABS packaged a bank
+for. So every orderly exit committed a checkpoint above the newest bank — the
+one state a node cannot start from.
+
+**The night's crashes separate cleanly along exactly that line, which is as
+close to a controlled experiment as production gets:**
+
+| exit kind | destructor runs? | crashes | outcome |
+|---|---|---|---|
+| ABS fatal → `Validator exiting` | **yes** | 23:25, 00:58, 03:39 | checkpoint above bank → **rebuild**, 3 x ~80 min |
+| OOM → SIGKILL | **no** | 01:59, 02:52 | checkpoint at a settle slot → **clean restart**, ~10 min |
+
+The two clean restarts came up at checkpoints 477506671 and 477521671, and both
+are settle slots from that run's own log. Being killed was strictly better than
+exiting politely. `0049` makes the polite exit behave like the kill: it logs
+what is being left and commits nothing.
+
+Nothing is lost. MDBX is transactional, so the store on disk is already
+consistent with its last committed checkpoint; the RAM tier's dirty records are
+dropped and their slots replayed again from the blockstore. The price is
+re-replaying up to one snapshot interval — 3,000 to 5,000 slots, six to ten
+minutes — instead of rebuilding for eighty.
+
+It does not fix the millisecond window `0048` already guards, where a settle
+commits and the process dies before ABS writes the matching bank. That one is
+unavoidable here. What goes away is the systematic case: every orderly exit
+poisoning its own restart.
+
+### E: an archive too old to boot from is worse than none
+
+`boot-follower` bootstrapped from whatever full archive sat on disk, with no
+age check, which is how blockchain2 spent 78 minutes rebuilding itself into a
+wedge. It now reads the cluster slot, compares it against the archive's own
+slot, and discards the archive and fetches a current one when the gap exceeds
+`MAX_ARCHIVE_AGE_SLOTS` (25,000).
+
+The threshold is not Agave's 2,500. A bootstrap takes about 80 minutes, during
+which the cluster moves ~12,000 slots, so 2,500 would reject even the archive
+just downloaded. The evidence brackets it instead: blockchain3 came up 108,714
+slots behind this night and replayed forward normally, blockchain2 at 147,029
+did not, so 25,000 sits above the unavoidable drift and far below anything
+observed to wedge.
+
+It fails open with a loud line when the cluster slot cannot be read — holding a
+node down on a transient RPC failure is the worse trade — and it is only
+consulted on the empty-store path, so an ordinary restart makes no network
+call. Tested against blockchain2's actual archive (discards both files and
+takes the fetch path), a fresh archive (kept), no archive, and a store with a
+checkpoint (untouched).
+
+## The bank-loadability discrepancy, resolved
+
+Worth recording because it was flagged as a blocker for both changes and turned
+out to be neither tool being wrong.
+
+At the 23:25 crash `follower-up` printed "newest bank 477471671" while
+`store-bank-recover` measured 477525673. They do not disagree about the rule.
+`follower-up`'s condition is
+
+```rust
+checkpoint > archive_slot
+    && newest_bank_snapshot_slot(...).is_none_or(|bank_slot| bank_slot != checkpoint)
+```
+
+which is the same "the newest bank must EQUAL the checkpoint" rule
+`store-bank-recover` applies. The message simply prints `archive_slot` under
+the label "newest bank", so the number in the log was the incremental archive's
+slot and never the bank's. Both tools agreed the store was unbootable; only the
+log lied about why.
+
+Two things are still worth fixing, neither urgent and neither done here:
+
+- The label. It sent this investigation down a false path for a while, and it
+  will do it again.
+- `newest_bank_snapshot_slot` takes `max()` of the numeric directory names and
+  does not check for the `version` file, which is what
+  `is_bank_snapshot_loadable` keys on and what `0033` shipped twenty-six
+  unloadable bank snapshots over. It can therefore count a bank Agave would
+  refuse to boot — the opposite error from the one seen tonight, and still an
+  error.
