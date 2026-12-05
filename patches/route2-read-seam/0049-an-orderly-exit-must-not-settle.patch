@@ -1,0 +1,93 @@
+From 5cd64170a9db57138a08da86a4341401bd86f036 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 06:51:09 +0100
+Subject: [PATCH] An orderly exit must not settle, because settling poisons the
+ restart
+
+Drop for StateStoreSource flushed through last_slot, and that one line cost
+three re-bootstraps on 2026-12-05. A settle commits a checkpoint at the slot it
+is handed, and last_slot is the newest slot ever written -- far past the last
+slot ABS packaged a bank for. So every orderly exit left the checkpoint above
+the newest bank, which is the one state a node cannot start from, and
+follower-up could do nothing but rebuild from the archive.
+
+The nights crashes separate cleanly along exactly that line. Three exits ran
+this destructor -- the settle-overrun deaths at 23:25, 00:58 and 03:39 -- and
+every one needed an 80-minute rebuild. Two did not, because SIGKILL runs no
+destructors: the OOM kills at 01:59 and 02:52. Both of those restarted clean,
+at checkpoints 477506671 and 477521671, which are exactly two of that runs own
+settle slots. Being killed was strictly better than exiting politely, and this
+is the line that made it so.
+
+Not settling loses nothing that matters. MDBX is transactional, so the store on
+disk is already consistent with its last committed checkpoint; the RAM tiers
+dirty records are dropped and the slots they belong to are replayed again from
+the blockstore. The price is re-replaying up to one snapshot interval, 3,000 to
+5,000 slots or six to ten minutes, instead of an 80-minute rebuild.
+
+This does not fix the narrow race 0048 guards, where a settle commits and the
+process is killed before ABS writes the matching bank. That window is
+milliseconds wide and unavoidable here. The systematic case -- every orderly
+exit poisoning its own restart -- is what goes away.
+---
+ state-store-source/src/lib.rs | 43 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 474ec8922..704ff1818 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -1318,13 +1318,44 @@ impl ShadowAccountSource for StateStoreSource {
+ 
+ impl Drop for StateStoreSource {
+     fn drop(&mut self) {
+-        // Settle whatever is dirty, so the store is left consistent with a
+-        // slot rather than with nothing.
++        // Do NOT settle here, however reasonable it looks.
++        //
++        // This used to flush through `last_slot`, and that one line cost three
++        // re-bootstraps on 2026-12-05. A settle commits a checkpoint at the
++        // slot it is handed, and `last_slot` is the newest slot ever written --
++        // far past the last slot ABS packaged a bank for. So an orderly exit
++        // left the checkpoint ABOVE the newest bank, which is the one state a
++        // node cannot start from, and `follower-up` could do nothing but
++        // rebuild from the archive: eighty minutes, three times over.
++        //
++        // The night's own crashes are the proof, and they separate cleanly.
++        // Three exits ran this destructor -- the settle-overrun deaths at
++        // 23:25, 00:58 and 03:39 -- and every one needed a rebuild. Two did
++        // not run it, because SIGKILL runs no destructors: the OOM kills at
++        // 01:59 and 02:52. Both of those restarted clean, at checkpoints
++        // 477506671 and 477521671, which are exactly two of that run's settle
++        // slots. Being killed was strictly better than exiting politely, and
++        // this is the line that made it so.
++        //
++        // Not settling loses nothing that matters. MDBX is transactional, so
++        // the store on disk is already consistent with its last committed
++        // checkpoint -- the RAM tier's dirty records are simply dropped, and
++        // the slots they belong to are replayed again from the blockstore after
++        // the restart. The price is re-replaying up to one snapshot interval,
++        // 3,000 to 5,000 slots or six to ten minutes, instead of an
++        // 80-minute rebuild.
++        //
++        // What this does NOT fix is the narrow race 0048 already guards: a
++        // settle that commits and is killed before ABS writes the matching
++        // bank. That window is milliseconds wide and unavoidable here; the
++        // systematic case -- every orderly exit poisoning its own restart --
++        // is what goes away.
+         let slot = self.last_slot.load(Ordering::Relaxed);
+-        if slot > 0 {
+-            let _ = self.flush_through(slot);
+-        }
+-        log::info!("state-store source: closing, {}", self.report());
++        log::info!(
++            "state-store source: closing without settling, so the slots above \
++             the checkpoint will be replayed again (last written {slot}). {}",
++            self.report()
++        );
+     }
+ }
+ 
+-- 
+2.43.0
+
