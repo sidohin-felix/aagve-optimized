@@ -378,3 +378,51 @@ drained:
 ```
 swapoff /swap.new && rm -f /swap.new && swapon --priority -3 /swap
 ```
+
+## `gap-watchdog`
+
+Restarts the node when it is losing ground and cannot recover on its own.
+
+On 2026-12-05 blockchain2 tracked the tip for eight hours and then slid to a
+16,391-slot gap with no crash, no refusal and no lost write. The cause was
+memory: the validator's anonymous footprint reached ~81 GB (RssAnon 8.9 GB plus
+VmSwap 72.2 GB) on a 61 GB host that also runs Erigon and a JVM, and the swap
+thrash dragged replay from 4.67 slot/s to 1.26 — below the cluster's own 4.67,
+past which the gap can only grow. A restart resets the footprint, and since
+`0049` a restart is cheap because the exit no longer settles.
+
+**The trigger is not "gap > threshold", and that distinction is the whole
+design.** A node catching up legitimately has a huge gap: blockchain3 sat at
+11,968 slots while closing at 11.8 slot/s on the same afternoon, and a
+gap-only rule would have restarted it on every check and denied it the tip
+forever. So it requires both a gap over `GAP_SLOTS` **and** replay slower than
+the cluster measured over `WINDOW_SECS`, i.e. a gap that is actually growing.
+Verified against both hosts simultaneously: bc2 at gap 16,391 and −3.42 slot/s
+struck, bc3 at gap 0 and +0.00 passed.
+
+It refuses to act in every state where a large gap is expected and a restart
+would be destructive — bootstrap in progress (`follower-up` or `boot-follower`
+alive), no validator process, unit not active — and it will not restart more
+often than `MIN_RESTART_INTERVAL`, because a watchdog that can loop is worse
+than the problem it solves.
+
+The restart goes through `restart-when-coherent`, never `systemctl restart`
+directly, so it cannot land inside the window where ABS is still writing the
+bank and turn a ten-minute restart into an eighty-minute rebuild.
+
+```
+sudo /data/solana/bin/gap-watchdog --check    # one observation, changes nothing
+sudo systemctl enable --now solana-gap-watchdog
+journalctl -u solana-gap-watchdog -f
+```
+
+Thresholds are `Environment=` lines in the unit, so changing one is a drop-in:
+`GAP_SLOTS=1000`, `WINDOW_SECS=1200`, `CONSECUTIVE=2`,
+`MIN_RESTART_INTERVAL=5400`.
+
+**This is a mitigation, not a fix.** What grows to 81 GB is not yet identified:
+the accounts cache was measured at 0.74 GB over 83 slots and is innocent, so
+`0050` is not implicated, and `VmSwap` sawtoothed between 5 and 13 GB until
+roughly 15:11 UTC and then rose monotonically with no sawtooth while RSS stayed
+flat at 9–20 GB. Until that allocation has a name, this restarts the node every
+few hours instead of explaining why it needs to be restarted.

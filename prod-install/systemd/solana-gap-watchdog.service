@@ -1,0 +1,35 @@
+[Unit]
+Description=Restart the Solana follower when it is losing ground and cannot recover
+Documentation=file:///data/solana/bin/gap-watchdog
+# Not Requires=: the watchdog should survive the node being down, because
+# "the unit is not active" is one of the states it deliberately refuses to act
+# in and it must be running to notice when that stops being true.
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/data/solana/bin/gap-watchdog
+Restart=always
+RestartSec=60
+# It shells out to systemctl via restart-when-coherent.
+User=root
+# Belt and braces against a watchdog that misbehaves: it cannot restart the
+# node more than MIN_RESTART_INTERVAL apart anyway, but cap its own appetite.
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+
+# The thresholds, here rather than in the script, so changing one is a drop-in
+# and not an edit to a deployed file.
+#   GAP_SLOTS            the gap that counts as too far behind
+#   WINDOW_SECS          how long the closing rate is measured over; a single
+#                        sample swings between -1.5 and +12 slot/s
+#   CONSECUTIVE          agreeing windows before acting
+#   MIN_RESTART_INTERVAL floor between restarts
+Environment=GAP_SLOTS=1000
+Environment=WINDOW_SECS=1200
+Environment=CONSECUTIVE=2
+Environment=MIN_RESTART_INTERVAL=5400
+
+[Install]
+WantedBy=multi-user.target
