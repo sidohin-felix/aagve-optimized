@@ -161,11 +161,94 @@ estimate missed is that the spike was already visible in blockchain3's log at
 the time of writing, in the same slots, so this was predictable from the data
 in hand rather than a lucky guess about the future.
 
+## The other wall: the same slow settle also OOMs the node
+
+blockchain3 was OOM-killed at 01:59:11 UTC, anon-rss 29.6 GB, and restarted
+*cleanly* — checkpoint 477506671 agreed with a bank, so `follower-up` handed
+straight back to the validator with no rebuild. A different death, and a much
+cheaper one. But it is the same cause.
+
+Agave's accounts cache holds every slot that has not been flushed, and in
+authoritative mode only a settle drains it. Measured on blockchain3 at 02:4x,
+while catching up:
+
+```
+accounts_cache_size num_slots=2335i total_size=21236570109i
+accounts_cache_size num_slots=2495i total_size=22637844898i
+```
+
+**8.75 MB per slot**, growing linearly, drained only at a settle. So the peak
+is `interval x 8.75 MB`:
+
+| interval | peak accounts cache |
+|---|---|
+| 3,000 slots | 26 GB |
+| 5,000 slots | **44 GB** |
+
+The host has 61 GB of RAM and 54 GB of swap, but MDBX mmaps a 526 GB store and
+needs page cache to be anything other than a disk, so the anon-memory headroom
+is far smaller than 115 GB. At the kill, **both swap devices were full** —
+`md0` 32,488,396 of 32,488,444 kB, `/swap` 23,861,088 of 25,165,820 — and there
+is no cgroup limit on the unit (`MemoryMax=infinity`), so this was the machine
+genuinely out of memory, not a quota.
+
+## The two walls, and why they close
+
+Put the two constraints together. Let `I` be the snapshot interval in slots:
+
+```
+settle_seconds x replay_slots_per_second  <  I       (or ABS kills it)
+I x 8.75 MB                               <  headroom  (or the OOM killer does)
+```
+
+The first wall pushes `I` up, the second pushes it down, and both are measured:
+
+- At a 335 s settle and 6 slots/s, the first wall needs `I > 2,010`.
+- At a 640 s settle and 8 slots/s — the settle that killed blockchain3 — it
+  needs `I > 5,120`.
+- The second wall, with roughly 40 GB of anon headroom, needs `I < 4,500`.
+
+So with healthy settles there is a window, about 2,000-4,500 slots, and the
+3,000 both dead runs used sits inside it. **A slow settle closes the window
+entirely**: at 640 s and 8 slots/s the first wall needs more than 5,120 and the
+second allows less than 4,500, and no interval exists. The node is then dead
+whichever way it is tuned — ABS if the interval is small, the OOM killer if it
+is large.
+
+That is the real answer to "what is the fix", and it is not a knob. Tuning the
+interval moves the node between two failure modes; it does not get it out from
+between them. Either the settle has to keep up with replay, or the accounts
+cache has to be drained independently of the snapshot boundary so that
+"settle" and "snapshot" stop being the same event.
+
+It also explains the thing that has been puzzling all along — why a node that
+is behind cannot catch up, while a node at the tip is stable for days. At the
+tip, replay runs at the cluster's 2.5 slots/s, the first wall needs only
+`I > 1,600`, and the window is wide. Catching up at 8 slots/s narrows it until
+one slow settle shuts it.
+
+## The interval is not fixed, and we are the ones choosing it
+
+The two dead runs settled every 3,000 slots. The run after the rebuild settles
+every **5,000** — 477476671, 477481671, 477486671, and so on, before and after
+the OOM restart, so it is a property of the run and not of the restart. Nothing
+in the unit asks for either: Agave logs `full snapshot interval: disabled,
+incremental snapshot interval: disabled` on every start, so the periodic
+snapshot machinery is off and **the requests are coming from our own seam**.
+
+Which means the number that decides which wall a node dies against is one we
+pick, apparently without meaning to, and it changed by 67% between two runs of
+the same binary on the same host. Finding where it comes from is the first job
+tomorrow, before any discussion of the fix: it is both the explanation for why
+blockchain3 traded an ABS death for an OOM death, and the only lever currently
+in reach.
+
 ## What the fix is not
 
-Not a bigger snapshot interval. That buys margin and nothing else: the spiral
-still exists, it just takes longer to close, and a larger interval means more
-slots lost when a rebuild does happen.
+Not a bigger snapshot interval. Measured, it does not even buy margin: it
+trades the ABS death for the OOM death, which is what blockchain3 did tonight
+when its interval went from 3,000 to 5,000. The spiral also still exists, and a
+larger interval means more slots lost when a rebuild does happen.
 
 Not back-pressure on the funnel. Stopping replay until the settle finishes is
 correct and would make the node miss its 400 ms budget on every slot of a
