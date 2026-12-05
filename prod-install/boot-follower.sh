@@ -133,15 +133,74 @@ live_download() {
   return 1
 }
 
+# The slot a full archive carries, from its own name.
+archive_slot() {
+  printf '%s' "$1" | sed -nE 's/^snapshot-([0-9]+)-.*$/\1/p'
+}
+
+# The cluster's current slot, or nothing.
+#
+# Two endpoints and short timeouts, because this runs on the boot path and a
+# slow RPC must not hold a node down. Nothing here is trusted beyond the
+# number: a non-numeric answer is no answer.
+cluster_tip() {
+  local url out
+  for url in https://api.mainnet-beta.solana.com https://solana-api.projectserum.com; do
+    out=$(curl -s -m 8 -X POST -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' "$url" 2>/dev/null \
+      | sed -nE 's/.*"result":([0-9]+).*/\1/p')
+    if [ -n "$out" ]; then printf '%s' "$out"; return 0; fi
+  done
+  return 1
+}
+
 # --- decide ---------------------------------------------------------------
 
 CP=$(checkpoint) && HAVE_CP=1 || HAVE_CP=0
 FULL=$(full_archive)
 
+# An archive too old to boot from is worse than no archive at all.
+#
+# On 2026-12-05 blockchain2's store was emptied by a settle-overrun death, and
+# this script did exactly what it was told: it found `snapshot-477464471` on
+# disk and spent 78 minutes rebuilding from it. The cluster had passed that
+# slot five hours earlier, so the node came up 147,029 slots behind, where
+# replay never froze a single bank and repair asked for nothing -- the wedge in
+# docs/votor-skips-a-stale-backlog.md. Eighty minutes of work to produce an
+# unusable node, and it would have done it again on the next restart.
+#
+# Agave already makes this judgement with --maximum-local-snapshot-age (2,500
+# slots) and we switch it off with no_snapshot_fetch during a bootstrap, so the
+# check has to live here instead.
+#
+# The threshold is not 2,500: a bootstrap takes about 80 minutes, during which
+# the cluster moves ~12,000 slots, so even a perfectly fresh archive lands the
+# node that far behind and 2,500 would reject every archive including the one
+# just downloaded. What the evidence says is that the gap has to be a lot
+# bigger than that to be fatal -- blockchain3 came up 108,714 slots behind on
+# this same night and replayed forward normally, while blockchain2 at 147,029
+# did not -- so the boundary is somewhere between. 25,000 slots (~2.8 hours of
+# cluster time) sits well above the unavoidable bootstrap drift and far below
+# anything observed to wedge.
+MAX_ARCHIVE_AGE_SLOTS=${MAX_ARCHIVE_AGE_SLOTS:-25000}
+TIP=""; ASLOT=""; AGE=""; STALE=0
+if [ "$HAVE_CP" = 0 ] && [ -n "$FULL" ]; then
+  ASLOT=$(archive_slot "$FULL")
+  TIP=$(cluster_tip) || TIP=""
+  if [ -n "$TIP" ] && [ -n "$ASLOT" ]; then
+    AGE=$(( TIP - ASLOT ))
+    [ "$AGE" -gt "$MAX_ARCHIVE_AGE_SLOTS" ] && STALE=1
+  fi
+fi
+
 if [ "$HAVE_CP" = 1 ]; then
   PATH_TAKEN="store has checkpoint $CP -- hand over to follower-up, fetch nothing"
+elif [ "$STALE" = 1 ]; then
+  PATH_TAKEN="archive $FULL is $AGE slots behind the tip ($TIP), over MAX_ARCHIVE_AGE_SLOTS=$MAX_ARCHIVE_AGE_SLOTS -- discard it and fetch a current one"
+elif [ -n "$FULL" ] && [ -z "$TIP" ]; then
+  PATH_TAKEN="no checkpoint but archive $FULL is present -- bootstrapping from it WITHOUT an age check, because the cluster slot could not be read"
 elif [ -n "$FULL" ]; then
-  PATH_TAKEN="no checkpoint but archive $FULL is present -- follower-up will bootstrap from it"
+  PATH_TAKEN="no checkpoint but archive $FULL is present and ${AGE:-?} slots behind the tip -- follower-up will bootstrap from it"
 else
   PATH_TAKEN="no checkpoint and no archive -- fetch one, then bootstrap"
 fi
@@ -154,6 +213,9 @@ if [ "$CHECK" = 1 ]; then
   say check "full archive    ${FULL:-none}"
   say check "incremental     $(incremental_archive || echo none)"
   say check "in flight       $(live_download && echo yes || echo no)"
+  say check "cluster tip     ${TIP:-unknown}"
+  say check "archive slot    ${ASLOT:-n/a}"
+  say check "archive age     ${AGE:-n/a} slots (limit $MAX_ARCHIVE_AGE_SLOTS)"
   say check "validator log   ${VLOG:-none}"
   say check "attempts so far $(cat "$STATE" 2>/dev/null || echo 0)"
   say check "WOULD: $PATH_TAKEN"
@@ -161,6 +223,20 @@ if [ "$CHECK" = 1 ]; then
 fi
 
 say decide "$PATH_TAKEN"
+
+# Discarding is what makes the fetch path below trigger: it keys off FULL being
+# empty. Only the archives go -- the store is already empty on this path, and a
+# node with a checkpoint never reaches here.
+if [ "$STALE" = 1 ]; then
+  pgrep -x agave-validator >/dev/null \
+    && die "a validator is running; refusing to delete archives beside it"
+  for f in "$ARCHIVES"/snapshot-*.tar.zst "$ARCHIVES"/incremental-snapshot-*.tar.zst; do
+    [ -e "$f" ] || continue
+    rm -f "$f" && say archive "discarded $(basename "$f")"
+  done
+  FULL=$(full_archive)
+  [ -z "$FULL" ] || die "archives remain after discarding them: $FULL"
+fi
 
 # --- the fetch, only when there is nothing to lose ------------------------
 
