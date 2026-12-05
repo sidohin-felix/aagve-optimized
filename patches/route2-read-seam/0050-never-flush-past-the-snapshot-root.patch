@@ -1,0 +1,91 @@
+From 534086f91da01b905da61b669d70a755c813e49a Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 08:43:45 +0100
+Subject: [PATCH] Never flush rooted slots past the snapshot root into a
+ collapsed store
+
+flush_accounts_cache does two flushes. The first is bounded by
+requested_flush_root and is correct. The second,
+flush_rooted_accounts_cache_without_clean, passes None as the bound, so it
+writes EVERY rooted slot -- including slots above the snapshot root -- and it
+runs whenever should_aggressively_flush_cache() is true.
+
+For Agave own storage that is harmless and useful: each slot is a separate
+append-vec, so extra slots are extra files and a later snapshot can still
+describe an earlier moment. For a collapsed view keyed by pubkey it is unsound
+by construction. That store holds one current value per account and cannot be
+rolled back, so one account written for a slot above the snapshot root makes
+the store unable to describe the snapshot root at all. It then refuses to
+commit that checkpoint, which is correct, and
+handle_snapshot_requests treats a refused settle as fatal.
+
+Measured on 2026-12-05. With --accounts-db-write-cache-limit 2GB the gate is
+open almost permanently -- the cache passes 2 GB after about 229 slots at
+8.75 MB per slot -- so this ran at essentially every snapshot request and
+pushed 624 to 857 rooted slots past the snapshot root. Three deaths in six
+hours across two hosts, each costing a rebuild. The log has it from both
+sides: num_excess_roots_flushed=857i against a refusal reading checkpoint
+477528673 for a batch that reaches slot 477529534, which are 861 slots apart.
+
+Nothing is lost by skipping it. Those slots are rooted, so the next snapshot
+request flushes them through the bounded pass under a label the store can
+honestly claim. What is given up is Agave only bound on cache growth above the
+snapshot root; the bound becomes the snapshot interval instead.
+
+0043, 0044 and 0045 tried to fix this from the store side by cutting the batch
+at the boundary, and 0046 reverted them because a settle waiting for the
+boundary blocks the thread that would reach it. 0046 named this flush as the
+one case that breaks the design. This is that case, fixed at its source.
+---
+ accounts-db/src/accounts_db.rs | 34 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/accounts-db/src/accounts_db.rs b/accounts-db/src/accounts_db.rs
+index 0d83c4657..ab8e9fa90 100644
+--- a/accounts-db/src/accounts_db.rs
++++ b/accounts-db/src/accounts_db.rs
+@@ -3262,8 +3262,40 @@ impl AccountsDb {
+         // banks
+ 
+         // If 'should_aggressively_flush_cache', then flush the excess ones to storage
++        //
++        // NOT when an alternative accounts store is installed. This flush is
++        // deliberately UNBOUNDED -- `flush_rooted_accounts_cache_without_clean`
++        // passes `None` as the upper bound, so it writes every rooted slot,
++        // including slots above `requested_flush_root`. For Agave's own
++        // storage that is harmless and useful: each slot is a separate
++        // append-vec, so extra slots are extra files and a later snapshot can
++        // still describe an earlier moment.
++        //
++        // For a collapsed view keyed by pubkey it is unsound by construction.
++        // That store holds exactly one current value per account and cannot be
++        // rolled back, so a single account written for a slot above the
++        // snapshot root makes the store unable to describe the snapshot root
++        // at all -- which is why it then refuses to commit that checkpoint,
++        // and refusing is correct.
++        //
++        // Measured on 2026-12-05. With `--accounts-db-write-cache-limit 2GB`
++        // the gate above is open almost permanently (the cache passes 2 GB
++        // after ~229 slots at 8.75 MB/slot), so this ran at essentially every
++        // snapshot request and pushed 624 to 857 rooted slots past the
++        // snapshot root. The store refused, `handle_snapshot_requests` treats
++        // a refused settle as fatal, and the node died: three times in six
++        // hours across two hosts, each costing a rebuild. The log has it both
++        // ways round -- `num_excess_roots_flushed=857i` against a refusal
++        // reading `checkpoint 477528673 for a batch that reaches slot
++        // 477529534`, 861 slots apart.
++        //
++        // Nothing is lost by skipping it. Those slots are rooted, so the very
++        // next snapshot request flushes them through the BOUNDED pass above,
++        // under a label the store can honestly claim. What is given up is
++        // Agave's only bound on cache growth above the snapshot root; the
++        // bound becomes the snapshot interval instead, at ~8.75 MB per slot.
+         let (total_new_excess_roots, num_excess_roots_flushed, flush_stats_aggressively) =
+-            if self.should_aggressively_flush_cache() {
++            if self.should_aggressively_flush_cache() && !self.has_shadow_account_source() {
+                 // Cannot do any cleaning on roots past `requested_flush_root` because future
+                 // snapshots may need updates from those later slots, hence we call the
+                 // without clean variant
+-- 
+2.43.0
+
