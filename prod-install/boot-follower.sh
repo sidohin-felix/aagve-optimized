@@ -284,6 +284,26 @@ json.dump(d, open(p, "w"), indent=2)
       -u AGAVE_STATE_STORE_REPORT_EVERY \
       "$BIN/fetch-phase-run" "$ARGV" >/dev/null 2>&1 &
   FETCH_PID=$!
+  # Where this run's log begins.
+  #
+  # The validator log is APPEND-ONLY across runs, so the index-build guard
+  # below -- which greps it -- was matching lines from previous runs. On
+  # 2026-12-05 that killed blockchain2's fetch in its first second: the log
+  # held `generate_index` from a run hours earlier, the guard fired before a
+  # byte had been downloaded, and the fetch died with "produced no full
+  # archive" while the store and archive directory were both empty. The
+  # comment above that guard is right that the log is the correct signal and
+  # `accounts/` is not; what it missed is that the log has a history.
+  #
+  # Reading the size now and grepping only past it costs nothing and bounds
+  # the guard to this launch. If the log is rotated under us the offset goes
+  # stale, `tail -c +N` yields nothing, and the guard simply never fires --
+  # which fails toward completing the fetch rather than aborting it, the right
+  # direction for a 134 GB download.
+  VLOG_AT=0
+  [ -n "$VLOG" ] && [ -f "$VLOG" ] && VLOG_AT=$(stat -c %s "$VLOG" 2>/dev/null || echo 0)
+  say fetch "watching $VLOG from byte $VLOG_AT"
+
   # Our own child's pid, never `pgrep -f`: a -f pattern matches this script's
   # own command line and has repeatedly been the bug rather than the fix.
   say fetch "validator pid $FETCH_PID"
@@ -317,7 +337,8 @@ json.dump(d, open(p, "w"), indent=2)
     # it early. This is the test `fetch-stopper.sh` already used, and copying
     # the shape rather than the intent is how it got re-broken here once.
     if [ -n "$VLOG" ] && [ -f "$VLOG" ] \
-       && grep -aqE "generate_index|Building accounts index" "$VLOG" 2>/dev/null; then
+       && tail -c +$((VLOG_AT + 1)) "$VLOG" 2>/dev/null \
+          | grep -aqE "generate_index|Building accounts index"; then
       stop_fetch "Agave began building its own accounts index"; done_reason="index-build"; break
     fi
     if [ -n "$F" ]; then
