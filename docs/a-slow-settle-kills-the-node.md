@@ -295,3 +295,61 @@ The refusal is a `WARN` that had never fired on either host — one occurrence i
 60 MB of blockchain3's log and zero on blockchain2. Nothing watched for it,
 because until it fired there was no reason to think ABS could kill the process
 over a settle slot. It is in the collectors and the alarm watcher now.
+
+## The recovery that produced an unusable node
+
+blockchain2's rebuild finished at 02:23:42, the shadow source supplied the
+index in 14 seconds, ReplayStage started at 02:29:56 — and ten minutes later it
+had frozen **zero** banks. Measured twice a minute apart: `bank frozen:
+477464471` both times, one replay thread busy, `repair_stats: []` every two
+seconds, and shreds arriving at 477611444. That is the wedge in
+`docs/votor-skips-a-stale-backlog.md`, and by its own rule it is not worth
+investigating: the node cannot obtain the blocks it needs, so it is a
+re-bootstrap.
+
+The reason it got there is ours, though, and it is a one-line gap.
+
+`boot-follower` decides like this:
+
+```
+no checkpoint, archive   -> exec follower-up. It bootstraps from it.
+no checkpoint, no archive-> fetch one, then exec follower-up.
+```
+
+There is **no staleness check on the archive**. blockchain2's on-disk archive is
+`snapshot-477464471`, which the cluster passed at about 22:40 UTC. When the
+00:58 death emptied the store, `boot-follower` dutifully rebuilt from that
+archive — 80 minutes of work — and landed the node **147,029 slots** behind the
+tip, which is a guaranteed wedge. Then it started the validator, which wedged.
+
+The tolerance is not a matter of taste; Agave already names it. `boot-follower`'s
+own comments mention `--maximum-local-snapshot-age` of 2,500 slots, which is
+the point at which Agave considers a local snapshot too old to boot from and
+fetches a fresh one. We pass `no_snapshot_fetch=true` during a bootstrap, which
+turns that judgement off, and nothing of ours replaces it. 147,029 against a
+2,500-slot tolerance is 59x over.
+
+So the automation did exactly what it was told and produced an unusable node,
+and it will do it again on the next empty store unless the archives go too.
+What it needs is the check Agave already has: before bootstrapping from an
+archive on disk, compare the archive's slot against the cluster tip and fetch a
+fresh one if it is more than a few thousand slots behind. That is a
+`boot-follower` change, not a seam change, and it is the cheapest fix of
+anything in this document.
+
+### What blockchain2 needs, concretely
+
+It is wedged and will stay wedged; nothing degrades further by leaving it. The
+fix needs the unit stopped, which is yours to run:
+
+```
+sudo systemctl stop solana
+sudo find /data/solana/state-store -mindepth 1 -delete
+sudo rm -f /data/solana/snapshots/*.tar.zst
+sudo systemctl start solana
+```
+
+The `rm` of the archives is the part that matters: without it `boot-follower`
+finds `snapshot-477464471` and rebuilds the same wedge. With it, it takes the
+fetch path, pulls a current snapshot, and brings the node up unattended — about
+two hours. Everything else about the empty-store path is already automatic.
