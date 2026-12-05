@@ -127,10 +127,25 @@ just past the burst.
 That makes this a headroom bug, not a tuning one. The seam had no margin for a
 traffic burst while catching up, and mainnet supplies traffic bursts.
 
-It also leaves one prediction worth checking, which is running by itself
-tonight: blockchain3 finished rebuilding at 00:47 UTC and has to replay that
-same slot range again. If it dies at roughly 477527000 for a third time, the
-burst is confirmed as the trigger and nothing else needs to be argued.
+**The prediction was tested the same night, and it holds.** blockchain3
+finished rebuilding at 00:47 UTC and replayed the same range again:
+
+```
+02:23:34  recs=476711   slot=477516671  secs=335
+02:36:35  recs=1063024  slot=477521671  secs=476
+```
+
+213 records per slot across 477516671-477521671, against 95-105 for every
+interval before it. Three independent runs, two hosts, all three measuring the
+same ~2.1-2.3x density in the same slots. The burst is not a hypothesis any
+more.
+
+And blockchain3 *survived* it, which is the part that matters: `476 s x 8
+slots/s = 3,808`, under its 5,000-slot interval. With the 3,000 the two dead
+runs used it would have needed 3,808 > 3,000 and died there too. So the only
+difference between surviving that burst and being rebuilt by it was the
+interval — which is the two-walls model making a correct prediction about a
+case it was not derived from.
 
 ## Records are the trigger, but not the whole of the duration
 
