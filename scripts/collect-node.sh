@@ -41,7 +41,7 @@ since_count() {
 }
 
 if [ ! -s "$OUT" ]; then
-  echo "ts,phase,root,frozen,cluster,checkpoint,arc_size_b,arc_hits,arc_misses,mem_avail_kb,swap_free_kb,val_rss_kb,skips,stale,lost,idxfull,replaystage,refuse,absstop,settle_ts,settle_slot,settle_recs,settle_secs" > "$OUT"
+  echo "ts,phase,root,frozen,cluster,checkpoint,arc_size_b,arc_hits,arc_misses,arc_c_max,mem_avail_kb,swap_free_kb,pswpin,pswpout,val_rss_kb,val_swap_kb,excess_roots,skips,stale,lost,idxfull,replaystage,refuse,absstop,settle_ts,settle_slot,settle_recs,settle_secs" > "$OUT"
 fi
 
 num() { awk -v k="$1" '$1==k{print $3; f=1} END{if(!f)print 0}' /proc/spl/kstat/zfs/arcstats 2>/dev/null; }
@@ -96,13 +96,40 @@ while :; do
     | awk '/checkpoint_slot/{if ($2 ~ /^[0-9]+$/) print $2}')
 
   VPID=$(pgrep -x agave-validator | head -1)
-  RSS=0
-  [ -n "$VPID" ] && RSS=$(awk '/VmRSS/{print $2}' /proc/"$VPID"/status 2>/dev/null)
+  RSS=0; VSWAP=0
+  if [ -n "$VPID" ]; then
+    RSS=$(awk '/VmRSS/{print $2}' /proc/"$VPID"/status 2>/dev/null)
+    VSWAP=$(awk '/VmSwap/{print $2}' /proc/"$VPID"/status 2>/dev/null)
+  fi
 
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+  # Swap RATE, not just free space, and the validator's own swapped-out size.
+  #
+  # This is the variable the settle-tail question actually needs. The ARC
+  # hypothesis is dead: measured 2026-12-05, the demand-data hit rate is 98.8%
+  # on blockchain3 and 98.5% on blockchain2, so ARC misses cannot be what makes
+  # a settle take 618 s instead of 221 s. What does differ is anon thrash --
+  # blockchain3 was reading 49 MB/s back OUT of swap while settling, against
+  # 2.7 MB/s on blockchain2, and its lifetime pswpin is 66x higher (98.9 TiB
+  # against 1.5 TiB). Free space cannot see that: a box can sit at a steady
+  # SwapFree while moving 50 MB/s in both directions.
+  #
+  # Cumulative page counts, like the ARC counters, so the deltas can be taken
+  # any way later. 4 KiB pages.
+  PSWPIN=$(awk '/^pswpin/{print $2}' /proc/vmstat 2>/dev/null)
+  PSWPOUT=$(awk '/^pswpout/{print $2}' /proc/vmstat 2>/dev/null)
+  CMAX=$(awk '/^c_max/{print $3}' /proc/spl/kstat/zfs/arcstats 2>/dev/null)
+
+  # 0050's proof. Non-zero means Agave flushed rooted slots PAST the snapshot
+  # root, which is what the patch exists to prevent; every fatal settle
+  # refusal tonight had 624-857 of these and the 5,263 healthy flushes had none.
+  EXCESS=$(printf '%s' "$NEWT" \
+    | grep -aoE 'num_excess_roots_flushed=[0-9]+i' | grep -vc '=0i' || true)
+
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
     "$TS" "$PHASE" "${ROOT:-}" "${FROZEN:-}" "${CL:-}" "${CP:-}" \
     "$(num size)" "$(num demand_data_hits)" "$(num demand_data_misses)" \
-    "$(mem MemAvailable)" "$(mem SwapFree)" "${RSS:-0}" \
+    "${CMAX:-0}" "$(mem MemAvailable)" "$(mem SwapFree)" \
+    "${PSWPIN:-0}" "${PSWPOUT:-0}" "${RSS:-0}" "${VSWAP:-0}" "${EXCESS:-0}" \
     "${SKIPS:-0}" "${STALE:-0}" "${LOST:-0}" "${IDX:-0}" "${RS:-0}" \
     "${REFUSE:-0}" "${ABSSTOP:-0}" "${STS:-}" "${SSLOT:-}" "${SRECS:-}" "${SSECS:-}" >> "$OUT"
 
