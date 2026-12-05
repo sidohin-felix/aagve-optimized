@@ -9,8 +9,13 @@ node is healthy. Which ones those are was learned the hard way:
                        stalled replay (43-261 s) and by whether replay was
                        chewing locally-held blockstore slots or waiting on
                        repair, so they read 3x wrong in both directions.
-  settles vs banks     Must stay equal. That is checkpoint == newest bank, the
-                       invariant whose violation costs a re-bootstrap.
+  checkpoint vs bank   Must be EQUAL, and the bank must be loadable. That is
+                       the invariant whose violation costs a re-bootstrap, and
+                       it is compared directly. It used to be inferred from
+                       settles == banks, which cannot hold: `banks` is the
+                       retained set and sits at Agave's retention limit while
+                       `settles` climbs all run. That read "13 / 16 MISMATCH"
+                       on a healthy node on 2026-12-05.
   lost / mismatch      The two that mean stop. A lost write ends authoritative
                        mode for the life of the process.
   index_grown          0032 working: a refused insert handled by growing
@@ -234,6 +239,10 @@ class Reporter:
         # what makes them steady enough to act on.
         self.history = collections.deque()
         self.prev_arc = None
+        # Consecutive polls where the checkpoint and the newest loadable bank
+        # disagree. One or two is the normal post-settle window; a run of them
+        # is the state a node cannot restart from.
+        self.incoherent_for = 0
         # When `bank frozen` last CHANGED, not when it was last read -- the
         # log keeps reporting the same slot forever once replay is dead, which
         # is exactly what made the failure invisible.
@@ -434,12 +443,38 @@ class Reporter:
         elif m["active"] != "active" and m["cluster"]:
             L.append(f"\U0001f4cd not running \u2014 cluster {m['cluster']}, store at {m['checkpoint'] or '?'}")
 
-        inv = (
-            "⚠️ not anchored"
-            if not m.get("anchored")
-            else ("✅" if m["settles"] == m["banks"] else "⛔ MISMATCH")
-        )
-        L.append(f"\U0001f4be settles {m['settles']} / banks {m['banks']} {inv}" +
+        # The invariant is checkpoint == newest LOADABLE bank, which is what
+        # `follower-up` refuses to start without. It is NOT settles == banks,
+        # which this compared until 2026-12-05 and which cannot hold: `banks`
+        # counts the bank snapshots Agave RETAINS on disk, so it sits at the
+        # retention limit forever (16, spaced 3,000 apart), while `settles`
+        # counts log events and climbs all run. The check reported
+        # "13 / 16 MISMATCH" on a node whose checkpoint and newest bank were
+        # both 477725974 and bootable -- a false alarm about the one invariant
+        # that was actually fine.
+        #
+        # A brief inequality is normal, not a fault: the seam commits MDBX and
+        # ABS writes the bank just afterwards, so for a few seconds after each
+        # settle the checkpoint leads. That window is the race
+        # `restart-when-coherent` waits out. So this alarms only once the
+        # inequality persists across polls.
+        cp, nb = m.get("checkpoint") or "", m.get("newest_bank") or ""
+        if not m.get("anchored"):
+            inv = "⚠️ not anchored"
+        elif not cp or not nb:
+            inv = "⚠️ no checkpoint or no bank yet"
+        elif cp == nb and m.get("bootable"):
+            self.incoherent_for = 0
+            inv = "✅ checkpoint == newest bank"
+        else:
+            self.incoherent_for += 1
+            where = "ahead of" if cp.isdigit() and nb.isdigit() and int(cp) > int(nb) else "behind"
+            if self.incoherent_for >= 3:
+                inv = f"⛔ checkpoint {cp} is {where} the newest bank {nb} ({self.incoherent_for} polls)"
+            else:
+                inv = f"⚠️ settling — checkpoint {cp} {where} bank {nb}"
+
+        L.append(f"\U0001f4be {inv}  <i>({m['settles']} settles, {m['banks']} banks retained)</i>" +
                  (f"  newest {m['newest_bank']}" + (" bootable" if m["bootable"] else " <b>NOT bootable</b>") if m["newest_bank"] else ""))
 
         if m["settle"]:
