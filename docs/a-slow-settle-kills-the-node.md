@@ -91,13 +91,75 @@ slots/s has 375 s of wall clock per interval against settles that already take
 is the node that dies — which is the opposite of the intuition, and it explains
 why this keeps happening during catch-up and never at the tip.
 
-## blockchain2 is in that regime right now
+## It happened again 93 minutes later, on the other host, in the same slots
 
-At 23:50 UTC it was replaying at ~6.4 slots/s with settles of 310-324 s:
-`324 x 6.4 = 2,074` against 3,000. It survives with about a 30% margin, and the
-margin is not a safety property — it is one traffic spike in the batch away
-from the spiral above. Its settles are *already* 310-324 s, which is where
-blockchain3's were an hour before it died.
+blockchain2 died at 00:58:21 UTC with the identical chain — refusing a
+checkpoint of 477527475 for a batch reaching 477528899, ABS stopping, the
+validator exiting. Its settles:
+
+| completed | records | through slot | seconds |
+|---|---|---|---|
+| 23:42:32 | 324,651 | 477497474 | 324 |
+| 23:57:07 | 370,948 | 477503474 | 321 |
+| 00:21:55 | 354,024 | 477512475 | 334 |
+| 00:27:21 | 340,004 | 477515475 | 249 |
+| 00:34:03 | 454,364 | 477518475 | 245 |
+| 00:46:03 | 761,391 | 477521475 | 445 |
+| 00:57:28 | 720,846 | 477524475 | **553** |
+
+Ninety minutes of 310-360 s settles at 320-400K records, then the record count
+roughly doubles and the duration follows it over the edge. Exactly
+blockchain3's shape.
+
+**And it is the same slots.** The two hosts are independent machines that died
+93 minutes apart, but their heavy batches cover overlapping slot ranges:
+
+- blockchain3: 477519672-477522673 carried **869,973** records
+- blockchain2: 477518475-477521475 carried **761,391** records
+
+against a run-normal of ~340,000 per 3,000 slots on both. So the trigger is not
+a property of either host, its cache or its disk: **mainnet wrote roughly 2.3x
+the usual number of accounts in slots ~477518000-477525000**, the settle time
+followed, and both nodes crossed the inequality within a few thousand slots of
+each other. blockchain3 died at 477528673 and blockchain2 at 477527475 — both
+just past the burst.
+
+That makes this a headroom bug, not a tuning one. The seam had no margin for a
+traffic burst while catching up, and mainnet supplies traffic bursts.
+
+It also leaves one prediction worth checking, which is running by itself
+tonight: blockchain3 finished rebuilding at 00:47 UTC and has to replay that
+same slot range again. If it dies at roughly 477527000 for a third time, the
+burst is confirmed as the trigger and nothing else needs to be argued.
+
+## Records are the trigger, but not the whole of the duration
+
+Worth being precise, because it bears on whether a warm cache matters. Across
+blockchain2's run the duration is a poor function of the record count in the
+normal range — 340,004 records took 249 s while 454,364 took 245 s — and the
+two heavy batches invert it outright: 761,391 records in 445 s, then 720,846 in
+553 s. Fewer records, 24% longer.
+
+So the record count is what moves a settle from ~320 s to ~450-550 s, and
+something else modulates it by about 1.5x on top. That second factor is what
+`collect.csv` was started to find, and the question is now sharp: with records
+and duration logged side by side every minute, the residual after dividing out
+the record count is the thing to correlate with the ARC hit rate.
+
+## blockchain2 was in that regime, and this is what it looked like
+
+Written at 23:50 UTC, an hour before it died, and left here unedited because
+the estimate was right for the wrong reason:
+
+> At 23:50 UTC it was replaying at ~6.4 slots/s with settles of 310-324 s:
+> `324 x 6.4 = 2,074` against 3,000. It survives with about a 30% margin, and
+> the margin is not a safety property — it is one traffic spike in the batch
+> away from the spiral above.
+
+It was one traffic spike away, and the spike arrived 68 minutes later. What the
+estimate missed is that the spike was already visible in blockchain3's log at
+the time of writing, in the same slots, so this was predictable from the data
+in hand rather than a lucky guess about the future.
 
 ## What the fix is not
 
