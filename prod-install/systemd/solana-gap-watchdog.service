@@ -17,7 +17,7 @@ User=root
 # node more than MIN_RESTART_INTERVAL apart anyway, but cap its own appetite.
 Nice=10
 IOSchedulingClass=idle
-MemoryMax=256M
+MemoryMax=512M
 
 # The thresholds, here rather than in the script, so changing one is a drop-in
 # and not an edit to a deployed file.
