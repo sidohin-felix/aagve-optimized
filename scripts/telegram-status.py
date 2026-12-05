@@ -42,6 +42,7 @@ Config, from the environment or an env file systemd passes in:
   --dry-run            print one report instead of sending
 """
 
+import collections
 import json
 import os
 import re
@@ -98,6 +99,23 @@ def sh(cmd, timeout=25):
 # 400 MB of an append-only log is tens of minutes of a replaying node at
 # mainnet verbosity, and reads in a couple of seconds.
 WINDOW = int(os.environ.get("LOG_WINDOW_BYTES", str(400 * 2**20)))
+
+# How long a span the replay and closing rates are measured over.
+#
+# Poll-to-poll was useless and actively misleading. The gap closes at
+# `replay - cluster`, a difference between two similar numbers -- 8.68 against
+# 4.67 slots/s on blockchain3 -- so its relative error is enormous. Measured
+# minute by minute over 47 minutes on 2026-12-05 the closing rate ranged from
+# -1.48 to +12.05 slots/s, five of forty-four minutes showed the gap not
+# closing at all, and the ETA a single sample implied ran from 3.6 hours to 95.
+# The honest figure over the whole window was 10.7 hours. A readout that swings
+# by 25x on a quantity that is really steady is worse than no readout: it sent
+# a perfectly healthy catch-up up as an alarm.
+RATE_WINDOW = int(os.environ.get("RATE_WINDOW_SECS", "1800"))
+# Below this the numbers are still noise, so say "measuring" instead of
+# guessing. One settle is ~350 s and replay is uneven across one, so a span
+# shorter than this mostly measures where in the settle cycle it landed.
+RATE_MIN_SPAN = int(os.environ.get("RATE_MIN_SPAN_SECS", "420"))
 
 
 def run_start_ts():
@@ -185,22 +203,24 @@ def human(n):
 
 class Reporter:
     def __init__(self):
-        self.prev_gap = None
-        self.prev_t = None
+        # (t, frozen, cluster) samples, newest last, trimmed to RATE_WINDOW.
+        # Rates come from the oldest sample still inside the window, which is
+        # what makes them steady enough to act on.
+        self.history = collections.deque()
         self.prev_arc = None
         # When `bank frozen` last CHANGED, not when it was last read -- the
         # log keeps reporting the same slot forever once replay is dead, which
         # is exactly what made the failure invisible.
         self.frozen_val = None
         self.frozen_at = None
-        # Replay rate, which is NOT the gap-closing rate: the cluster advances
-        # at ~2.5 slots/s, so a node replaying at 7 closes at 4.5. Reporting
-        # only the closing rate hides how fast replay itself is going, and
-        # since 2026-12-04 that number is the one that matters -- a slot has to
-        # replay inside votor's ~400 ms budget or it gets skipped, so slots/s
-        # is a direct read on whether the node is winning that race.
-        self.rate_slot = None
-        self.rate_t = None
+        # Replay rate is NOT the gap-closing rate. The cluster was measured at
+        # 4.67 slots/s on 2026-12-05 -- not the 2.5 an earlier version of this
+        # comment assumed -- so a node replaying at 8.7 closes at only 4.0, and
+        # one replaying at 5.5 closes at 0.8. Both numbers are reported because
+        # they answer different questions: the closing rate says when the gap
+        # ends, and the replay rate says whether the node is winning votor's
+        # ~400 ms race at all. A node replaying BELOW the cluster rate never
+        # catches up however long it runs.
 
     def collect(self):
         m = {}
@@ -265,31 +285,39 @@ class Reporter:
             # reporting a gap from them makes a stopped node look like a
             # running one losing ground.
             m["frozen"] = ""
-            self.prev_gap = self.prev_t = None
+            self.history.clear()
         if m["frozen"].isdigit() and cl:
-            gap = cl - int(m["frozen"])
-            m["gap"] = gap
+            frozen = int(m["frozen"])
+            m["gap"] = cl - frozen
             now = time.time()
-            if self.prev_gap is not None and self.prev_t and now > self.prev_t:
-                m["closing"] = (self.prev_gap - gap) / (now - self.prev_t)
-            self.prev_gap, self.prev_t = gap, now
+            # A restart replays from the store's checkpoint, which is BEHIND
+            # where the dead run had got to, so frozen goes backwards. Spanning
+            # that discontinuity would average a negative rate across the
+            # restart and report a healthy node as losing ground.
+            if self.history and frozen < self.history[-1][1]:
+                self.history.clear()
+            self.history.append((now, frozen, cl))
+            while len(self.history) > 1 and now - self.history[0][0] > RATE_WINDOW:
+                self.history.popleft()
+            t0, f0, c0 = self.history[0]
+            span = now - t0
+            m["span"] = span
+            if span >= RATE_MIN_SPAN:
+                m["rate"] = (frozen - f0) / span
+                m["cluster_rate"] = (cl - c0) / span
+                m["closing"] = m["rate"] - m["cluster_rate"]
+                if m["closing"] > 0 and m["gap"] > 0:
+                    m["eta_h"] = m["gap"] / m["closing"] / 3600
 
         # Replay stall. Only meaningful once ReplayStage is up and no
         # bootstrap is running: during a bootstrap there is legitimately no
         # bank being frozen at all, and flagging that would cry wolf for an
         # hour and a half on every re-bootstrap.
-        # Replay rate from how far `bank frozen` moved, over real elapsed
-        # time rather than an assumed interval.
-        m["rate"] = None
-        if m["frozen"].isdigit():
-            nowr = time.time()
-            cur = int(m["frozen"])
-            if self.rate_slot is not None and self.rate_t and nowr > self.rate_t:
-                if cur >= self.rate_slot:
-                    m["rate"] = (cur - self.rate_slot) / (nowr - self.rate_t)
-            self.rate_slot, self.rate_t = cur, nowr
-        else:
-            self.rate_slot = self.rate_t = None
+        # `rate`, `cluster_rate`, `closing`, `eta_h` and `span` are all set
+        # together above, from one windowed history, so they can never
+        # disagree with each other the way two independently-sampled numbers
+        # did.
+        m.setdefault("rate", None)
 
         m["stall"] = None
         if m["active"] == "active" and m["replaystage"] and not m["bootstrapping"]:
@@ -336,13 +364,21 @@ class Reporter:
 
         if m.get("gap") is not None:
             line = f"\U0001f4cd slot {m['frozen']}  cluster {m['cluster']}  <b>gap {m['gap']:,}</b>"
+            L.append(line)
             if m.get("rate") is not None:
-                line += f"  <b>{m['rate']:.1f} slot/s</b>"
-            if m.get("closing") is not None:
+                mins = int(m["span"] / 60)
                 d = m["closing"]
                 arrow = "↘️ closing" if d > 0.3 else ("↗️ losing" if d < -0.3 else "➡️ flat")
-                line += f"  {arrow} {d:+.2f} slot/s"
-            L.append(line)
+                rate_line = (
+                    f"   <b>{m['rate']:.1f} slot/s</b> vs cluster {m['cluster_rate']:.1f}"
+                    f"  {arrow} <b>{d:+.2f}</b>  <i>over {mins}m</i>"
+                )
+                if m.get("eta_h") is not None:
+                    rate_line += f"  ⏱ ~{m['eta_h']:.1f}h to tip"
+                L.append(rate_line)
+            elif m.get("span") is not None:
+                L.append(f"   measuring the rate — {int(m['span'] / 60)}m of "
+                         f"{int(RATE_MIN_SPAN / 60)}m needed")
         elif m["replaystage"] and m["active"] == "active":
             L.append("\U0001f4cd ReplayStage up, no bank frozen yet")
         elif m["active"] != "active" and m["cluster"]:
