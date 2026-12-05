@@ -119,33 +119,59 @@ RATE_MIN_SPAN = int(os.environ.get("RATE_MIN_SPAN_SECS", "420"))
 
 
 def run_start_ts():
-    """ISO timestamp of the current run's start, or "" if it began before the
-    window.
+    """UTC ISO timestamp from which this unit activation's log lines begin.
 
-    Agave appends to one log across restarts, so a count over everything only
-    ever rises -- that is how nine restarts once read as one run making
-    progress for three hours. Bounding by the run's own timestamp keeps that
-    guard without scanning the file.
+    Agave appends to one log across restarts, so anything counted over the
+    whole file only ever rises -- that is how nine restarts once read as one
+    run making progress for three hours. Every log-derived field has to be
+    bounded to the current run.
 
-    "" means no restart inside the window, so the whole window belongs to the
-    current run and no filter is needed.
+    The anchor is **systemd's** activation time, not a line in the log, and
+    that is the fix for a worse version of the same bug. This used to grep the
+    tail for `Starting validator with` and treat "not found" as "no restart
+    inside the window, so the whole window is current". On 2026-12-05 at
+    07:26 that assumption inverted itself: the store had just been wiped for a
+    re-bootstrap, the old run's start line was far outside the 400 MB window,
+    and the new validator had not logged its own start line yet -- it appeared
+    at 07:27:02, 47 seconds later. For those seconds the function returned ""
+    and every field was read from the DEAD run, so the bot reported a healthy
+    154,834-slot gap and `settles 5 / banks 0 MISMATCH` for a node whose store
+    was empty and which was downloading a snapshot. It raised an alarm about
+    nothing while hiding what was actually happening.
+
+    systemd knows the activation time the instant the unit starts, needs no
+    log scan, and cannot lag the thing it describes. Everything in the log
+    after it belongs to this activation, because the previous process is dead
+    before the unit activates again.
+
+    Returns "" only when systemd cannot be read at all, and callers must then
+    report NOTHING rather than falling back to the unfiltered window -- which
+    is the fail-closed half of this fix.
     """
-    line = sh(
-        f"tail -c {WINDOW} {LOG} 2>/dev/null"
-        " | grep -a 'Starting validator with' | tail -1"
-    )
-    m = re.match(r"\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line or "")
-    return m.group(1) if m else ""
+    raw = sh("systemctl show -p ActiveEnterTimestamp --value solana")
+    if not raw:
+        return ""
+    # systemd prints e.g. "Sat 2026-12-05 08:25:35 CET"; let date(1) do the
+    # timezone, since the log is in UTC and the unit's timestamp is local.
+    iso = sh(f"date -u -d '{raw}' +%Y-%m-%dT%H:%M:%S")
+    return iso if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", iso or "") else ""
 
 
 def run_cmd():
-    """Shell pipeline yielding only the current run's lines, from the tail."""
+    """Shell pipeline yielding only this activation's lines, or None.
+
+    None means the anchor is unknown. Callers must treat that as "no data",
+    never as "all data": reporting the whole window unanchored is precisely
+    what produced a confident reading of a dead run.
+    """
     ts = run_start_ts()
-    base = f"tail -c {WINDOW} {LOG} 2>/dev/null"
     if not ts:
-        return base
+        return None
     # String compare on ISO timestamps is chronological. substr skips the "[".
-    return base + f" | awk -v t='{ts}' 'substr($0,2,19) >= t'"
+    return (
+        f"tail -c {WINDOW} {LOG} 2>/dev/null"
+        f" | awk -v t='{ts}' 'substr($0,2,19) >= t'"
+    )
 
 
 def cluster_slot():
@@ -232,6 +258,10 @@ class Reporter:
         # interesting numbers are different
         m["phase"] = sh(f"sed -n 's/^phase=//p' {STORE}/follower-up.state 2>/dev/null")
         m["bootstrapping"] = bool(sh("pgrep -x follower-up"))
+        # boot-follower is alive for the whole boot path -- the staleness
+        # decision, the fetch, and the handover -- so it is the signal that
+        # covers the gap between "unit started" and "follower-up running".
+        m["booting"] = bool(sh("pgrep -x boot-follower"))
         if m["bootstrapping"]:
             m["extracted"] = sh("du -s /data/solana/follower-up-extracted 2>/dev/null | cut -f1")
             m["buckets"] = sh("du -s /data/solana/follower-up-extracted.buckets 2>/dev/null | cut -f1")
@@ -240,14 +270,23 @@ class Reporter:
         if m["fetching"]:
             m["dl"] = sh(f"ls -l {ARCHIVES} 2>/dev/null | awk '/tmp-/{{print $5}}'")
 
+        # Fail closed when the run cannot be anchored. Reading the window
+        # unanchored is exactly how a dead run was reported as healthy at
+        # 07:26 on 2026-12-05; "unknown" is the honest answer and the render
+        # says so instead of inventing numbers.
         run = run_cmd()
-        m["frozen"] = sh(f"{run} | grep -oE 'bank frozen: [0-9]+' | tail -1 | awk '{{print $3}}'")
-        m["replaystage"] = sh(f"{run} | grep -c 'ReplayStage has started'") == "1"
-        m["settles"] = sh(f"{run} | grep -c 'settled through slot'") or "0"
-        m["lost"] = sh(f"{run} | grep -c 'lost a write'") or "0"
-        m["mismatch"] = sh(f"{run} | grep -ciE 'bank hash mismatch'") or "0"
-        m["grown"] = sh(f"{run} | grep -cF 'grew to'") or "0"
-        m["ramfull"] = sh(f"{run} | grep -cF 'RAM tier full'") or "0"
+        m["anchored"] = run is not None
+
+        def logsh(pipeline, default=""):
+            return sh(f"{run} | {pipeline}") if run else default
+
+        m["frozen"] = logsh("grep -oE 'bank frozen: [0-9]+' | tail -1 | awk '{print $3}'")
+        m["replaystage"] = logsh("grep -c 'ReplayStage has started'") == "1"
+        m["settles"] = logsh("grep -c 'settled through slot'") or ("0" if run else "")
+        m["lost"] = logsh("grep -c 'lost a write'") or ("0" if run else "")
+        m["mismatch"] = logsh("grep -ciE 'bank hash mismatch'") or ("0" if run else "")
+        m["grown"] = logsh("grep -cF 'grew to'") or ("0" if run else "")
+        m["ramfull"] = logsh("grep -cF 'RAM tier full'") or ("0" if run else "")
         m["banks"] = sh(f"ls -1 {BANKS} 2>/dev/null | grep -cE '^[0-9]+$'") or "0"
         newest = sh(f"ls -1 {BANKS} 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1")
         m["newest_bank"] = newest
@@ -258,7 +297,7 @@ class Reporter:
             " | grep -oE 'checkpoint_slot *[0-9]+' | grep -oE '[0-9]+'"
         )
 
-        last = sh(f"{run} | grep -oE 'flushed [0-9]+ records through slot [0-9]+ in [0-9.]+s \\([0-9.]+ us/record' | tail -1")
+        last = logsh("grep -oE 'flushed [0-9]+ records through slot [0-9]+ in [0-9.]+s \\([0-9.]+ us/record' | tail -1")
         mm = re.search(r"flushed (\d+) records through slot (\d+) in ([\d.]+)s \(([\d.]+) us", last or "")
         m["settle"] = (mm.group(1), mm.group(2), float(mm.group(3)), float(mm.group(4))) if mm else None
 
@@ -352,6 +391,17 @@ class Reporter:
                 L.append(f"⬇️ fetching archive: {int(m['dl'])/2**30:.1f} GB")
             except Exception:
                 L.append("⬇️ fetching archive")
+        if not m.get("anchored"):
+            # Say it, rather than printing numbers from an unknown run. The
+            # alternative was a confident 154,834-slot gap belonging to a run
+            # that had already been wiped.
+            L.append("\u26a0\ufe0f cannot anchor this run (systemd gave no "
+                     "activation time) \u2014 log-derived figures withheld")
+        if m.get("booting") and not m["bootstrapping"]:
+            # boot-follower is up but follower-up is not: the staleness
+            # decision or the fetch. The node is not running, whatever the
+            # unit says, so nothing below describes a replaying validator.
+            L.append("\U0001f6e0 booting (boot-follower: deciding or fetching)")
         if m["bootstrapping"]:
             def g(k):
                 try:
@@ -384,7 +434,11 @@ class Reporter:
         elif m["active"] != "active" and m["cluster"]:
             L.append(f"\U0001f4cd not running \u2014 cluster {m['cluster']}, store at {m['checkpoint'] or '?'}")
 
-        inv = "✅" if m["settles"] == m["banks"] else "⛔ MISMATCH"
+        inv = (
+            "⚠️ not anchored"
+            if not m.get("anchored")
+            else ("✅" if m["settles"] == m["banks"] else "⛔ MISMATCH")
+        )
         L.append(f"\U0001f4be settles {m['settles']} / banks {m['banks']} {inv}" +
                  (f"  newest {m['newest_bank']}" + (" bootable" if m["bootable"] else " <b>NOT bootable</b>") if m["newest_bank"] else ""))
 
