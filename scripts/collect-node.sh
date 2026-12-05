@@ -37,8 +37,7 @@ SINCE=$(date -u +%Y-%m-%dT%H:%M:%S)
 
 # Lines of $TAIL matching $1 whose own timestamp is newer than $SINCE.
 since_count() {
-  printf '%s' "$TAIL" | grep -aE "$1" \
-    | awk -v t="$SINCE" 'substr($0,2,19) > t' | grep -ac . || true
+  printf '%s' "$NEWT" | grep -ac "$1" || true
 }
 
 if [ ! -s "$OUT" ]; then
@@ -56,8 +55,18 @@ while :; do
   if pgrep -x follower-up >/dev/null 2>&1; then PHASE="bootstrapping"; fi
 
   TAIL=$(tail -c $W "$LOG" 2>/dev/null)
-  ROOT=$(printf '%s' "$TAIL" | grep -aoE 'new root [0-9]+' | tail -1 | grep -oE '[0-9]+')
-  FROZEN=$(printf '%s' "$TAIL" | grep -aoE 'bank frozen: [0-9]+' | tail -1 | grep -oE '[0-9]+')
+
+  # Progress levels are read from THIS interval only, and are blank when the
+  # interval has none. Taking the last match in the whole window instead makes
+  # a level that has stopped being written look current forever: a node
+  # catching up from the blockstore logs no `new root` line at all -- just
+  # `bank frozen` and set_root datapoints -- so blockchain3 was freezing 8
+  # slots/s at 01:01 while the newest `new root` in its log belonged to the run
+  # that died at 23:25. A blank says "not written this minute", which is the
+  # truth and is what makes `frozen` the column to trust during catch-up.
+  NEWT=$(printf '%s' "$TAIL" | awk -v t="$SINCE" 'substr($0,2,19) > t')
+  ROOT=$(printf '%s' "$NEWT" | grep -aoE 'new root [0-9]+' | tail -1 | grep -oE '[0-9]+')
+  FROZEN=$(printf '%s' "$NEWT" | grep -aoE 'bank frozen: [0-9]+' | tail -1 | grep -oE '[0-9]+')
   SKIPS=$(since_count 'Voting skip')
   STALE=$(since_count 'got stale, returning scheduler')
   LOST=$(since_count 'lost a write')
