@@ -1,0 +1,82 @@
+From 6dd38b0fe302c40c37036b41d0fd49cf32439a4c Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 10:02:37 +0100
+Subject: [PATCH] Record the memory this interval actually pins, which is 30x
+ the figure here
+
+FLUSH_EVERY_ROOTS documented its cost as ~315,000 records pinned, about
+0.8 GB. That is the stores share and it is the smaller one. Agave own write
+cache holds every rooted slot that has not been flushed, and only servicing one
+of these requests flushes it: measured 8.75 MB per slot on a mainnet follower
+on 2026-12-05, from accounts_cache_size climbing 21.24 GB at 2,335 slots to
+22.64 GB at 2,495. So this interval pins about 26 GB, and the startup-replay
+constant FASTBOOT_REQUEST_EVERY_ROOTS at 5,000 pins about 44 GB -- anonymous
+memory, so it swaps rather than being reclaimed.
+
+It matters more than when the 0.8 GB figure was written, because 0050 removed
+Agave own bound on that cache. flush_accounts_cache used to trim rooted slots
+past the snapshot root whenever should_aggressively_flush_cache() was true, and
+for a collapsed view keyed by pubkey that is unsound -- it is what made the
+store unable to describe the snapshot root and killed the node three times in
+six hours. With that flush gated off, this interval is the only thing bounding
+the cache, so raising it raises a hard memory ceiling.
+
+Also names the two OOM kills of 2026-12-05 as this cache rather than a leak.
+
+Comment only; no generated code changes.
+---
+ core/src/replay_stage.rs | 38 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/core/src/replay_stage.rs b/core/src/replay_stage.rs
+index 7756f3cf5..d06c744e2 100644
+--- a/core/src/replay_stage.rs
++++ b/core/src/replay_stage.rs
+@@ -459,9 +459,41 @@ const MAX_SWITCH_ANCESTORS: u64 = 1_024;
+ /// per slot replayed whatever the cadence. 3,000 takes all of the dedup and
+ /// none of that.
+ ///
+-/// Costs at this value: ~315,000 records pinned, about 0.8 GB, and up to ~11
+-/// minutes of re-replay from the blockstore after an unclean exit -- not a
+-/// re-bootstrap, since the checkpoint and the newest bank stay coherent.
++/// Costs at this value, in the store: ~315,000 records pinned, about 0.8 GB,
++/// and up to ~11 minutes of re-replay from the blockstore after an unclean
++/// exit -- not a re-bootstrap, since the checkpoint and the newest bank stay
++/// coherent.
++///
++/// **That figure is only the store's share, and it is the smaller one.**
++/// Agave's own write cache holds every rooted slot that has not been flushed,
++/// and only servicing one of these requests flushes it. Measured on a mainnet
++/// follower 2026-12-05, from `accounts_cache_size`: **8.75 MB per slot**, read
++/// off a linear climb of 21.24 GB at 2,335 slots to 22.64 GB at 2,495. So the
++/// pinned memory at this interval is
++///
++/// ```text
++///   3,000 slots x 8.75 MB  =  ~26 GB   (this constant, live replay)
++///   5,000 slots x 8.75 MB  =  ~44 GB   (FASTBOOT_REQUEST_EVERY_ROOTS, in
++///                                       blockstore_processor, startup replay)
++/// ```
++///
++/// not 0.8 GB -- thirty times more than the line above suggests, and it is
++/// anonymous memory, so it goes to swap rather than being reclaimed.
++///
++/// This matters more than it did when the 0.8 GB figure was written, because
++/// `0050` removed Agave's own bound on that cache: `flush_accounts_cache`
++/// used to trim rooted slots past the snapshot root whenever
++/// `should_aggressively_flush_cache()` was true, and for a collapsed view
++/// keyed by pubkey that is unsound -- it is what made the store unable to
++/// describe the snapshot root and killed the node three times in six hours.
++/// With that flush gated off, **this interval is the only thing bounding the
++/// cache**, so raising it raises a hard memory ceiling. 44 GB was survivable
++/// on a 61 GB box with 130 GB of swap and ~23 GB of other workloads; much
++/// more would not be.
++///
++/// Two OOM kills on 2026-12-05, at 01:59 and 02:52, were this cache -- not a
++/// leak. Both restarted cleanly because SIGKILL runs no destructor and so
++/// could not walk the checkpoint past the bank.
+ ///
+ /// This replaces `solana-fastboot.timer`, which should be disabled alongside
+ /// it. The timer also had a trap worth recording: `OnUnitActiveSec` is a
+-- 
+2.43.0
+

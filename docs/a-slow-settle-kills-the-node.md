@@ -465,3 +465,71 @@ Two things are still worth fixing, neither urgent and neither done here:
   unloadable bank snapshots over. It can therefore count a bank Agave would
   refuse to boot — the opposite error from the one seen tonight, and still an
   error.
+
+## Where the snapshot interval comes from: two constants, both ours
+
+This was listed as the highest-priority unknown for most of 2026-12-05, on the
+grounds that `0050` made the interval the only bound on the accounts cache and
+nobody knew what set it. It has an ordinary answer, found by reading the
+requester rather than reasoning about it.
+
+`snapshots_on_request_only` makes `should_generate_snapshots()` false, so
+`snapshot_controller` reports both periodic intervals as `Disabled` -- which is
+what the startup line says on every boot. The only remaining path is a
+**fastboot** request, and two places ask for one:
+
+| requester | constant | in use when |
+|---|---|---|
+| `core/src/replay_stage.rs:471` | `FLUSH_EVERY_ROOTS = 3_000` | live replay, tracking the tip |
+| `ledger/src/blockstore_processor.rs:2063` | `FASTBOOT_REQUEST_EVERY_ROOTS = 5_000` | startup replay, catching up from the blockstore |
+
+That is the whole of the 3,000-vs-5,000 puzzle. The runs that settled every
+3,000 slots were in live replay; the run that settled every 5,000 was catching
+up from the blockstore. Their slots even carry different residues -- `...672`
+against `...671` -- because they are different series, which is the detail that
+gave it away.
+
+Neither constant overshoots. The live requester logs its own spacing and the
+log holds **70 requests at exactly 3,000 roots and 3 at 3,001**, so the earlier
+theory that sparse roots were stretching the interval is wrong.
+
+### What that settles about the cache ceiling
+
+The ceiling `0050` left in place is therefore a known constant per phase, not
+an unknown and not unbounded:
+
+```text
+  catching up   5,000 slots x 8.75 MB  =  ~44 GB
+  at the tip    3,000 slots x 8.75 MB  =  ~26 GB
+```
+
+against 61 GB of RAM and 130 GB of swap, with erigon and a JVM taking ~23 GB.
+So `0050` gave up a brake on something with a fixed ceiling, which is a far
+weaker concern than it looked, and no companion patch is needed.
+
+One amplifier is worth knowing about even though it is not biting.
+`get_next_snapshot_request` drains the queue, takes the highest slot
+(`cmp_requests_by_priority` ties on the slot) and **drops** the superseded
+requests -- its own test says "the older fastboot snapshots are skipped and
+dropped". If a settle outlived an interval, the served spacing would double and
+so would the ceiling. Both runs held spacing at exactly their constant, so it
+has not happened; but it is the mechanism by which the ceiling could move, and
+the thing to check first if the cache is ever found above 44 GB.
+
+### What this does and does not say about the settle tail
+
+The constant's doc comment records an independent measurement: "the settle is a
+fixed ~65 ms per slot replayed whatever the cadence." The fit across 352
+settles in this document gives 517 us/record at ~110 records/slot, which is
+**57 ms/slot** -- two measurements made different ways, 12% apart. So the
+settle's mean cost is understood and linear in slots replayed, and the claim
+that a longer interval buys no throughput is confirmed from both sides.
+
+The tail is narrower than "unexplained" but still open: what occasionally
+multiplies the per-slot cost by up to 3.5x. ARC is now ruled out -- the
+demand-data hit rate is 98.8% on blockchain3 and 98.5% on blockchain2, so cache
+misses cannot turn a 221 s settle into 618 s. Anon thrash is the live
+candidate: blockchain3 was reading 49 MB/s back out of swap while settling
+against 2.7 MB/s on blockchain2, with 66x the lifetime `pswpin`. The collector
+records `pswpin`, `pswpout` and the validator's own `VmSwap` from 2026-12-05
+08:16 onwards, which is the data that would decide it.
