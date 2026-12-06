@@ -1,0 +1,103 @@
+From 771b1b9049a083c05e72eb4adb64fd0840b15bcc Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 08:33:59 +0100
+Subject: [PATCH] Log the slot-leak gap, which is the number nothing recorded
+
+StateStore::record_slots_live documents this failure before it happened: "a
+replaced record keeps its slot until the next reclaim. A gap that grows without
+bound is a slot leak, which shows up as RamFull long before the configured
+capacity is really in use." Neither that number nor resident() was ever logged,
+so when it did happen there was nothing to look at.
+
+On 2026-12-05 blockchain2 jemalloc allocated -- live bytes, not reservation --
+grew from 16.1 GB to 82.5 GB over seven hours while replay fell from 4.67
+slot/s to 1.26, below the cluster rate, after which the gap could only grow. A
+restart returned allocated to 14.9 GB.
+
+Six other explanations were measured and cleared: Agave accounts cache at 0.74
+GB over 83 slots, RocksDB at 1.23 GB over 23 column families, jemalloc
+retention (real but secondary, since allocated itself grew), a fixed
+record_capacity reservation (ruled out because the reservation grew with
+uptime, 19.6 GB at four minutes to 119.6 GB at eleven hours), the slab pending
+list (maintain reclaims it every settle, at this very call site), and "swap
+once touched is never returned" (it was returned 30 times, 77.6 GB).
+
+So something holds live Arc<Vec<u8>> buffers, and the remaining candidates are
+all bounded in theory: the slab by record_capacity, pre-images by batch size,
+the index by its capacity. One bound is not holding. These four numbers say
+which: resident index entries, arena records, their gap, and what each
+maintain() reclaimed.
+
+Logging only; no behaviour change.
+---
+ state-store-source/src/lib.rs | 54 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 704ff1818..aef7a01ca 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -753,7 +753,59 @@ impl StateStoreSource {
+                 guard.compact_index();
+             }
+         }
+-        guard.maintain();
++        let maint = guard.maintain();
++
++        // The RAM tier's two occupancy numbers and the gap between them.
++        //
++        // `StateStore::record_slots_live`'s own doc names this failure before
++        // it happened: "a replaced record keeps its slot until the next
++        // reclaim. A gap that grows without bound is a slot leak, which shows
++        // up as `RamFull` long before the configured capacity is really in
++        // use." Nothing logged either number, so when it did happen there was
++        // no way to see it.
++        //
++        // What happened: on 2026-12-05 blockchain2's jemalloc `allocated` --
++        // live bytes, not reservation -- grew from 16.1 GB to 82.5 GB over
++        // seven hours, and replay fell from 4.67 slot/s to 1.26, below the
++        // cluster's own rate, so the gap could only grow. A restart returned
++        // it to 14.9 GB. Six other explanations were measured and cleared:
++        // Agave's accounts cache (0.74 GB over 83 slots), RocksDB (1.23 GB
++        // over 23 column families), jemalloc retention (real but secondary --
++        // `allocated` itself grew), a fixed `record_capacity` reservation (the
++        // reservation grew with uptime), the slab's pending list (`maintain`
++        // reclaims it every settle, as right here), and "swap once touched is
++        // never returned" (it was returned 30 times, 77.6 GB).
++        //
++        // So something holds live `Arc<Vec<u8>>` buffers, and the candidates
++        // are all bounded in theory: the slab by `record_capacity`,
++        // pre-images by batch size, the index by its capacity. One of those
++        // bounds is not holding. These four numbers say which, on the next
++        // cycle, and a node degrades every few hours.
++        //
++        // Read it as: `resident` is index entries, `slots` is arena records.
++        // Their difference should be small and steady -- a negative-cache
++        // entry owns a record too, so it is never zero. Growing without bound
++        // is the leak. `reclaimed` being persistently zero while the gap grows
++        // says retirement is not happening; both growing together says
++        // retirement happens but something else holds the records.
++        let resident = guard.resident();
++        let slots = guard.record_slots_live();
++        log::info!(
++            "state-store source: ram tier -- resident {resident} index entries, \
++             {slots} arena records, gap {} ({:.1}% of capacity {}), \
++             reclaimed {} this settle, index grew {} compacted {}",
++            slots.saturating_sub(resident),
++            if active > 0 {
++                100.0 * slots as f64 / active as f64
++            } else {
++                0.0
++            },
++            active,
++            maint.records_reclaimed,
++            maint.index_grew,
++            maint.index_compacted,
++        );
++
+         drop(guard);
+         let blocked = exclusive.elapsed();
+ 
+-- 
+2.43.0
+
