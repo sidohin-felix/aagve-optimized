@@ -59,6 +59,10 @@ the ones waited on longest."* Eight readers report ok and the deciles climb.
 
 **What is NOT the answer**, each measured and discarded:
 
+* A slot leak, as of the first 62 settles. That was true when written -- the
+  gap held at 12-72 -- and is no longer: it reached 299 and was climbing
+  monotonically on 2026-12-07. See the section below; it is a consequence of
+  eviction stalling, not an independent defect.
 * ARC misses in aggregate. The demand-data hit rate is 98.8% on blockchain3 and
   98.5% on blockchain2 -- but that is dominated by other traffic. Prefetch's own
   miss rate is what matters and the aggregate figure hides it. Do not repeat
@@ -83,20 +87,79 @@ measurements 12% apart. What is unexplained is the **tail** -- what occasionally
 multiplies the per-record cost, and specifically what makes a settle stop
 completing altogether for 45 minutes.
 
-**The next measurement.** Two candidates, and they are distinguishable:
+## What `0052` then showed, which changes the question
 
-1. *A settle that is slow.* `0052` now logs resident, arena records, their gap
-   and the reclaim count per settle, and the decile timings were already there.
-   A settle in progress but crawling will show deciles climbing from an early
-   decile.
-2. *A settle that never started, or started and blocked.* Nothing currently
-   logs a settle's **beginning**. Forty-five minutes with no completion line is
-   consistent with one 45-minute settle or with no settle at all, and those have
-   different causes. A log line at the start of `flush_through` with the slot
-   and the dirty-set size would separate them, and is a few lines.
+On 2026-12-07 blockchain3 lost ground again after 15 hours, and this time the
+instrumentation caught it. Memory was not involved: `retained` 0, `allocated`
+35.6 GB, 84 GB of swap free. The `ram tier` line was:
 
-That is where to begin: make the start of a settle visible, then wait for the
-next stall. A node produces one every several hours.
+```text
+07:15  resident 11,887,076  gap 114  70.9%  reclaimed 518,035
+07:47  resident 12,503,811  gap 116  74.5%  reclaimed 543,603
+08:19  resident 12,393,238  gap 144  74.0%  reclaimed  50,015
+08:29  resident 12,196,165  gap 172  72.7%  reclaimed       0
+08:55  resident 12,428,622  gap 299  74.1%  reclaimed       0
+```
+
+Resident equilibrates at 72-74.5%, just under the 75%-of-`active_accounts`
+eviction trigger (12,582,912). When it does cross, eviction asks to free down
+to `active/2` -- 4.1M records -- and frees **350K**. `reclaimed` then falls to
+zero, because nothing evicted means nothing retired. A saturated tier makes
+every settle pay maximum cost: 905 us/record against a 613 median, prefetch
+deciles reaching 1281 us/key, replay down to 2.40 slot/s against the cluster's
+4.70.
+
+### It is not a bug in eviction
+
+`ColoredIndex::evict` says so itself: "Two passes over the table at most: one
+to clear referenced bits, one to evict what is still unreferenced. Beyond
+that, everything left is dirty or pinned and no amount of sweeping will help."
+
+And the numbers say which. The settle flushed **246,888 records** -- that *is*
+the dirty set -- against **12,428,622** resident, so dirty is **~2%**.
+Saturation is not dirty records, and settling more often would not touch it.
+
+What it is: `lookup()` sets the referenced bit on every hit, and at ~7,100
+account lookups per slot and ~4.5 slots/s, a ten-minute settle cycle issues
+roughly **19 million lookups against 12.4 million residents**. Every resident
+is touched more than once per cycle, so CLOCK's clear-then-evict pass finds
+almost nothing unreferenced. **Eviction is correctly refusing to evict a
+working set that is the whole tier.**
+
+So the question is not "why is eviction failing" but **"is `active_accounts`
+simply too large for this host"**. At 16,777,216 the tier saturates at 12.58M
+residents on a 61 GB box that also runs Erigon and a JVM. The same shape as
+the ARC finding, and the same kind of lever: a smaller tier costs more MDBX
+reads but never saturates, and more RAM is not available.
+
+That is answerable from data already on disk -- the `ram tier` series against
+`collect.csv`'s memory columns -- and needs nothing built.
+
+### Two directions this document previously sent people in, both wrong
+
+Recorded so they are not retried:
+
+* *"Log when a settle starts."* Written when the 17-hour stall looked like a
+  settle that never ran. Settles are completing; they are merely expensive.
+* *"Log the clean/dirty/pinned split."* Unnecessary: the settle's own record
+  count bounds the dirty set at ~2%, which is the part that mattered.
+
+### On doing it concurrently, ZGC-style
+
+Asked and answered: it addresses pause time, which is not the cost here.
+`store blocked` was 9.7 s of a 599 s settle, so batching reclamation at the
+quiesce point costs almost nothing, and concurrency cannot change the *size* of
+the reclaimable set -- a background sweeper finds the same nothing, more often.
+The price would be real: `reclaim()` takes `&mut self` as the compiler's proof
+that no reader holds a borrow, which is what keeps the read path a lock-free
+lookup and dereference. ZGC buys concurrency with a load barrier on every
+reference load; here that is an atomic on the hottest path in the system.
+
+The ZGC idea that *does* map onto a real problem is concurrent relocation, and
+`compact_index` is that -- with the fragmentation hazard already recorded above
+`STRIDE`: repeated evict-and-compact cycles drove the longest unusable probe
+run from 15 to 91 at the same occupancy, failing inserts with the table 72%
+empty.
 
 ---
 
