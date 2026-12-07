@@ -1,9 +1,9 @@
-# Two investigations left open
+# What is left open
 
-Written 2026-12-07, at the point where the work was deliberately stopped. The
-nodes are stable and self-healing; neither of these is urgent, and both are
-recorded here so that picking them up later starts from the evidence rather
-than from scratch.
+Written 2026-12-07, at the point where the work was deliberately stopped. Two
+investigations and one change worth making. The nodes are stable and
+self-healing; none of this is urgent, and it is recorded so that picking it up
+later starts from the evidence rather than from scratch.
 
 Read `docs/a-slow-settle-kills-the-node.md` and
 `docs/nothing-leaked-the-allocator-kept-it.md` first. This file is only what
@@ -235,3 +235,84 @@ And two habits that cost real time to learn:
   wrong for exactly that reason: "no leak" from samples taken after a restart,
   and "`retain:false` did not help" from a 5-hour reading of a run that lasted
   17.
+
+
+---
+
+## Change worth making: stagger the restarts
+
+Not an investigation -- a design gap, and the cheapest remaining improvement.
+
+**Availability currently rests on the pair, not on either node.** Each node
+saturates its RAM tier over roughly fifteen hours, loses ground, and is
+restarted by `gap-watchdog` in about ten minutes. Neither node is continuously
+available; the *pair* is. On 2026-12-07 at 09:32 that looked like:
+
+| | uptime | gap | state |
+|---|---|---|---|
+| blockchain2 | 4h08m | -11 | at the tip |
+| blockchain3 | 15h45m | 4,782 | resident 75.4%, slot gap 940, reclaimed 0 |
+
+One covering while the other slides, which is the arrangement working.
+
+**But it is not a guarantee, for three reasons.**
+
+*The failures are correlated through the chain, and that has already cost a
+day.* On 2026-12-05 both nodes died within ninety minutes of each other from
+the same cause: mainnet wrote ~2.3x the usual number of accounts in slots
+477518000-477525000, both nodes' settles slowed past their walls, and both then
+rebuilt simultaneously. The pair gave no coverage at all. Two followers of the
+same chain see the same traffic at the same slots; that is duplication, not
+independence.
+
+*Nothing staggers them.* The offset above is an accident of restart history.
+Each watchdog acts on its own node with no knowledge of the other, so nothing
+prevents both striking in the same window -- and now that both hosts run the
+same `MALLOC_CONF`, their lifetimes are similar, which makes their cycles
+*more* likely to converge over time rather than less.
+
+*The whole scheme rests on a restart staying cheap.* It has, twice unattended,
+because `0049` keeps the checkpoint coherent with its bank and
+`restart-when-coherent` refuses to restart inside ABS's bank-write window. A
+restart that landed wrong still costs eighty minutes, and `boot-follower`'s
+staleness check is what stops that becoming a 200,000-slot wedge.
+
+### The proposal
+
+**Restart each node proactively at about eight hours, offset eight hours from
+the other.** A timer, not code.
+
+The cycle is ~15 hours, so eight hours is comfortably inside the healthy
+window: resident is around 6-7M rather than 12.5M, the gap is zero, and
+`restart-when-coherent` finds coherence immediately rather than waiting. Each
+node then restarts *while healthy*, which turns an uncontrolled degradation
+into a scheduled maintenance window, and two nodes eight hours apart cannot
+coincide.
+
+It also helps the correlated case, which is the non-obvious part. The 5
+December failure was event-driven -- a traffic burst, not uptime -- so
+staggering does not prevent it directly. What it prevents is both nodes
+*meeting* that burst while saturated. A node four hours into a cycle has ~3M
+residents and absorbs a 2.3x burst; a node fifteen hours in has 12.6M, cannot
+evict, and dies. Keeping both nodes away from saturation is what makes a burst
+survivable, and staggering is how.
+
+The cost is more restarts: roughly three per node per day against the current
+one or two, each about ten minutes, so ~2% unavailability per node -- but never
+simultaneous, which is the number that matters.
+
+### The weaker alternative
+
+Make the watchdogs peer-aware: do not restart unless the other node is at the
+tip. One condition, and it closes the easy case of both striking together. It
+would have changed nothing on 5 December, because by then both were already
+down. Worth having alongside staggering, not instead of it.
+
+### What to verify first
+
+That the cycle really is uptime-proportional rather than traffic-proportional.
+The `ram tier` series gives this directly: if resident climbs at a consistent
+~1.2M accounts/hour regardless of what the chain is doing, a timer is the right
+instrument. If the climb tracks write volume instead, the schedule needs to be
+driven by resident occupancy -- restart when resident passes, say, 60% -- which
+is the same timer with a better trigger and is equally cheap.
