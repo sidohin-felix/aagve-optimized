@@ -68,3 +68,36 @@ Fastboot in authoritative mode has not run end to end. The packager's storage
 list is empty there, so the loop should be a no-op and the accounts should come
 from the store through the generate_index_from bypass. The test is a restart
 that does not rebuild the store.
+
+Changed since this set — 2026-12-08
+-----------------------------------
+
+config.json gained --full-rpc-api, inside its existing extra_args array, so a
+caller can ask getTokenAccountBalance directly rather than deriving the
+associated token account and decoding the amount at data offset 64. Commit
+f721cdb; the estimate and the evidence are in
+docs/token-account-balance-rpc.md.
+
+The config.json hash above is deliberately NOT updated. It records what was
+deployed on 2026-11-29 and that is still true of that date.
+dist/config.blockchain3.json now hashes to
+
+  config.json       a01bb38483d50828c3c3333ee3cc561854497a1379f2c9da79ce4fd643d98e92
+
+and the host's own /data/solana/config.json does not yet carry the change. It
+has to be edited there: follower-up reads that file at every start, and
+install.sh never overwrites an existing one.
+
+Nothing is rebuilt for this, and "The whole set, not just the validator" above
+does NOT apply. That rule is about a newly added *field*: follower-config is
+deny_unknown_fields, so a binary built before a field existed refuses a config
+carrying it. extra_args is not new -- the config hashed c15d5573 above already
+held "extra_args": [], so every binary in this set already parses it. Only the
+value changes, and the value is handed to agave-validator verbatim.
+getTokenAccountBalance is upstream Agave code already compiled into the
+agave-validator binary listed above; the flag only decides whether
+rpc_service.rs registers the module that exposes it.
+
+So the set stands as recorded. The pickup is one edit per host and the next
+restart, which the gap watchdog performs on its own through
+restart-when-coherent.
