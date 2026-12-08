@@ -191,8 +191,11 @@ AGAVE_STATE_STORE_ACCEPT_NO_PROGRAM_SCANS=1
 
 `SERVE` and `AUTHORITATIVE` are refused together unless
 `ACCEPT_NO_PROGRAM_SCANS` is also set, on purpose: a collapsed view keyed by
-pubkey cannot answer `getProgramAccounts` through a secondary owner map, and
-the acknowledgement stops that capability disappearing silently.
+pubkey cannot answer an owner-keyed scan through a secondary owner map, and the
+acknowledgement stops that capability disappearing silently. The variable keeps
+its name, but at the pinned Agave `getProgramAccounts` and the other
+scan-shaped methods no longer exist in the validator's RPC, so no RPC call
+exercises the missing capability — see `docs/token-account-balance-rpc.md`.
 
 ### Two settings that look like tuning and are not
 

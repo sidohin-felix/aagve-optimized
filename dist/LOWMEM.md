@@ -130,13 +130,18 @@ Three things about it, in order of how much they will hurt:
    append-vecs no longer hold current state. Going back means re-bootstrapping
    from a snapshot. Treat enabling it as a destructive change to the accounts
    directory.
-2. **`getProgramAccounts` stops working.** It is answered from the index's
-   secondary owner map; this store is keyed by pubkey alone. Hence the third
-   variable, which exists so this cannot be switched on without saying so, and
-   hence why this config no longer passes `--full-rpc-api` — a node that
-   advertises an API it cannot back is worse than one that does not offer it.
+2. **Owner-keyed scans cannot be served.** This store is keyed by pubkey
+   alone, with no secondary owner map. Hence the third variable, which exists
+   so this cannot be switched on without saying so.
    `patches/route2-read-seam/README.md` describes the secondary MDBX table that
    would bring it back, and why deferring it costs nothing.
+
+   This item used to say `getProgramAccounts` stops working, and gave that as
+   the reason the config no longer passes `--full-rpc-api`. At the pinned Agave
+   that method — and every other scan-shaped one — has been removed from the
+   validator's RPC, so the flag no longer implies a store scan. It is still
+   omitted, for the smaller reason given in
+   `docs/token-account-balance-rpc.md`.
 3. **There is no fallback left.** In the first two states a hole in the store is
    survivable: the append-vecs still hold the truth. Here they do not, so the
    source drops out of authoritative mode the moment it loses a write, and the

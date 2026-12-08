@@ -596,7 +596,12 @@ mod duplicate_tests {
         assert_eq!(c.duplicate_flags(), Vec::<String>::new());
         assert!(
             !c.to_args(Path::new(".")).contains(&"--full-rpc-api".to_string()),
-            "the store cannot back a full RPC API: no indexed getProgramAccounts"
+            "--full-rpc-api also registers rpc_bank and rpc_full: block and \
+             transaction history on a pruned ledger with no Bigtable, and \
+             simulateTransaction on a node with no spare replay CPU. NOT, as \
+             this message used to say, because of getProgramAccounts -- that \
+             method no longer exists in the pinned Agave's RPC at all. See \
+             docs/token-account-balance-rpc.md"
         );
         // run.sh execs argv[0] directly and only resolves a `./`-prefixed
         // path against the bundle. The default is the bare name

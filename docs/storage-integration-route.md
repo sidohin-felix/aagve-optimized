@@ -242,6 +242,18 @@ Removing the index means taking over its consumers. Measured, by call site:
 is implemented and off by default; what follows is why the cost was accepted
 and what reversing it would take.
 
+> **Correction, 2026-12-08.** Everything below about the *store* still holds:
+> `ColoredIndex` is keyed by pubkey and an owner-keyed scan is a full pass. The
+> *consequence* does not. At the pinned Agave (`27e36ed`),
+> `getProgramAccounts`, `getTokenAccountsByOwner`,
+> `getTokenAccountsByDelegate`, `getTokenLargestAccounts`, `getLargestAccounts`
+> and `getSupply` have all been removed from the validator's RPC — a grep of
+> `rpc/src/rpc.rs` finds none of them. So no RPC method asks this store for a
+> scan, and `--full-rpc-api` no longer implies one. The capability is still
+> absent; nothing on the RPC surface exercises it. The three places that stated
+> the old consequence have been corrected. See
+> [token-account-balance-rpc.md](token-account-balance-rpc.md).
+
 `getProgramAccounts` and friends resolve through Agave's *secondary* index:
 owner → accounts. `ColoredIndex` is a hash index keyed by pubkey and nothing
 else. `AccountRecord` carries an `owner`, but there is no index on it.

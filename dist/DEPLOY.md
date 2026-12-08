@@ -85,9 +85,16 @@ Two things in `config.json` worth knowing rather than discovering:
 
 * `--accounts-index-limit 25GB` is the most aggressive value Agave accepts. The
   default is `unlimited`, meaning the entire index in RAM.
-* There is **no `--full-rpc-api`**, deliberately. The store cannot answer
-  `getProgramAccounts`, so advertising a full API would be a promise it cannot
-  keep. `--private-rpc` is emitted by the config builder already.
+* There is **no `--full-rpc-api`**, deliberately — though not for the reason
+  this line used to give. It said the store cannot answer `getProgramAccounts`.
+  At the pinned Agave that method, and every other scan-shaped one, **no longer
+  exists in the validator's RPC at all**, so the flag no longer implies a store
+  scan. What it does still register is `rpc_bank` and `rpc_full`: block and
+  transaction history methods on a node with a pruned ledger and no Bigtable,
+  and `simulateTransaction`, which spends replay CPU this node has none of to
+  spare. That is a smaller reason than the old one, and it is the real one.
+  See [../docs/token-account-balance-rpc.md](../docs/token-account-balance-rpc.md).
+  `--private-rpc` is emitted by the config builder already.
 
 ## Start it
 

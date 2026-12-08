@@ -258,8 +258,10 @@ reports a divergence on essentially every read, because for a store that is
 supposed to be complete, "we have no record and Agave has one" *is* a
 divergence. Bootstrap first. State 3 is the memory win and the point of no
 return: from the first flush the append-vecs no longer hold current state, so
-going back means wiping `accounts/` and re-bootstrapping, and
-`getProgramAccounts` stops working.
+going back means wiping `accounts/` and re-bootstrapping, and owner-keyed
+scans cannot be served. That last point used to name `getProgramAccounts`; at
+the pinned Agave that method no longer exists in the validator's RPC at all, so
+nothing asks for the scan — see `docs/token-account-balance-rpc.md`.
 
 **A validator started from a shell has no seam variables at all,** because they
 come from `EnvironmentFile`. That is deliberately useful: the fetch phase of a
