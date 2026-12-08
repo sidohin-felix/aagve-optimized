@@ -209,6 +209,26 @@ struct Archive {
 /// node.
 const BANK_SNAPSHOTS_DIR: &str = "snapshots";
 
+/// Where `boot-follower` lives, so the rebuild path can hand back to it.
+///
+/// Beside this binary first, which is how both are installed
+/// (`/data/solana/bin`), then `BOOT_FOLLOWER` for anyone who puts it
+/// elsewhere. Returns `None` rather than guessing a path that does not exist:
+/// the caller says so and degrades, instead of exec'ing into nothing.
+fn boot_follower_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("BOOT_FOLLOWER") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let beside = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("boot-follower");
+    beside.is_file().then_some(beside)
+}
+
 /// The newest bank snapshot slot Agave could actually LOAD, if any.
 ///
 /// A bank snapshot is what fastboot loads: the serialized bank without an
@@ -1238,12 +1258,60 @@ fn main() -> ExitCode {
                         Err(_) => {}
                     }
                 }
-                say("store", "dropped the unbootable store, re-running to rebuild it");
-                let exe = match std::env::current_exe() {
-                    Ok(e) => e,
-                    Err(e) => {
-                        eprintln!("error: cannot find own path to re-run: {e}");
-                        return ExitCode::FAILURE;
+                // Re-run through `boot-follower`, NOT through ourselves.
+                //
+                // This used to re-exec `current_exe()`, which meant the rebuild
+                // took whatever archive happened to be on disk without asking
+                // how old it was. `boot-follower` is where that question is
+                // asked -- it compares the archive's landing slot against the
+                // cluster tip and discards anything past
+                // MAX_ARCHIVE_AGE_SLOTS -- and skipping it made that check
+                // unreachable from the path that needs it most.
+                //
+                // What it cost, on blockchain3 on 2026-12-08: the unit was
+                // SIGKILLed after a stop timed out, which left the checkpoint
+                // above the newest loadable bank (the millisecond race `0049`
+                // does not close). follower-up correctly dropped the store and
+                // re-ran itself -- and bootstrapped from the 6 December
+                // archives, landing the node at slot 477692495 against a
+                // cluster at 478895476. **1.2 million slots behind**, which no
+                // amount of replay recovers, so it wedged: repair asked for
+                // nothing, no bank was ever frozen, and it sat there for six
+                // hours looking active.
+                //
+                // Handing back to `boot-follower` makes the rebuild take the
+                // same decision as a cold start: discard a stale archive and
+                // fetch a current one. It terminates, because boot-follower
+                // execs follower-up once the archive question is settled, and
+                // its own fetch-attempt counter bounds the case where a
+                // rebuilt store is immediately unbootable again.
+                say(
+                    "store",
+                    "dropped the unbootable store, handing back to boot-follower so the \
+                     archive's age is checked before rebuilding",
+                );
+                let exe = match boot_follower_path() {
+                    Some(p) => p,
+                    None => {
+                        // Falling back to ourselves is worse than failing only
+                        // if the archive is stale, and we cannot tell without
+                        // boot-follower. Say so loudly and carry on rather than
+                        // leaving the node down: a rebuild from a stale archive
+                        // is recoverable by hand, a unit that refuses to start
+                        // needs the same hand sooner.
+                        eprintln!(
+                            "warning: cannot find boot-follower; rebuilding through this \
+                             binary instead, which does NOT check the archive's age. If \
+                             the node comes up far behind the tip, empty the store and \
+                             start the unit so boot-follower can fetch a current archive."
+                        );
+                        match std::env::current_exe() {
+                            Ok(e) => e,
+                            Err(e) => {
+                                eprintln!("error: cannot find own path to re-run: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
                     }
                 };
                 let mut again = std::process::Command::new(exe);

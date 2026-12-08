@@ -57,6 +57,21 @@ GAP_SLOTS = int(os.environ.get("GAP_SLOTS", "1000"))
 WINDOW_SECS = int(os.environ.get("WINDOW_SECS", "1200"))
 # How many consecutive windows must agree before acting.
 CONSECUTIVE = int(os.environ.get("CONSECUTIVE", "2"))
+# How long a node may be active, with a validator running and no bootstrap in
+# progress, while freezing NO banks at all before that counts as a stall.
+#
+# This case was invisible until 2026-12-08. The gap test needs a `bank frozen`
+# line to measure progress against, so a node that has frozen *zero* banks this
+# activation produced `fz is None`, which this script read as "cannot measure"
+# and skipped -- every poll, for six hours, while blockchain3 sat 1.2 million
+# slots behind after rebuilding from a stale archive. The worst case was the
+# one case it could not see.
+#
+# Fifteen minutes is clear of a healthy start: the shadow source supplies the
+# index in ~14 s and the first bank follows within a couple of minutes. A real
+# bootstrap takes ~80 minutes with no banks at all, but that is excluded by
+# `busy_reason` rather than by this timer.
+NO_FROZEN_SECS = int(os.environ.get("NO_FROZEN_SECS", "900"))
 # Never restart more often than this. A rebuild-triggering mistake costs
 # eighty minutes, so the floor is deliberately high.
 MIN_RESTART_INTERVAL = int(os.environ.get("MIN_RESTART_INTERVAL", "5400"))
@@ -154,9 +169,14 @@ def main() -> int:
     args = ap.parse_args()
 
     say("start", f"gap>{GAP_SLOTS} AND losing over {WINDOW_SECS}s, "
-                 f"{CONSECUTIVE} windows, min {MIN_RESTART_INTERVAL}s between restarts")
+                 f"{CONSECUTIVE} windows; or no bank frozen for {NO_FROZEN_SECS}s; "
+                 f"min {MIN_RESTART_INTERVAL}s between restarts")
     base: tuple[float, int, int] | None = None
     strikes = 0
+    # When this activation was first seen with no frozen bank, or None once one
+    # has been seen. Separate from `strikes`, because a node that never starts
+    # produces no measurements at all and so can never accumulate one.
+    no_frozen_since: float | None = None
 
     while True:
         anchor = activation_iso()
@@ -165,13 +185,61 @@ def main() -> int:
         why = busy_reason()
         now = time.time()
 
-        if why or cl is None or fz is None:
-            say("skip", why or "could not read the cluster slot or the frozen bank")
+        # Three different situations that used to share one branch.
+        if why:
+            # Bootstrapping, no validator, unit not active: a large gap or no
+            # progress is expected and restarting would be destructive.
+            say("skip", why)
+            base, strikes, no_frozen_since = None, 0, None
+            if args.check:
+                return 0
+            time.sleep(POLL)
+            continue
+
+        if cl is None:
+            # We cannot know the cluster slot, so we cannot judge the gap. Say
+            # so and keep the no-frozen clock running: that one does not depend
+            # on the cluster.
+            say("skip", "could not read the cluster slot")
             base, strikes = None, 0
             if args.check:
                 return 0
             time.sleep(POLL)
             continue
+
+        if fz is None:
+            # The unit is active, a validator is running, nothing is
+            # bootstrapping -- and not one bank has been frozen. That is not
+            # "unmeasurable", it is a node that never started replaying.
+            if no_frozen_since is None:
+                no_frozen_since = now
+            stalled = now - no_frozen_since
+            say(
+                "stall",
+                f"no bank frozen this activation for {stalled / 60:.0f}m "
+                f"(threshold {NO_FROZEN_SECS / 60:.0f}m); validator is up and nothing "
+                "is bootstrapping",
+            )
+            base, strikes = None, 0
+            if args.check:
+                return 0
+            if stalled >= NO_FROZEN_SECS:
+                since = now - last_restart()
+                if since < MIN_RESTART_INTERVAL:
+                    say("hold", f"would restart for the stall, but the last restart was "
+                                f"{since / 60:.0f}m ago (floor {MIN_RESTART_INTERVAL / 60:.0f}m)")
+                else:
+                    say("act", f"restarting {UNIT}: no bank frozen in "
+                               f"{stalled / 60:.0f}m")
+                    record_restart()
+                    rc = subprocess.run([f"{BIN}/restart-when-coherent"]).returncode
+                    say("act", f"restart-when-coherent exited {rc}")
+                    no_frozen_since = None
+            time.sleep(POLL)
+            continue
+
+        # A frozen bank exists, so the stall clock is irrelevant.
+        no_frozen_since = None
 
         gap = cl - fz
         if base is None:
