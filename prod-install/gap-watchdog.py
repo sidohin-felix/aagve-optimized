@@ -75,6 +75,20 @@ NO_FROZEN_SECS = int(os.environ.get("NO_FROZEN_SECS", "900"))
 # Never restart more often than this. A rebuild-triggering mistake costs
 # eighty minutes, so the floor is deliberately high.
 MIN_RESTART_INTERVAL = int(os.environ.get("MIN_RESTART_INTERVAL", "5400"))
+# What the validator writes while bootstrapping, before any bank is frozen.
+BOOTSTRAP_MARKERS = (
+    "solana_file_download"
+    "|downloaded [0-9]+ bytes"
+    "|untar|Untarred|unpack"
+    "|generate_index|Building accounts index"
+    "|[Ss]earching for.*snapshot|[Dd]ownloading snapshot"
+)
+# How quiet both bootstrap signals must go before the bootstrap counts as
+# finished -- or hung, which the stall branch should then act on. The fetch
+# logs every six seconds and the index build every few, so five minutes is
+# far clear of either.
+BOOTSTRAP_QUIET_SECS = int(os.environ.get("BOOTSTRAP_QUIET_SECS", "300"))
+SNAPSHOTS = os.environ.get("SNAPSHOTS", "/data/solana/snapshots")
 STATE = os.environ.get("STATE", "/data/solana/gap-watchdog.state")
 POLL = int(os.environ.get("POLL", "120"))
 
@@ -134,16 +148,55 @@ def frozen_slot(anchor: str) -> int | None:
     return int(out) if out.isdigit() else None
 
 
+def bootstrap_in_progress() -> bool:
+    """True while a snapshot is being fetched, unpacked or indexed.
+
+    Why the log and the archive rather than a process name: the validator
+    downloads its own snapshot. During a 126 GB fetch `agave-validator` is
+    running, no helper process is up, and not one bank has been frozen -- a
+    state indistinguishable, by process table alone, from a node that came up
+    and never replayed. On 2026-12-08 that read as a stall fifteen minutes
+    into a sixty-five minute fetch, and only the restart floor stopped the
+    watchdog from killing the download and starting it over, forever.
+
+    The freshness tests are what keep this from becoming a permanent excuse: a
+    hung fetch stops writing, both signals go stale, and the stall branch
+    takes over as it should.
+    """
+    now = time.time()
+    # The archive being written. Present and growing only during the fetch.
+    tmp = sh(
+        f"find {SNAPSHOTS} -maxdepth 2 -name 'tmp-snapshot-*'"
+        f" -newermt '-{BOOTSTRAP_QUIET_SECS} seconds' -print -quit 2>/dev/null"
+    )
+    if tmp:
+        return True
+    # Unpack and index phases, which write no archive but do write the log.
+    try:
+        if now - os.path.getmtime(LOG) > BOOTSTRAP_QUIET_SECS:
+            return False
+    except OSError:
+        return False
+    return bool(sh(f"tail -c 200000 {LOG} 2>/dev/null | grep -aqE '{BOOTSTRAP_MARKERS}' && echo y"))
+
+
 def busy_reason() -> str | None:
     """Why it must not act now, or None if acting is permissible."""
     if sh(f"systemctl is-active {UNIT}") != "active":
         return "the unit is not active"
-    if sh("pgrep -x follower-up"):
+    # -f, not -x: `boot-follower` is a bash script, so its process NAME is
+    # `bash` and `pgrep -x boot-follower` never matched it. That is the bug
+    # that let the stall branch fire during blockchain3's rebuild on
+    # 2026-12-08. The bracketed first letter keeps the enclosing `sh -c`,
+    # whose own cmdline carries this pattern, from matching itself.
+    if sh("pgrep -f '[f]ollower-up'"):
         return "follower-up is running (bootstrap in progress)"
-    if sh("pgrep -x boot-follower"):
+    if sh("pgrep -f '[b]oot-follower'"):
         return "boot-follower is running (deciding or fetching)"
     if not sh("pgrep -x agave-validator"):
         return "no validator process"
+    if bootstrap_in_progress():
+        return "a snapshot is being fetched, unpacked or indexed"
     return None
 
 
