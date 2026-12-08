@@ -84,9 +84,13 @@ dist/config.blockchain3.json now hashes to
 
   config.json       a01bb38483d50828c3c3333ee3cc561854497a1379f2c9da79ce4fd643d98e92
 
-and the host's own /data/solana/config.json does not yet carry the change. It
-has to be edited there: follower-up reads that file at every start, and
-install.sh never overwrites an existing one.
+The host's own /data/solana/config.json had to be edited there as well --
+follower-up reads that file at every start, and install.sh never overwrites an
+existing one. Both blockchain2 and blockchain3 were edited on 2026-12-08 and
+follower-args confirms the flag reaches the generated argv on each. Neither had
+restarted at the time of writing, so neither served the method yet; a node that
+answers -32601 Method not found has not restarted, which is the before-state and
+not a fault.
 
 Nothing is rebuilt for this, and "The whole set, not just the validator" above
 does NOT apply. That rule is about a newly added *field*: follower-config is

@@ -1,7 +1,8 @@
 # Answering `getTokenAccountBalance` for USDC and USDT
 
-Written 2026-12-08, on branch `token-account-rpc-eval`. An estimate, not a
-change: nothing in this document has been built or run.
+Written 2026-12-08 on branch `token-account-rpc-eval`, as an estimate. Option A
+was taken the same day; what shipped, how a host picks it up, and the addresses
+to test with are at the end, under "What landed".
 
 ## The verdict
 
@@ -264,7 +265,8 @@ states 0, 1 or 2.
 ## What to verify before believing any of this
 
 All of it is read from source and from this repo's own measurements. None of it
-has been run.
+had been run when this was written. Step 1 is now half done — see "What landed"
+below — and the rest still stands.
 
 1. **The method answers at all.** Enable the flag on one host, then
    `curl` `getTokenAccountBalance` for a known USDC ATA and compare against a
@@ -282,3 +284,86 @@ has been run.
    gap watchdog. This is the only added surface with a plausible path to
    costing slots.
 
+
+## What landed — 2026-12-08
+
+Option A, as a config change and nothing else.
+
+`--full-rpc-api` went into the existing `extra_args` array of `config.json`,
+`dist/config.blockchain3.json`, `dist/config.deploy.json` and the config
+heredoc in `prod-install/install.sh` (commit `f721cdb`). The nine stale
+justifications claiming the flag breaks `getProgramAccounts` were corrected
+first (`dbccd20`), and `dist/DEPLOYED.blockchain3.txt` records the change
+against the deployed set (`eb29340`). No crate was touched. Nothing was
+rebuilt.
+
+Both hosts were edited the same day, and `follower-args` confirms the flag
+reaches the generated argv on each. Neither had restarted at the time of
+writing, so neither served the method yet.
+
+### How a host picks it up
+
+`follower-up` reads `config.json` at every start and `extra_args` is appended
+verbatim, so the entire pickup is the next restart — which the gap watchdog
+performs on its own through `restart-when-coherent`. To take it deliberately:
+
+```
+sudo /data/solana/bin/restart-when-coherent
+```
+
+Never a bare `systemctl restart`: that can land in the window where ABS is
+still writing the bank and turn a ten-minute restart into an eighty-minute
+rebuild. See `prod-install/README.md`.
+
+Before that restart the node answers
+
+```
+{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":1}
+```
+
+which is the correct before-state and not a fault — the running validator was
+launched with the previous argv and nothing rereads the config while it is up.
+The full diagnosis is two counts: `follower-args` returning `1` while
+
+```
+tr '\0' '\n' < /proc/$(pgrep -x agave-validator | head -1)/cmdline \
+  | grep -c -- --full-rpc-api
+```
+
+returns `0` means staged but not live. It is also the cheap half of a
+before/after check, so it is worth running deliberately rather than waiting to
+stumble into it.
+
+### Addresses to test with
+
+Real mainnet accounts, taken from `crates/zmq-transfers/tests/fixtures/` — the
+fixture amounts are zeroed but the addresses are genuine — and confirmed live on
+2026-12-08 against a public RPC. All are classic SPL Token
+(`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`), `state=initialized`, 6
+decimals: the base 165-byte unpack path, no Token-2022 extensions.
+
+| mint | token account | amount, slot ~478,947,6xx |
+| --- | --- | --- |
+| USDC | `8jHJTVyancoXk74EdcVQuinbQjKp9XxAAuBxsVPicHCs` | 1766264.037222 |
+| USDC | `1p1xy3szSNA5j2J6Xe76jGu51r43uBpjYnWHt24ouNK` | 95867.941 |
+| USDT | `5S3MKEvvnmk3gP5donCrVAF7PMpVjPC7vUceEGYuHiPf` | 15364.018428 |
+| USDT | `9zbWxryz7SYHdohUnVhTYtUe6ipK5cfbUTQF1DHtxyiS` | 10242.678952 |
+
+These are live accounts and the amounts move, so the table is a starting point,
+not an expected value. Query the node and a public RPC back to back and compare
+`context.slot` as well; a difference the node's own ZMQ transfer stream accounts
+for is the accepted staleness above, not a discrepancy.
+
+Two error paths worth exercising, both inside the same function:
+
+* `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`, the USDC **mint** →
+  `"Invalid param: not a Token account"`. It is owned by the token program but
+  unpacks as a `Mint`, so it reaches the second branch rather than the first.
+* `AYbig1BvkYZbc227X2Qt2dJU78hXdXre5j31YENwJdmy`, a real USDC account holding
+  `0` → must return `0`, **not** an error. A zero token balance is still a
+  live, rent-funded account, which makes this the exact case a store gap in
+  state 3 would wrongly turn into `"could not find account"`.
+
+Mints, for the record: USDC `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`,
+USDT `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB` — the corrected USDT mint
+per this repo's own README correction, not the one in the original plan note.
