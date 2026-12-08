@@ -356,7 +356,7 @@ say_phase_config() {
     \"no_port_check\": $SOL_NO_PORT_CHECK,
     \"follower\": $SOL_FOLLOWER,
     \"follower_no_serve_repair\": $SOL_FOLLOWER_NO_SERVE_REPAIR,
-    \"extra_args\": []
+    \"extra_args\": [\"--full-rpc-api\"]
   }
 }
 CFG"

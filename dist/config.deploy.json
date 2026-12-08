@@ -80,6 +80,6 @@
     "follower_no_serve_repair": false,
 
     "gossip_validators": [],
-    "extra_args": []
+    "extra_args": ["--full-rpc-api"]
   }
 }

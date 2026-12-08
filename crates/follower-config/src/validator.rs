@@ -841,5 +841,14 @@ mod follower_rpc_tests {
             args.contains(&"--private-rpc".to_string()),
             "bound to localhost: this is for the operator, not the public"
         );
+        assert!(
+            args.contains(&"--full-rpc-api".to_string()),
+            "getTokenAccountBalance lives in rpc_accounts::AccountsData, which \
+             rpc_service.rs registers only behind full_api. Without this flag \
+             a caller has to derive the associated token account itself and \
+             decode the amount at data offset 64. Note the deliberate \
+             difference from dist/config.lowmem.json, which is asserted NOT to \
+             carry it -- see docs/token-account-balance-rpc.md"
+        );
     }
 }
