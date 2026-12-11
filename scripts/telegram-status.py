@@ -468,10 +468,27 @@ class Reporter:
             if m.get("rate") is not None:
                 mins = int(m["span"] / 60)
                 d = m["closing"]
-                arrow = "↘️ closing" if d > 0.3 else ("↗️ losing" if d < -0.3 else "➡️ flat")
+                # Say it once, in the words, with a POSITIVE magnitude.
+                #
+                # This used to read `↗️ losing <b>-0.61</b>`, which is wrong
+                # twice. The arrows described what the GAP was doing -- down
+                # for a shrinking gap -- while the words describe what the
+                # NODE is doing, so a losing node got an up arrow and looked
+                # like good news. And `{d:+.2f}` printed a sign next to a word
+                # that already carries it, so "losing -0.61" literally says
+                # losing a negative amount, i.e. gaining.
+                #
+                # ✅ / ⛔️ are what the rest of this file already uses for good
+                # and bad, and they cannot be read as a direction.
+                if d > 0.3:
+                    trend = f"✅ closing <b>{d:.2f}</b> slot/s"
+                elif d < -0.3:
+                    trend = f"⛔️ losing <b>{abs(d):.2f}</b> slot/s"
+                else:
+                    trend = f"➡️ holding (<b>{abs(d):.2f}</b> slot/s)"
                 rate_line = (
                     f"   <b>{m['rate']:.1f} slot/s</b> vs cluster {m['cluster_rate']:.1f}"
-                    f"  {arrow} <b>{d:+.2f}</b>  <i>over {mins}m</i>"
+                    f"  {trend}  <i>over {mins}m</i>"
                 )
                 if m.get("eta_h") is not None:
                     rate_line += f"  ⏱ ~{m['eta_h']:.1f}h to tip"
