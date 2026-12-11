@@ -63,6 +63,11 @@ LOG = "/data/solana/log/validator.log"
 STORE = "/data/solana/state-store"
 BANKS = "/data/solana/snapshots/snapshots"
 ARCHIVES = "/data/solana/snapshots/remote"
+# How long a partial archive may go untouched before it stops counting as a
+# fetch in progress. A running download writes every few seconds; five minutes
+# is far clear of that and matches `gap-watchdog`'s BOOTSTRAP_QUIET_SECS, which
+# exists for the same reason.
+FETCH_QUIET_SECS = 300
 CLUSTER_RPC = "https://api.mainnet-beta.solana.com"
 # Seconds of no bank freezing before replay is called stalled.
 #
@@ -291,10 +296,29 @@ class Reporter:
         # "95811087686 106064194930" and `int()` raised -- landing in the
         # except branch that prints no figure. Relaxing the count alone would
         # have swapped a missing line for a figureless one.
-        tmps = sh(f"ls -1t {ARCHIVES}/tmp-* 2>/dev/null")
-        m["fetching"] = bool(tmps)
+        # Presence is not activity, so the partial must also be WARM.
+        #
+        # A completed or abandoned fetch leaves its partial behind for as long
+        # as nobody sweeps it up, and the old test keyed on existence alone --
+        # so blockchain2, which finished fetching at 09:23 and had been
+        # replaying for an hour and a half, still had one 97.9 GB tmp- file and
+        # would have been reported as "fetching archive: 91.1 GB". Counting
+        # exactly one partial is what hid that: the false positive needed one
+        # file and blockchain3's missing line needed two, so the same line was
+        # wrong in both directions at once on the two hosts.
+        #
+        # `gap-watchdog` already solved this and the primitive is borrowed from
+        # it: a fetch that is running writes every few seconds, so a partial
+        # untouched for FETCH_QUIET_SECS is not a fetch. The same test also
+        # makes a hung download stop claiming to be one.
+        live = sh(
+            f"find {ARCHIVES} -maxdepth 1 -name 'tmp-snapshot-*'"
+            f" -newermt '-{FETCH_QUIET_SECS} seconds' -printf '%T@ %p\\n' 2>/dev/null"
+            " | sort -rn | head -1 | cut -d' ' -f2-"
+        )
+        m["fetching"] = bool(live)
         if m["fetching"]:
-            m["dl"] = sh(f"stat -c %s '{tmps.splitlines()[0]}' 2>/dev/null")
+            m["dl"] = sh(f"stat -c %s '{live}' 2>/dev/null")
 
         # Fail closed when the run cannot be anchored. Reading the window
         # unanchored is exactly how a dead run was reported as healthy at
