@@ -440,8 +440,12 @@ ExecStart=$SOL_ROOT/bin/follower-up $SOL_ROOT/config.json
 # without it the stop hangs indefinitely.
 ExecStop=$SOL_ROOT/bin/agave-validator --ledger $SOL_ROOT/ledger exit --force --skip-health-check --skip-new-snapshot-check
 # Flushing a large state takes a while; too short a timeout turns every restart
-# into the SIGKILL that ExecStop exists to avoid.
-TimeoutStopSec=300
+# into the SIGKILL that ExecStop exists to avoid. 300 was that mistake: 21% of
+# settles on the reference hosts run longer (median 186s, max 1325s, measured
+# 2026-12-11), so one stop in five was landing on a settle it could not
+# outlive -- and a settle killed mid-flight is how a checkpoint outruns its
+# bank and a store has to be rebuilt. See SOL_TIMEOUT_STOP in defaults.env.
+TimeoutStopSec=${SOL_TIMEOUT_STOP}
 
 Restart=on-failure
 RestartSec=30
