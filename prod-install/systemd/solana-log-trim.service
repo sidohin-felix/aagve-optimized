@@ -1,0 +1,19 @@
+[Unit]
+Description=Trim the Solana validator log to its size budget
+Documentation=file:///data/solana/prod-install/README.md
+
+[Service]
+Type=oneshot
+
+# Its own state file. The distro's logrotate uses /var/lib/logrotate/status
+# for everything in /etc/logrotate.d/; this config is not there and must not
+# share that state, or whichever of the two timers ran last would decide
+# whether the other had already rotated.
+ExecStart=/usr/sbin/logrotate --state /var/lib/logrotate/agave-validator.status /etc/agave-validator.logrotate
+
+# logrotate exits 1 when it rotated nothing it wanted to; on an hourly timer
+# against a `size` rule that is the normal case, not a failure.
+SuccessExitStatus=0 1
+
+Nice=10
+IOSchedulingClass=idle

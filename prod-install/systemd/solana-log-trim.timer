@@ -1,0 +1,19 @@
+[Unit]
+Description=Hourly check of the Solana validator log size
+
+[Timer]
+# Hourly, not daily. At ~200 MB/hour against `size 1G` this rotates roughly
+# every fifth run and the live file never passes ~1.2 GB. The distro's daily
+# logrotate would let it reach 5 GB first.
+OnCalendar=hourly
+
+# Catch up a run missed while the host was down, so a long outage does not
+# leave the file growing unchecked until the next clean hour.
+Persistent=true
+
+# Spread it off the hour. Nothing else here cares, but the hour boundary is
+# when the metrics flush and the snapshot hooks fire.
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

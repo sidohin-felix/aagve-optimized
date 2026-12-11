@@ -1,0 +1,54 @@
+# Keep the validator log inside a budget instead of letting it eat the pool.
+#
+# It grows at ~200 MB/hour on the reference hosts -- 5.3 GB/day on bc2,
+# 4.5 GB/day on bc3, measured 2026-12-11 over a 7.1-day and a 9.8-day file.
+# Nothing truncated it, so bc2 was at 37.5 GB and bc3 at 44.3 GB. That is not
+# a disk problem on a 6 TB pool, but it makes the log unusable: `grep` over
+# 37 GB costs a minute, and the tail is what anyone ever wants.
+#
+# INSTALLED AT /etc/agave-validator.logrotate, deliberately NOT in
+# /etc/logrotate.d/. The distro's own logrotate.timer processes everything in
+# that directory daily, and daily is far too slow at 200 MB/hour -- the file
+# would reach 5 GB between runs. solana-log-trim.timer runs this config
+# hourly against its own state file. Putting it in /etc/logrotate.d/ as well
+# would have both timers rotating it against two different state files.
+#
+# ROTATION IS mv + SIGUSR1, not copytruncate. The validator installs a USR1
+# handler that reopens its log (agave_logger::redirect_stderr; the binary
+# carries the string "Received SIGUSR1, reopening"). So the rename is cheap
+# and atomic and no line is lost. copytruncate would copy a gigabyte every
+# five hours and would drop whatever is written in the gap between the copy
+# and the truncate.
+
+/data/solana/log/validator.log {
+    # Checked hourly by the timer; ~5 hours of log at the reference rate.
+    size 1G
+    rotate 8
+
+    missingok
+    notifempty
+    create 0644 root root
+    su root root
+
+    # zstd gets 11.1x on this log (measured on a 300 MB sample of the real
+    # thing: 300 MB -> 26.9 MB, 1.1 s wall at -9 -T4). So each archive is
+    # ~92 MB and eight of them plus the live file is ~1.8 GB for ~40 hours of
+    # history. gzip would be ~4x and buy a third of that in the same budget.
+    #
+    # No --rm: logrotate removes the original itself, and zstd doing it first
+    # makes logrotate complain that the file it meant to unlink is gone.
+    compress
+    compresscmd /usr/bin/zstd
+    compressoptions -9 -T4 -q
+    uncompresscmd /usr/bin/unzstd
+    compressext .zst
+
+    # delaycompress would leave a 1 GB .1 uncompressed at all times, which is
+    # a gigabyte of the budget spent on nothing. Safe to compress immediately
+    # BECAUSE of the postrotate below: by the time it runs the validator has
+    # already reopened and is no longer writing to the rotated inode.
+    sharedscripts
+    postrotate
+        systemctl kill -s USR1 solana.service 2>/dev/null || true
+    endscript
+}

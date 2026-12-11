@@ -506,3 +506,98 @@ Thresholds are `Environment=` lines in the unit: `ROLLING_MIN_UPTIME=21600`
 keeps the timer from restarting a node the watchdog restarted twenty minutes
 ago, and `ROLLING_MAX_GAP=500` hands a node that is actually behind back to the
 watchdog instead of restarting it mid-catch-up.
+
+## Log trimming
+
+The validator log grows at about **200 MB/hour** and nothing rotated it. On
+2026-12-11 bc2's `validator.log` was **37.5 GB** (one file, back to 2026-12-04)
+and bc3's was **44.3 GB** (back to 2026-12-01). That is 5.3 and 4.5 GB/day.
+
+On a 6 TB pool that is not a disk problem, and it was never going to become
+one. It is a *usability* problem, and it bit during a real incident: finding
+out why bc2 had exited meant `grep` over 37 GB, which costs a minute per pass,
+and the answer was in the last few megabytes. A log you cannot read quickly is
+a log you do not read.
+
+    sudo ./install-log-trim.sh                  # install + enable the hourly timer
+    sudo ./install-log-trim.sh --check          # verify, change nothing
+    sudo ./install-log-trim.sh --initial-trim   # also trim a log already oversized
+
+Budget: **~1.8 GB for ~40 hours**. The live file is rotated past
+`SOL_LOG_SIZE` (1G) and `SOL_LOG_KEEP` (8) archives are kept, zstd-compressed.
+
+### Why hourly, and why not in `/etc/logrotate.d/`
+
+The config is installed at `/etc/agave-validator.logrotate` and run by
+`solana-log-trim.timer`, **not** dropped into `/etc/logrotate.d/`.
+
+At 200 MB/hour the distro's daily `logrotate.timer` would let the file reach
+5 GB before looking at it — `size 1G` only rotates when logrotate actually
+runs. Hourly against `size 1G` means it rotates roughly every fifth run and
+the live file never passes ~1.2 GB.
+
+Putting the config in `/etc/logrotate.d/` *as well* would be worse than
+useless: both timers would process it against two different state files
+(`/var/lib/logrotate/status` and `agave-validator.status`), so neither would
+know what the other had done. `install-log-trim.sh` warns if it finds another
+config naming the same path.
+
+### Why `mv` + SIGUSR1 and not `copytruncate`
+
+The validator installs a `SIGUSR1` handler that reopens its log — that is
+`agave_logger::redirect_stderr`, and the binary carries the string
+`Received SIGUSR1, reopening`. So `postrotate` renames the file and signals
+the unit, and the process opens the path fresh. Atomic, no copy, no lost line.
+
+`copytruncate` would copy a gigabyte every five hours and lose whatever was
+written between the copy finishing and the truncate landing.
+
+**`install-log-trim.sh` checks for that string in the binary and refuses to
+install if it is absent.** Without a USR1 handler, the rename sends every
+later line to an unlinked inode and logging stops silently — the file stays at
+whatever size it was and nobody notices until they need it. The `--initial-trim`
+path checks the same thing a second time *empirically*: after signalling, it
+waits up to ten seconds for the reopened file to appear and have content, and
+if it does not, it moves the original back and exits non-zero rather than
+leave the node writing into a deleted file.
+
+### zstd, not gzip
+
+`zstd -9` gets **11.1x** on this log. Measured, not assumed: a 300 MB tail of
+the real file compressed to 26.9 MB in 1.1 s of wall time. gzip gets about 4x
+for more CPU.
+
+That ratio is why the budget is spent on `SOL_LOG_KEEP` rather than on
+`SOL_LOG_SIZE`. Every gigabyte of live log costs a gigabyte; every gigabyte of
+*history* costs 92 MB. **If you want more log, raise `SOL_LOG_KEEP` first.**
+Eight archives is ~740 MB and ~40 hours.
+
+`delaycompress` is deliberately off. It exists to avoid compressing a file a
+process still holds open, which cannot happen here: by the time compression
+runs, `postrotate` has already made the validator reopen the live path.
+
+### `--initial-trim` is destructive, and separate for that reason
+
+Plain `install-log-trim.sh` installs the timer and touches no existing log. It
+*warns* if the log is already past the budget, because the first timer run will
+then compress all 37 GB into a single archive — correct, but it produces one
+3 GB `.zst` and takes a few minutes of CPU.
+
+`--initial-trim` instead keeps the newest `SOL_LOG_INITIAL_KEEP` (2G, which
+compresses to ~180 MB) and **deletes the rest**. On bc2 that discarded 35 GB of
+2026-12-04 to 12-11 history. Only the newest bytes have ever been wanted, but
+that is a judgement about this log, not about logs, so it is opt-in.
+
+### What this does not do
+
+It does not reduce verbosity. Almost all the volume is `solana_metrics`
+datapoints at INFO, and dropping the log level would have thrown away exactly
+the lines that diagnosed the 12-11 exit: the `bank frozen:` series, and the
+four `grow/compact` warnings from the state-store seam. Rotation keeps
+everything recent and costs nothing but disk. **Trim the log; do not quiet it.**
+
+bc3 also carries ~460 MB of hand-named experiment logs — `validator.log.arc-run1`,
+`.32k-baseline-final`, `.zerocopy1` and so on, from the 2026-11-30/12-01
+measurement runs. These are deliberate keeps from research runs, they are not
+matched by this config (which names `validator.log` exactly, so its own
+archives are `validator.log.1.zst` upward), and nothing here deletes them.
