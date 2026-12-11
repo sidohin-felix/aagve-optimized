@@ -1,0 +1,49 @@
+[Unit]
+Description=Scheduled restart of the Solana follower, while it is still healthy
+Documentation=file:///data/solana/bin/rolling-restart
+Documentation=file:///data/solana/docs/the-rolling-restart.md
+# Deliberately not Requires= or After=solana.service: this is a oneshot that
+# decides whether to restart that unit, and it must run and log its reasoning
+# even when the node is down -- "the unit is not active" is one of the states
+# it refuses to act in, and a run that never happened records nothing.
+
+[Service]
+Type=oneshot
+ExecStart=/data/solana/bin/rolling-restart
+# It shells out to systemctl through restart-when-coherent.
+User=root
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+
+# Thresholds here rather than in the script, so changing one is a drop-in.
+#
+#   ROLLING_MIN_UPTIME   how long the node must have been up before a
+#                        scheduled restart is worth doing. Keeps the timer
+#                        from restarting a node the watchdog just restarted.
+#   ROLLING_MAX_GAP      above this the node is not healthy enough for a
+#                        scheduled restart; that is the watchdog's business.
+#   MIN_RESTART_INTERVAL read from the watchdog's own default unless set here.
+#                        The stamp file is shared, so the two schedules cannot
+#                        restart the node in quick succession.
+Environment=ROLLING_MIN_UPTIME=21600
+Environment=ROLLING_MAX_GAP=500
+
+# PEER COVER -- one of these MUST be set or the script refuses to do anything.
+# That is the point: a scheduled restart of the only serving node is the
+# mistake this exists to prevent, and on 2026-12-11 it was made by hand.
+#
+# ROLLING_PEER_RPC is the real check (getHealth, plus a slot-distance test),
+# and needs 8899 reachable from this host to the peer. It is NOT by default:
+# measured 2026-12-11, bc3 -> bc2 on 8899 and 8900 both time out while port 22
+# connects, so the ports are filtered. One scoped rule per host opens it:
+#
+#     iptables -I INPUT -s <peer-ip> -p tcp --dport 8899 -j ACCEPT
+#
+# ROLLING_PEER_GOSSIP_IP needs no firewall change and asks this node's own RPC
+# whether the peer appears in gossip. It catches a peer with no validator
+# running -- the case that matters -- but not a peer that is up and far behind.
+#
+# Set exactly one, with the OTHER host's address.
+#Environment=ROLLING_PEER_RPC=http://PEER-IP:8899
+#Environment=ROLLING_PEER_GOSSIP_IP=PEER-IP

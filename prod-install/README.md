@@ -428,3 +428,81 @@ the accounts cache was measured at 0.74 GB over 83 slots and is innocent, so
 roughly 15:11 UTC and then rose monotonically with no sawtooth while RSS stayed
 flat at 9–20 GB. Until that allocation has a name, this restarts the node every
 few hours instead of explaining why it needs to be restarted.
+
+## `rolling-restart`
+
+Restarts the node every eight hours, two hours offset from the other host, so
+that neither node is ever near the state where a restart stops being cheap and
+the two can never be down together.
+
+`gap-watchdog` above is reactive: it waits for a node to start losing ground
+and then rescues it. This is the other half, and
+`docs/what-is-left-open.md` argued for it before it existed — "restart each
+node *while healthy*, which turns an uncontrolled degradation into a scheduled
+maintenance window".
+
+**2026-12-11 is why it is not merely tidier.** A restart of a node thirteen
+hours into its cycle was attempted by hand on blockchain3. Resident was 12.4M
+and a settle was moving 491,272 records in 322 s; `systemctl stop` sent its
+exit request, the validator was still flushing its write cache when
+`TimeoutStopSec=300` expired, systemd killed it, and a settle landed inside
+those 301 seconds and carried the checkpoint past the newest loadable bank. An
+outran checkpoint has exactly one recovery — rebuild the store — so a
+ten-minute restart cost a 527 GB re-bootstrap, on the only node then serving.
+At eight hours resident is around 6-7M, the flush is correspondingly shorter
+and the gap is zero. Same command, different operation.
+
+**It does not re-decide when restarting is safe.** `gap-watchdog`'s
+`busy_reason` already models that, and each of its gates exists because
+something went wrong without it: `pgrep -f` rather than `-x` because
+`boot-follower` is a bash script and so its process name is `bash`; the
+activation anchor because a dead run's slots otherwise read as live; the
+bootstrap-versus-stall split because fifteen minutes into a sixty-five minute
+fetch looked like a hang. `rolling-restart` imports that module and reuses it
+rather than writing a second opinion, and shares its restart stamp, so the two
+schedules cannot restart the node in quick succession however they are set.
+
+**The peer check is mandatory and fails closed.** With neither
+`ROLLING_PEER_RPC` nor `ROLLING_PEER_GOSSIP_IP` set the script refuses to do
+anything, because a scheduled restart of the only serving node is precisely
+the mistake it exists to prevent. The RPC form is the real check and needs
+8899 reachable host to host, which it is not by default — measured 2026-12-11,
+bc3 to bc2 on 8899 and 8900 both time out while port 22 connects, so the ports
+are filtered. One scoped rule per host opens it:
+
+```
+sudo iptables -I INPUT -s <peer-ip> -p tcp --dport 8899 -j ACCEPT
+```
+
+The gossip form needs no firewall change: it asks this node's own RPC whether
+the peer appears in gossip at all. That catches a peer with no validator
+running — a peer mid-rebuild, which is the case that matters — but a peer that
+is up and far behind still looks present.
+
+```
+sudo install -m 755 rolling-restart.py /data/solana/bin/rolling-restart
+sudo install -m 644 systemd/solana-rolling-restart.service /etc/systemd/system/
+sudo install -m 644 systemd/solana-rolling-restart.timer /etc/systemd/system/
+
+# ON THE SECOND HOST ONLY -- the +2h phase. Installing it on both, or on
+# neither, synchronises the restarts this exists to separate.
+sudo mkdir -p /etc/systemd/system/solana-rolling-restart.timer.d
+sudo install -m 644 systemd/solana-rolling-restart.timer.d-10-offset.conf \
+     /etc/systemd/system/solana-rolling-restart.timer.d/10-offset.conf
+
+# Then set the peer in the service unit -- one of the two, the OTHER host's
+# address -- before enabling anything.
+sudo systemctl daemon-reload
+sudo /data/solana/bin/rolling-restart --check   # prints the decision, changes nothing
+sudo systemctl enable --now solana-rolling-restart.timer
+systemctl list-timers solana-rolling-restart.timer
+```
+
+`--check` is safe on a busy node and is the only mode that is. Run it on both
+hosts before enabling either, and confirm each prints the *other* host as its
+peer: two hosts checking themselves would both pass and both restart.
+
+Thresholds are `Environment=` lines in the unit: `ROLLING_MIN_UPTIME=21600`
+keeps the timer from restarting a node the watchdog restarted twenty minutes
+ago, and `ROLLING_MAX_GAP=500` hands a node that is actually behind back to the
+watchdog instead of restarting it mid-catch-up.

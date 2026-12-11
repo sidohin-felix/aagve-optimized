@@ -339,6 +339,32 @@ tip. One condition, and it closes the easy case of both striking together. It
 would have changed nothing on 5 December, because by then both were already
 down. Worth having alongside staggering, not instead of it.
 
+### Since written: this landed, and a restart proved the premise the hard way
+
+Built 2026-12-11 as `prod-install/rolling-restart.py` plus
+`solana-rolling-restart.timer`: eight-hour period, two-hour offset between the
+hosts, pinned to UTC so a DST transition cannot narrow the separation. It
+reuses `gap-watchdog`'s `busy_reason` rather than writing a second health
+model, shares its restart stamp so the reactive and scheduled paths cannot
+collide, and refuses to act at all unless a peer check is configured. Full
+write-up in `docs/the-rolling-restart.md`.
+
+The proposal above argued the eight hours on tier occupancy. The stronger
+argument turned out to be the stop timeout. On 2026-12-11 blockchain3 was
+restarted by hand at thirteen hours, with resident at 12.4M and settles moving
+491,272 records in 322 s. `systemctl stop` sent its exit request; the validator
+was still flushing the accounts write cache when `TimeoutStopSec=300` expired;
+systemd killed it; and a settle completing inside those 301 seconds carried the
+checkpoint to 480152244 while the newest loadable bank stayed at 480149827. An
+outran checkpoint has one recovery, which is to rebuild the store — 527 GB, on
+the only node then serving, while its pair was already four hours into a
+re-bootstrap of its own.
+
+Settles on that node run 322 s and 220-670 s apart against a 300 s stop
+timeout, so those windows overlap: a settle landing inside a stop is the common
+case at that cadence, not bad luck. At eight hours resident is 6-7M, the flush
+is correspondingly shorter, and the same command is a different operation.
+
 ### What to verify first
 
 That the cycle really is uptime-proportional rather than traffic-proportional.
