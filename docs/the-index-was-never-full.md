@@ -153,3 +153,59 @@ rebuilt from the store's records at every start, so a restart gives a fresh
 index — but it rebuilds from whatever the records say, and a record whose key
 was overwritten is still wrong on disk. A node that has been running this bug
 for a week may need a re-bootstrap rather than a restart.
+
+## Swap is not the cause, but it is the trigger
+
+The suspicion raised in review was that the index failures were tied to the
+swap problem. The data says that link is real, while the defect itself stays
+where the tests put it.
+
+The double retire is load-independent: `double_retire.rs` reproduces
+`TableFull` at 0.748% occupancy on an idle laptop with no memory pressure at
+all. Swap cannot create an unmatchable entry. But it looks very much like what
+decides *when* the race fires.
+
+`collect.csv` carries an `idxfull` counter per sample. Grouping its non-zero
+rows into episodes (>30 min apart = a new one) and taking the **minimum
+available memory in the ten minutes before each episode begins**:
+
+| | episodes | median avail before an episode | host-wide median avail |
+|---|---|---|---|
+| bc2 | 39 | **6.0 GB** | 10.3 GB |
+| bc3 | 31 | **4.8 GB** | 10.1 GB |
+
+Seventy episodes across two hosts, firing at about half the normal available
+memory. The one that killed bc2 on 12-11 at 13:50 does not even appear in that
+table — the node died 45 seconds after the first attempt, before the next
+sample — and the window before it reads 3.8, 4.1, 3.8, 4.5, 3.2 GB, below the
+lowest of all 39 non-fatal bc2 episodes.
+
+**The mechanism this suggests, which is a hypothesis and not a measurement.**
+The race is in `StateStore::put`: `lookup` reads the displaced arena slot,
+`insert_resident` repoints the entry, and only then is `previous` retired. Two
+writers for one key inside that window both retire the same slot. With
+everything resident the window is nanoseconds. With 20+ GB of the validator
+swapped out and 4 GB free, a thread that takes a major page fault inside it
+holds the window open for tens of milliseconds, and the race goes from
+vanishingly unlikely to routine.
+
+**The confound, stated plainly.** Low available memory and heavy concurrent
+writing happen at the same time here — a settle is both the memory peak and
+the period of most concurrent `put`s. So "page faults widen the window" and
+"more concurrent writes means more races" cannot be separated with this data.
+Either way the fix is the same, because it makes a double retire harmless
+rather than catastrophic.
+
+**It runs the other way too.** A spurious `TableFull` provokes a grow, and the
+grows go 2^28 → 2^29 → 2^30 → 2^31 slots at 8 bytes each: the slot array alone
+reaches 17 GB. bc2's RSS went 21.1 → 26.3 → 27.6 GB across the attempts and
+systemd recorded 32.0 GB memory peak with 29.9 GB swap peak for that
+activation. So the bug was also *feeding* the memory problem it was triggered
+by.
+
+That loop is the useful part of the finding: fixing the double retire removes
+the spurious grows, and removing the spurious grows removes a recurring
+multi-gigabyte excursion. The fix is expected to help the sawtooth in a way
+the pooled buffers measurably did not — and unlike that change, this one has a
+mechanism with a number attached to it: 17 GB for a slot array that should
+never have been allocated.
