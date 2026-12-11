@@ -236,8 +236,43 @@ production number is claimed. See
 `docs/the-seam-asked-the-allocator-once-per-record.md`, which states the limits
 before the results.
 
-Option 2 -- avoiding the second generation -- is untouched and still the
-invasive one. Option 3 remains defensible.
+**2026-12-11, later: option 2 was started and should not be built.** Its
+premise does not hold, and the measurement is one line.
+
+A pre-image costs **144 bytes and one allocation per dirty record** -- a
+120-byte `AccountRecord` plus an `Arc` header, rounded to a size class. The
+account body is *not* copied, because `data` is an `Arc` and the clone bumps a
+refcount. Measured over 2,000 records carrying a 4 KiB body each: 144 B/record
+against the 4,096 B a copy would cost, and it is now asserted in
+`crates/state-store/tests/allocation.rs` so a future change to `AccountRecord`
+cannot quietly invalidate the argument.
+
+So "holding a reference instead of a clone would halve the live set" is wrong,
+and this file says why four paragraphs above its own proposal: the clone is
+"cheap in copies -- `data` is an `Arc`, so the clone bumps a refcount and
+copies nothing". The ~780 MB of old buffers is the inherent cost of *having* a
+pre-image, not of cloning one, and a slab reference keeps exactly those buffers
+alive for exactly as long.
+
+A reference is in fact **more** expensive than the clone it replaces. Today the
+displaced slot is retired and reclaimable, and only the data buffer is held, by
+the `Arc`. Pinning the slot instead keeps a 120-byte arena record out of
+circulation *and* holds the same buffer, to save one 144-byte transient
+allocation -- and it grows the arena-versus-index gap by the dirty count,
+900,000 to 1,400,000 slots, spending arena headroom that `put` needs. `RamFull`
+is treated as a lost write, which is not a failure to court for 144 bytes.
+
+What would release the old buffers is not needing the old *bytes* at the
+settle, which means hashing eagerly in `put`. That is worse, not better: an
+`LtHash` is `[u16; 1024]`, 2,048 bytes per record, against the ~660-byte
+average buffer it would replace. Accumulating into a running delta instead of
+storing one per record would avoid that cost, but it breaks the consistent cut
+-- `flush_write` restores the dirty marks on failure with the hash untouched,
+which works only because the hash moves once, in `flush_install`.
+
+**So option 3 stands for the pre-image.** The pooled buffers removed the
+transient fragments; the generational overlap is not removable at a price worth
+paying, and the lever remains the one `research/allocate-less` named.
 
 ---
 

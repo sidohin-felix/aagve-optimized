@@ -212,6 +212,7 @@ fn what_the_store_asks_the_allocator_for_per_record_and_per_read() {
     );
 
     the_settle_does_not_allocate_per_prefetched_key();
+    what_a_pre_image_actually_holds();
 }
 
 /// The claim the pool makes, stated so it cannot quietly regress: the number
@@ -251,4 +252,68 @@ fn settle_allocations(n: u64) -> u64 {
     }
     let (allocs, _, _) = measure(|| store.flush(2).unwrap());
     allocs
+}
+
+// ---- temporary probe for option 2's premise, not for commit ---------------
+
+/// Does taking a pre-image copy the old account's data, or share it?
+///
+/// Option 2 in `docs/what-is-left-open.md` proposed holding a reference to the
+/// slab instead of a clone, on the grounds that it "would halve the live set".
+/// That is only true if the clone duplicates the bytes, and it does not: `data`
+/// is an `Arc`, so a pre-image costs one `AccountRecord` and shares the body.
+/// Kept as a test because the whole argument for option 2 turns on this number
+/// and a future change to `AccountRecord` could quietly invalidate it.
+fn what_a_pre_image_actually_holds() {
+    let dir = TempStore::new("preimage");
+    let mut store = StateStore::open(dir.path(), config()).unwrap();
+
+    // 2,000 accounts with a 4 KiB body each: 8 MiB of value bytes. Large
+    // enough that a copy would be unmistakable.
+    const M: u64 = 2_000;
+    const BODY: usize = 4096;
+    let first: Vec<AccountRecord> = (0..M)
+        .map(|n| {
+            let mut r = AccountRecord::empty_at(key(n), 1_000 + n, 1);
+            r.data = std::sync::Arc::new(vec![(n & 0xff) as u8; BODY]);
+            r
+        })
+        .collect();
+    for r in first {
+        store.put(r).unwrap();
+    }
+    store.flush(1).unwrap();
+
+    // Now overwrite each one. `put` takes a pre-image of the displaced record
+    // for every key, which is the "second generation".
+    let second: Vec<AccountRecord> = (0..M)
+        .map(|n| {
+            let mut r = AccountRecord::empty_at(key(n), 2_000 + n, 2);
+            r.data = std::sync::Arc::new(vec![((n + 1) & 0xff) as u8; BODY]);
+            r
+        })
+        .collect();
+    let (allocs, bytes, ()) = measure(|| {
+        for r in second {
+            store.put(r).unwrap();
+        }
+    });
+
+    let per_record_bytes = bytes as f64 / M as f64;
+    println!(
+        "\n{M} records overwritten, {BODY} B of data each\n\
+         pre-image capture: {allocs} allocations, {bytes} bytes  \
+         ({:.1} allocations/record, {per_record_bytes:.0} bytes/record)\n\
+         size_of::<AccountRecord>() = {}\n\
+         a COPY of the data would be {BODY} bytes/record; a SHARED reference ~{} \n",
+        allocs as f64 / M as f64,
+        std::mem::size_of::<AccountRecord>(),
+        std::mem::size_of::<AccountRecord>() + 16,
+    );
+
+    assert!(
+        per_record_bytes < (BODY / 4) as f64,
+        "the pre-image appears to copy the account body: {per_record_bytes:.0} B/record \
+         against a {BODY} B body"
+    );
 }

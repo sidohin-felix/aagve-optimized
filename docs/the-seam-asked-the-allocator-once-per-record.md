@@ -106,8 +106,9 @@ bytes requested, 40 MiB to 20 MiB, is that copy: every record body was being
 copied twice.
 
 `put` is unchanged at 1.00 allocation per record, which is the pre-image
-capture itself. Removing that is investigation 2's option 2 and is still open;
-see below.
+capture itself. That was investigation 2's option 2, and it is now closed
+negatively -- the allocation is 144 bytes and shares the account body, so there
+is nothing there worth the lifetime machinery removing it would need. See below.
 
 ## What this is not
 
@@ -158,12 +159,15 @@ asks the allocator for less and is not known to make any node faster.
 
 ## What is still open
 
-* **Investigation 2 option 2**, avoiding the second generation entirely: the
-  old record is still in the slab when the pre-image is taken, so holding a
-  reference rather than a clone would halve the live set. It needs the slot
-  kept from reclamation for the settle's duration, which is the lifetime
-  problem `retire`/`reclaim` exists to manage. Still the invasive one, still
-  unstarted.
+* **Investigation 2 option 2 is closed, negatively.** Started later the same
+  day and abandoned on one measurement: a pre-image costs 144 bytes and one
+  allocation per dirty record, not a copy of the account body, because `data`
+  is an `Arc`. There is no live set to halve, and pinning the displaced slot
+  would cost more than the clone it replaced while spending arena headroom
+  `put` needs. The numbers and the reasoning are in
+  `docs/what-is-left-open.md`; the property itself is asserted in
+  `crates/state-store/tests/allocation.rs`, because the whole argument turns on
+  it.
 * **The prefetch's copy.** Touching one byte per 4 KB page would warm the same
   pages for a fraction of the memcpy. That changes what warming *means* and was
   deliberately left out of a change meant to preserve behaviour.
