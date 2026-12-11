@@ -275,9 +275,26 @@ class Reporter:
             m["extracted"] = sh("du -s /data/solana/follower-up-extracted 2>/dev/null | cut -f1")
             m["buckets"] = sh("du -s /data/solana/follower-up-extracted.buckets 2>/dev/null | cut -f1")
             m["storesz"] = sh(f"du -s {STORE} 2>/dev/null | cut -f1")
-        m["fetching"] = sh(f"ls -1 {ARCHIVES} 2>/dev/null | grep -c '^tmp-'") == "1"
+        # At least one partial, not exactly one, and the NEWEST of them.
+        #
+        # `== "1"` was wrong in a way that showed nothing rather than showing
+        # something wrong, which is why it survived. An interrupted fetch
+        # leaves its partial behind, so `remote/` legitimately holds a stale
+        # `tmp-` file beside the live one: blockchain3 carried a 95.8 GB
+        # partial from 2026-12-08 for three days, so the count was 2, the test
+        # was false, and the bot reported NO fetch at all while a 116 GB
+        # download sat at 91%. The one state the fetch line exists for was the
+        # one state it could not report.
+        #
+        # The size had the same shape of bug one line down: `awk` printed one
+        # field per matching file, so with two partials `m["dl"]` was
+        # "95811087686 106064194930" and `int()` raised -- landing in the
+        # except branch that prints no figure. Relaxing the count alone would
+        # have swapped a missing line for a figureless one.
+        tmps = sh(f"ls -1t {ARCHIVES}/tmp-* 2>/dev/null")
+        m["fetching"] = bool(tmps)
         if m["fetching"]:
-            m["dl"] = sh(f"ls -l {ARCHIVES} 2>/dev/null | awk '/tmp-/{{print $5}}'")
+            m["dl"] = sh(f"stat -c %s '{tmps.splitlines()[0]}' 2>/dev/null")
 
         # Fail closed when the run cannot be anchored. Reading the window
         # unanchored is exactly how a dead run was reported as healthy at
