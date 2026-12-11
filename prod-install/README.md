@@ -601,3 +601,56 @@ bc3 also carries ~460 MB of hand-named experiment logs — `validator.log.arc-ru
 measurement runs. These are deliberate keeps from research runs, they are not
 matched by this config (which names `validator.log` exactly, so its own
 archives are `validator.log.1.zst` upward), and nothing here deletes them.
+
+## `TimeoutStopSec=300` is shorter than one settle in five
+
+**Measured 2026-12-11, from `collect.csv`'s `settle_secs` on both hosts:**
+
+| | settles | median | p90 | max | longer than 300 s |
+| --- | --- | --- | --- | --- | --- |
+| bc2 | 695 | 186 s | 370 s | **1325 s** | **146 (21%)** |
+| bc3 | 674 | 190 s | 366 s | **1272 s** | **135 (20%)** |
+
+The unit ships `TimeoutStopSec=300`. So **one settle in five outlasts the stop
+timeout**, and a `systemctl stop` issued early in one of those ends in
+`SIGKILL` *during* a settle. That is the exact mechanism that destroyed
+blockchain3's 527 GB store on the morning of 2026-12-11: the stop timed out,
+systemd killed the process, a settle landed inside the last 301 s and carried
+the checkpoint to 480152244 against a newest loadable bank of 480149827, and
+`boot-follower` then rebuilt from the archive. `store-bank-recover.py` is
+unambiguous that an outran checkpoint cannot be rolled back.
+
+### An orderly exit does not start a settle, but it waits for one
+
+`restart-when-coherent` says `0049` stopped the exit path from settling, and
+that is still true -- the exit starts no settle. What it does do is **wait for
+a settle already in flight**, which then commits and advances the checkpoint.
+blockchain3's restart onto the index fix the same afternoon:
+
+```text
+15:28:09  settled through 480195362        <- what the pre-stop check read
+15:29:53  a flush begins, 457,367 records
+15:32:08  systemctl stop issued
+15:35:31  settled through 480198362, the flush took 338.1 s
+15:35:50  Validator exiting
+15:35:57  Deactivated successfully         <- the stop took 3m49s
+```
+
+The checkpoint moved 3,000 slots *between the pre-stop check and the post-stop
+check*. It stayed coherent only because the bank snapshot kept pace, and the
+kill never came only because the settle was already 2m15s old when the stop
+was issued, leaving 3m23s of a 338 s flush inside the 300 s budget.
+
+Two things follow, and the second is not yet done:
+
+1. **A pre-stop coherence check proves nothing about the state after the
+   stop.** `deploy-binaries.sh` re-checks after the stop and refuses to start
+   on an outran checkpoint. Never start a node on the strength of a pre-stop
+   check alone.
+
+2. **`TimeoutStopSec` should be larger than the worst settle, not a third of
+   it.** The worst observed is 1325 s, so 1800 s leaves headroom; `0`
+   (infinite) would also be defensible, since the thing it is protecting
+   against -- a hung exit -- is far cheaper than a wiped store. **This is not
+   applied on either host.** Until it is, prefer restarting just after a
+   settle commits, which is what `restart-when-coherent` already waits for.
