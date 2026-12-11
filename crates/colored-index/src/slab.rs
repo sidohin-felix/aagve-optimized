@@ -225,7 +225,37 @@ impl<T> RecordSlab<T> {
             Ok(pending) => std::mem::take(pending),
             Err(_) => return 0,
         };
-        let mut count = 0;
+        // A slot goes back on the free list only if THIS reclaim is the one
+        // that took its record.
+        //
+        // `retire` appends unconditionally, so the same slot can be in
+        // `retired` twice: two writers that both read the displaced slot out
+        // of the index before either had written are both correct to retire
+        // it. Pushing once per entry put it on the free list twice and
+        // `take_free_slot` then handed one slot to two different keys. The
+        // second `insert` overwrote the first key's record, and the first
+        // key's index entry was left naming a slot holding someone else's
+        // record -- which `put` matches with
+        // `key_at(arena_slot) == Some(key)`, so that entry could never be
+        // matched, never be replaced and never be freed.
+        //
+        // That is what made the index report `TableFull` at a fraction of a
+        // percent occupancy. `rebuild_into` keeps such an entry (its slot
+        // does hold *a* record) and rehashes it to the start position of
+        // whichever key the slot now holds, so every unmatchable entry
+        // naming one slot packs into a single contiguous run. Once the run
+        // reached `max_probe` any key landing in it was refused, and because
+        // each grow rebuilt the same run in the same place, doubling the
+        // table did nothing: bc2 on 2026-12-11 grew to 2^31 slots across
+        // four attempts, still refusing the same write at 0.2% occupancy,
+        // peaked at 32 GB of index, and exited for a lost write.
+        //
+        // `take()` is the arbiter because it is already the thing that makes
+        // the slot reusable: Some means this call emptied it, None means it
+        // was empty before, which for a retired slot means it has already
+        // been reclaimed. Dropping a duplicate leaks nothing -- the one
+        // surviving copy is on the list.
+        let mut freeable: Vec<u32> = Vec::with_capacity(retired.len());
         for slot in &retired {
             let idx = *slot as usize;
             if idx == 0 || idx >= self.slots.len() {
@@ -235,13 +265,14 @@ impl<T> RecordSlab<T> {
             // slot, so dropping this record cannot invalidate a live reference.
             let had = unsafe { (*self.slots[idx].get()).take() };
             if had.is_some() {
-                count += 1;
+                freeable.push(*slot);
             }
         }
+        let count = freeable.len();
         if count > 0 {
             self.live.fetch_sub(count, Ordering::Relaxed);
         }
-        for slot in retired {
+        for slot in freeable {
             let shard = Self::shard_of(slot);
             if let Ok(list) = self.free[shard].get_mut() {
                 list.push(slot);
