@@ -63,6 +63,89 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+/// One reusable read buffer per thread, instead of one allocation per read.
+///
+/// # What this is for
+///
+/// Three of the store's MDBX reads asked libmdbx for a `Vec<u8>`, which copies
+/// the record out of the memory map into a buffer allocated for that one call
+/// and freed at the end of it. Two of the three then threw the buffer away.
+/// Per settle on a mainnet follower that is 900,000 to 1,400,000 separate
+/// variable-sized requests to the allocator, spread across every size class,
+/// and the read path adds 300,000 to 400,000 a minute whenever the RAM tier is
+/// not absorbing. `docs/what-is-left-open.md`'s investigation 2 is about that
+/// count rather than about how much memory is held: `MALLOC_CONF=retain:false`
+/// made the consequences cheap without making the seam ask for less.
+///
+/// A thread-local buffer grows once to the largest record that thread has
+/// seen and is reused for every read after it. The bytes are still copied --
+/// see below, that copy is load-bearing for the prefetch -- but the allocation
+/// happens a handful of times per thread instead of once per record.
+///
+/// # Why not skip the copy entirely
+///
+/// libmdbx has two decoders that look like they would be cheaper. Both are
+/// wrong *for the prefetch*, which is the heaviest caller:
+///
+/// * `()` overrides `decode_val` and returns without forming the slice at all.
+/// * `ObjectLength` reads `iov_len`, which is a field of the `MDBX_val`
+///   struct, not of the page.
+///
+/// Neither dereferences the data pointer, so neither faults the page in --
+/// and faulting the page in is the prefetch's entire purpose. A record that
+/// lives on an overflow page would not be touched at all. Copying the bytes
+/// is what proves they are resident, so the pool keeps the copy and removes
+/// only the allocation. (Touching one byte per 4 KB page would do as well and
+/// cost less memcpy; that is a change to what warming *means* and is left
+/// alone here, since this change is meant to be behaviour-preserving.)
+///
+/// # Borrow discipline
+///
+/// [`Scratched`]'s decoder takes the buffer mutably for the duration of one
+/// `get`, and callers read it immutably afterwards through [`with_scratch`].
+/// The two never overlap, because libmdbx calls the decoder inside `get` and
+/// returns before the caller looks. A caller must not start another scratched
+/// read while holding the buffer; `RefCell` turns that mistake into a panic
+/// at the call site rather than silent corruption, and there is one such
+/// caller per read path.
+mod scratch {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A record read into the calling thread's buffer. Carries the length so a
+    /// caller that only needs that never looks at the bytes.
+    pub struct Scratched(pub usize);
+
+    impl libmdbx::Decodable<'_> for Scratched {
+        fn decode(bytes: &[u8]) -> Result<Self, libmdbx::Error> {
+            BUF.with(|b| {
+                let mut b = b.borrow_mut();
+                b.clear();
+                // Copies into capacity the thread already has, after the first
+                // few records. This is also the touch that makes a prefetch a
+                // prefetch.
+                b.extend_from_slice(bytes);
+                Ok(Scratched(b.len()))
+            })
+        }
+    }
+
+    /// Read the record a scratched `get` just put in this thread's buffer.
+    ///
+    /// Takes the [`Scratched`] the `get` returned, so the bytes cannot be
+    /// looked at without the proof that a read produced them -- the buffer
+    /// outlives any single read and would otherwise hand out the previous
+    /// record to a caller whose own `get` found nothing.
+    pub fn with_scratch<R>(read: &Scratched, f: impl FnOnce(&[u8]) -> R) -> R {
+        BUF.with(|b| f(&b.borrow()[..read.0]))
+    }
+}
+
+use scratch::{with_scratch, Scratched};
+
 /// Table holding `pubkey -> encoded record`.
 const TABLE_ACCOUNTS: &str = "accounts";
 /// Table holding fixed-key bookkeeping, currently just the checkpoint.
@@ -876,11 +959,27 @@ impl StateStore {
         self.stats.store_reads.fetch_add(1, Ordering::Relaxed);
         let txn = self.db.begin_ro_txn()?;
         let table = txn.open_table(Some(TABLE_ACCOUNTS))?;
-        let found = txn.get::<Vec<u8>>(&table, key)?;
+        // `Cow`, not `Vec<u8>`, and decoded before the transaction is dropped.
+        //
+        // In a read-only transaction libmdbx hands back `Cow::Borrowed`
+        // pointing into the memory map, which is sound for as long as the
+        // transaction lives -- the crate's own zero-copy contract says so, and
+        // says why it must copy in a read-write one. `decode` then makes the
+        // single allocation the returned record actually owns: its account
+        // data. Asking for a `Vec<u8>` instead copied the whole record into a
+        // buffer allocated for this one call, which `decode` immediately
+        // copied again. Two allocations and one full copy per store read, on
+        // the path that runs 300,000 to 400,000 times a minute when the RAM
+        // tier is not absorbing.
+        let found = txn.get::<std::borrow::Cow<[u8]>>(&table, key)?;
+        let decoded = match &found {
+            Some(bytes) => Some(codec::decode(*key, bytes)?),
+            None => None,
+        };
+        drop(found);
         drop(txn);
-        match found {
-            Some(bytes) => {
-                let record = codec::decode(*key, &bytes)?;
+        match decoded {
+            Some(record) => {
                 // A zero-lamport row is a closed account, which is to say no
                 // account -- the same rule `get` and `get_uncached` apply to a
                 // resident record. It has to be applied *here* too, because
@@ -974,7 +1073,7 @@ impl StateStore {
             Lookup::Resident { arena_slot, dirty } => {
                 let slot32 = u32::try_from(arena_slot).ok();
                 record.pre_image = match slot32.and_then(|s| self.records.get(s)) {
-                    Some(old) if !dirty => PreImage::Was(Box::new(old.clone())),
+                    Some(old) if !dirty => PreImage::Was(std::sync::Arc::new(old.clone())),
                     Some(old) => old.pre_image.clone(),
                     // The entry pointed at a slot that is gone. Nothing is
                     // known, so the settle reads it, exactly as before.
@@ -1334,7 +1433,10 @@ impl StateStore {
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
-            let _ = txn.get::<Vec<u8>>(&accounts, &batch[i].key);
+            // Into the thread's own buffer rather than a fresh `Vec` per
+            // key. See `mod scratch`, including why the cheaper-looking
+            // decoders do not warm anything.
+            let _ = txn.get::<Scratched>(&accounts, &batch[i].key);
             keys += 1;
             i += threads;
         }
@@ -2211,16 +2313,33 @@ impl StateStore {
         accounts: &libmdbx::Table<'_>,
         key: &Pubkey,
     ) -> Result<StoredSummary, StoreError> {
-        match txn.get::<Vec<u8>>(accounts, key)? {
-            Some(bytes) => {
-                let rec = codec::decode(*key, &bytes)?;
+        // Into the thread's buffer, and read in place from there.
+        //
+        // This runs inside the settle's read-write transaction, where libmdbx
+        // may relocate pages on the next write, so the bytes have to be
+        // copied -- but they do not have to be copied into a fresh allocation,
+        // and the record they describe does not have to be built at all. What
+        // a write needs is four header fields and a hash over the data;
+        // `codec::decode` would allocate an `Arc<Vec<u8>>` for data this
+        // caller never keeps. Was three allocations and two copies per
+        // pre-image read, which is 200,000 to 400,000 of them in a settle
+        // whose predecessors were not resident.
+        match txn.get::<Scratched>(accounts, key)? {
+            Some(read) => with_scratch(&read, |bytes| {
+                let f = codec::fields(bytes)?;
                 Ok(StoredSummary {
-                    lt_hash: record_lt_hash(&rec),
-                    lamports: rec.lamports,
-                    data_len: rec.data.len() as u64,
-                    owner: Some(rec.owner),
+                    lt_hash: accounts_lt_hash::account_lt_hash(
+                        key,
+                        f.lamports,
+                        f.data,
+                        f.executable,
+                        &f.owner,
+                    ),
+                    lamports: f.lamports,
+                    data_len: f.data.len() as u64,
+                    owner: Some(f.owner),
                 })
-            }
+            }),
             None => Ok(StoredSummary {
                 lt_hash: LtHash::identity(),
                 lamports: 0,

@@ -40,8 +40,33 @@ pub fn encode(record: &AccountRecord, out: &mut Vec<u8>) {
     out.extend_from_slice(&record.data);
 }
 
-/// Decode a record, given the key it was stored under.
-pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
+/// A stored record read in place, with its account data still borrowed from
+/// wherever the bytes came from.
+///
+/// [`decode`] has to allocate: it returns an owned `AccountRecord`, and the
+/// account data is the buffer a served read hands to Agave. But not every
+/// reader wants the record. A settle taking a pre-image needs the lamports,
+/// the data's *length*, the owner and the data's *hash* -- never the buffer --
+/// and paying an allocation and a copy to produce an `Arc<Vec<u8>>` it drops
+/// on the next line is the kind of per-record request
+/// `docs/what-is-left-open.md`'s investigation 2 is about.
+///
+/// Reading the header costs nothing: the fixed part is fifty-eight bytes of
+/// integers and arrays, and `data` is the rest of the slice.
+pub struct Fields<'a> {
+    pub lamports: u64,
+    pub owner: Pubkey,
+    pub executable: bool,
+    pub rent_epoch: u64,
+    pub slot: u64,
+    pub data: &'a [u8],
+}
+
+/// Read a stored record's fields without copying its account data.
+///
+/// The one place the on-disk layout is parsed; [`decode`] is this plus the
+/// allocation that makes the data owned.
+pub fn fields(bytes: &[u8]) -> Result<Fields<'_>, CodecError> {
     if bytes.len() < FIXED_LEN {
         return Err(CodecError::TooShort { len: bytes.len() });
     }
@@ -49,27 +74,35 @@ pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
     if version != RECORD_VERSION {
         return Err(CodecError::Version { found: version });
     }
-    let lamports = u64::from_le_bytes(bytes[1..9].try_into().expect("8 bytes"));
     let mut owner = [0u8; 32];
     owner.copy_from_slice(&bytes[9..41]);
-    let executable = bytes[41] != 0;
-    let rent_epoch = u64::from_le_bytes(bytes[42..50].try_into().expect("8 bytes"));
-    let slot = u64::from_le_bytes(bytes[50..58].try_into().expect("8 bytes"));
-    // One allocation, shared from here on: this is the buffer a served read
-    // hands to Agave, so copying it again would be copying it twice.
-    let data = std::sync::Arc::new(bytes[FIXED_LEN..].to_vec());
+    Ok(Fields {
+        lamports: u64::from_le_bytes(bytes[1..9].try_into().expect("8 bytes")),
+        owner,
+        executable: bytes[41] != 0,
+        rent_epoch: u64::from_le_bytes(bytes[42..50].try_into().expect("8 bytes")),
+        slot: u64::from_le_bytes(bytes[50..58].try_into().expect("8 bytes")),
+        data: &bytes[FIXED_LEN..],
+    })
+}
+
+/// Decode a record, given the key it was stored under.
+pub fn decode(key: Pubkey, bytes: &[u8]) -> Result<AccountRecord, CodecError> {
+    let f = fields(bytes)?;
     Ok(AccountRecord {
         // A record decoded from the store *is* the disk value, so it knows
         // nothing about a previous one. It becomes some later `put`'s
         // `Was(..)`; the codec never writes this field and never reads it.
         pre_image: colored_index::PreImage::Unknown,
         key,
-        lamports,
-        owner,
-        executable,
-        rent_epoch,
-        data,
-        slot,
+        lamports: f.lamports,
+        owner: f.owner,
+        executable: f.executable,
+        rent_epoch: f.rent_epoch,
+        // One allocation, shared from here on: this is the buffer a served read
+        // hands to Agave, so copying it again would be copying it twice.
+        data: std::sync::Arc::new(f.data.to_vec()),
+        slot: f.slot,
     })
 }
 

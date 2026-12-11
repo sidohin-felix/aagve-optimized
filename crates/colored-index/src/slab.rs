@@ -296,10 +296,20 @@ pub enum PreImage {
     Absent,
     /// The key held this, on disk, at the last settle.
     ///
-    /// Boxed because `AccountRecord` would otherwise be infinitely sized, and
-    /// cheap to carry because `data` is an `Arc`: holding the old record keeps
-    /// its buffer alive but copies none of it.
-    Was(Box<AccountRecord>),
+    /// Indirect because `AccountRecord` would otherwise be infinitely sized,
+    /// and cheap to carry because `data` is an `Arc`: holding the old record
+    /// keeps its buffer alive but copies none of it.
+    ///
+    /// `Arc` rather than `Box`, which is not about sharing across threads but
+    /// about what *cloning a record* costs. A dirty record is cloned twice per
+    /// settle cycle -- once by `flush_prepare`, which takes the batch as a
+    /// consistent cut, and once more by `put` when the same account is written
+    /// again inside the cycle and inherits its predecessor's pre-image. With a
+    /// `Box` each of those clones allocated and copied a whole record for the
+    /// sole purpose of duplicating an immutable value nobody writes to; with
+    /// an `Arc` they bump a refcount. On a settle of a million records that is
+    /// a million allocations the seam no longer asks for.
+    Was(Arc<AccountRecord>),
 }
 
 /// A Solana account record, as the design's `accounts` table stores one.

@@ -208,6 +208,37 @@ node. If pooling the buffers turns out to also reduce prefetch's ARC footprint
 -- fewer, larger allocations touching fewer 32 KB records -- then the two
 investigations are one, and that would be the reason to do it.
 
+### Since written: the join was tested and it is not there, and option 1 landed anyway
+
+Two things happened after this file was written, in this order.
+
+**2026-12-07, `research/allocate-less`.** The reason above was tested directly
+and is false. Prefetch warms the pages the serial write cursor is about to
+read-modify-write, bounded to `WINDOW = 16,384` keys -- 512 MB at
+`recordsize=32K` -- so it cannot evict its own pages and its ARC footprint is
+not a function of how our heap is shaped. What displaces the warming is the
+read load around it, 156 to 227 MB/s of ARC fill at every tier occupancy. The
+two investigations *are* one, but they join at the RAM tier's hit rate, not at
+the heap. That branch also killed the `active_accounts` lever and should not be
+merged as a change; read `docs/research-the-two-problems-are-one.md` on it
+before touching either investigation.
+
+So **pooling cannot help investigation 1**, and nothing below should be read as
+claiming otherwise.
+
+**2026-12-11, `perf/pool-the-settle-buffers`.** Option 1 implemented on its own
+merits, which are narrower than this file hoped: a settle went from 2.00
+allocations per record to 0.01, and a store read from 4.60 to 3.60 with half
+the bytes requested, measured by a counting allocator in
+`crates/state-store/tests/allocation.rs`. It is cheap, bounded and
+behaviour-preserving, and it is *not* known to make any node faster -- no
+production number is claimed. See
+`docs/the-seam-asked-the-allocator-once-per-record.md`, which states the limits
+before the results.
+
+Option 2 -- avoiding the second generation -- is untouched and still the
+invasive one. Option 3 remains defensible.
+
 ---
 
 ## The instruments that already exist
