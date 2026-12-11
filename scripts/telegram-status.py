@@ -142,6 +142,24 @@ WINDOW = int(os.environ.get("LOG_WINDOW_BYTES", str(400 * 2**20)))
 # no bank frozen for STALL_SECS and does not wait for a rate at all. The rate
 # line answers "is it getting there", not "is it alive".
 RATE_WINDOW = int(os.environ.get("RATE_WINDOW_SECS", "7200"))
+
+# A second, short window reported alongside the long one.
+#
+# 7200s is right for "is it getting there" and wrong for "what is it doing
+# now": it lags a recovery by up to two hours. On 2026-12-11 the long window
+# read +0.69 slot/s while the nested windows read 15m +2.00, 30m +1.35,
+# 60m +1.04 -- monotonic across four nested spans, which noise does not do, so
+# the node was genuinely accelerating and the headline figure could not yet
+# show it.
+#
+# Both are reported, each labelled with its own span, because the pair is the
+# information: agreeing means steady, short above long means recovering, short
+# below long means degrading. Neither alone says that. The short one is NOT a
+# replacement -- read on its own it is the readout that cried wolf and sent a
+# healthy catch-up up as an alarm.
+RATE_SHORT_WINDOW = int(os.environ.get("RATE_SHORT_WINDOW_SECS", "900"))
+# Below this the short window is noise even by its own standards.
+RATE_SHORT_MIN_SPAN = int(os.environ.get("RATE_SHORT_MIN_SPAN_SECS", "300"))
 # Below this the numbers are still noise, so say "measuring" instead of
 # guessing. One settle is ~350 s and replay is uneven across one, so a span
 # shorter than this mostly measures where in the settle cycle it landed.
@@ -420,6 +438,17 @@ class Reporter:
                 # its relative error is huge, while this is just one gap minus
                 # another and cannot swing. When the two disagree, believe this.
                 m["gap_delta"] = (c0 - f0) - m["gap"]
+                # Oldest sample still inside the short window. The deque is in
+                # time order, so the first one that qualifies is the oldest.
+                for (ts, fs, cs) in self.history:
+                    if now - ts <= RATE_SHORT_WINDOW:
+                        sspan = now - ts
+                        if sspan >= RATE_SHORT_MIN_SPAN:
+                            m["short_span"] = sspan
+                            m["short_rate"] = (frozen - fs) / sspan
+                            m["short_closing"] = m["short_rate"] - (cl - cs) / sspan
+                            m["short_gap_delta"] = (cs - fs) - m["gap"]
+                        break
                 if m["closing"] > 0 and m["gap"] > 0:
                     m["eta_h"] = m["gap"] / m["closing"] / 3600
 
@@ -518,6 +547,19 @@ class Reporter:
                 if m.get("gap_delta") is not None:
                     rate_line += f"  gap <b>{-m['gap_delta']:+,}</b>"
                 rate_line += f"  <i>over {mins}m</i>"
+                if m.get("short_rate") is not None:
+                    sd = m["short_closing"]
+                    if sd > 0.3:
+                        strend = f"✅ closing <b>{sd:.2f}</b>"
+                    elif sd < -0.3:
+                        strend = f"⛔️ losing <b>{abs(sd):.2f}</b>"
+                    else:
+                        strend = f"➡️ holding (<b>{abs(sd):.2f}</b>)"
+                    rate_line += (
+                        f"\n   ↳ <i>last {int(m['short_span'] / 60)}m</i>: "
+                        f"<b>{m['short_rate']:.1f} slot/s</b>  {strend}"
+                        f"  gap <b>{-m['short_gap_delta']:+,}</b>"
+                    )
                 if m.get("eta_h") is not None:
                     rate_line += f"  ⏱ ~{m['eta_h']:.1f}h to tip"
                 L.append(rate_line)
