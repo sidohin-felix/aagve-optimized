@@ -121,7 +121,27 @@ WINDOW = int(os.environ.get("LOG_WINDOW_BYTES", str(400 * 2**20)))
 # The honest figure over the whole window was 10.7 hours. A readout that swings
 # by 25x on a quantity that is really steady is worse than no readout: it sent
 # a perfectly healthy catch-up up as an alarm.
-RATE_WINDOW = int(os.environ.get("RATE_WINDOW_SECS", "1800"))
+# 1800 was this same fix applied once already, and it has worn out. It
+# averaged over about six settles when a settle took ~300s. Settles now run
+# 300-1000s (max 1325s measured 2026-12-11), so 1800s covers barely two and
+# the variance is straight back. Measured on blockchain3 at 16:54Z that day,
+# one node, one moment, by window length:
+#
+#     10m  +0.83 slot/s  ETA 16.1h
+#     20m  +0.29         ETA 47.2h
+#     30m  -0.49         ETA never     <- what the bot was reporting
+#     60m  +0.92         ETA 14.7h
+#    120m  +1.39         ETA  9.7h     <- and the gap really had closed 9,958
+#
+# The 30m readout said a node that had clawed back ten thousand slots in two
+# hours was losing ground. It was not lying; 1800s is simply shorter than the
+# thing it is averaging over.
+#
+# Lengthening this costs no alarm latency, which is the part worth knowing:
+# a genuine stall is caught by the REPLAY STALLED check below, which trips on
+# no bank frozen for STALL_SECS and does not wait for a rate at all. The rate
+# line answers "is it getting there", not "is it alive".
+RATE_WINDOW = int(os.environ.get("RATE_WINDOW_SECS", "7200"))
 # Below this the numbers are still noise, so say "measuring" instead of
 # guessing. One settle is ~350 s and replay is uneven across one, so a span
 # shorter than this mostly measures where in the settle cycle it landed.
@@ -395,6 +415,11 @@ class Reporter:
                 m["rate"] = (frozen - f0) / span
                 m["cluster_rate"] = (cl - c0) / span
                 m["closing"] = m["rate"] - m["cluster_rate"]
+                # The gap's actual change over the window. This is the robust
+                # number: `closing` is a difference of two similar rates, so
+                # its relative error is huge, while this is just one gap minus
+                # another and cannot swing. When the two disagree, believe this.
+                m["gap_delta"] = (c0 - f0) - m["gap"]
                 if m["closing"] > 0 and m["gap"] > 0:
                     m["eta_h"] = m["gap"] / m["closing"] / 3600
 
@@ -488,8 +513,11 @@ class Reporter:
                     trend = f"➡️ holding (<b>{abs(d):.2f}</b> slot/s)"
                 rate_line = (
                     f"   <b>{m['rate']:.1f} slot/s</b> vs cluster {m['cluster_rate']:.1f}"
-                    f"  {trend}  <i>over {mins}m</i>"
+                    f"  {trend}"
                 )
+                if m.get("gap_delta") is not None:
+                    rate_line += f"  gap <b>{-m['gap_delta']:+,}</b>"
+                rate_line += f"  <i>over {mins}m</i>"
                 if m.get("eta_h") is not None:
                     rate_line += f"  ⏱ ~{m['eta_h']:.1f}h to tip"
                 L.append(rate_line)
