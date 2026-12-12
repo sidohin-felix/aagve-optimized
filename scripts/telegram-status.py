@@ -160,6 +160,21 @@ RATE_WINDOW = int(os.environ.get("RATE_WINDOW_SECS", "7200"))
 RATE_SHORT_WINDOW = int(os.environ.get("RATE_SHORT_WINDOW_SECS", "900"))
 # Below this the short window is noise even by its own standards.
 RATE_SHORT_MIN_SPAN = int(os.environ.get("RATE_SHORT_MIN_SPAN_SECS", "300"))
+
+# Where the rate history is kept so a restart does not blind the window.
+#
+# The history lives in a deque, so every restart of this daemon threw away up
+# to RATE_WINDOW of samples and the headline fell back to "over 7m" until it
+# refilled. That is self-inflicted: on 2026-12-11 this service was restarted
+# three times in an evening to deploy fixes to the very line whose window the
+# restarts were destroying, and the figure Felix was reading was a 7-minute
+# window each time.
+#
+# Samples are (wall clock, frozen slot, cluster slot) and all three are
+# absolute, so they survive a reload unchanged. Nothing here needs to be
+# correct for safety: a corrupt or missing file just means starting empty,
+# which is what used to happen every time anyway.
+RATE_HISTORY_PATH = os.environ.get("RATE_HISTORY_PATH", "/data/solana/log/.telegram-rate-history.json")
 # Below this the numbers are still noise, so say "measuring" instead of
 # guessing. One settle is ~350 s and replay is uneven across one, so a span
 # shorter than this mostly measures where in the settle cycle it landed.
@@ -281,6 +296,7 @@ class Reporter:
         # Rates come from the oldest sample still inside the window, which is
         # what makes them steady enough to act on.
         self.history = collections.deque()
+        self._load_history()
         self.prev_arc = None
         # Consecutive polls where the checkpoint and the newest loadable bank
         # disagree. One or two is the normal post-settle window; a run of them
@@ -299,6 +315,37 @@ class Reporter:
         # ends, and the replay rate says whether the node is winning votor's
         # ~400 ms race at all. A node replaying BELOW the cluster rate never
         # catches up however long it runs.
+
+    def _load_history(self):
+        """Restore the rate window from the last run. Best-effort by design."""
+        try:
+            with open(RATE_HISTORY_PATH) as f:
+                raw = json.load(f)
+            now = time.time()
+            for item in raw:
+                t, frozen, cl = float(item[0]), int(item[1]), int(item[2])
+                # Drop anything already outside the window, and anything from
+                # the future, which means the clock moved.
+                if 0 <= now - t <= RATE_WINDOW:
+                    self.history.append((t, frozen, cl))
+            # A frozen slot that goes backwards means the validator restarted
+            # while this daemon was down; the live code clears on that too, but
+            # a reloaded run should never start from a discontinuity.
+            for a, b in zip(self.history, list(self.history)[1:]):
+                if b[1] < a[1]:
+                    self.history.clear()
+                    break
+        except Exception:
+            self.history.clear()
+
+    def _save_history(self):
+        try:
+            tmp = RATE_HISTORY_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump([[t, frozen, cl] for (t, frozen, cl) in self.history], f)
+            os.replace(tmp, RATE_HISTORY_PATH)
+        except Exception:
+            pass
 
     def collect(self):
         m = {}
@@ -426,6 +473,7 @@ class Reporter:
             self.history.append((now, frozen, cl))
             while len(self.history) > 1 and now - self.history[0][0] > RATE_WINDOW:
                 self.history.popleft()
+            self._save_history()
             t0, f0, c0 = self.history[0]
             span = now - t0
             m["span"] = span
@@ -547,7 +595,12 @@ class Reporter:
                 if m.get("gap_delta") is not None:
                     rate_line += f"  gap <b>{-m['gap_delta']:+,}</b>"
                 rate_line += f"  <i>over {mins}m</i>"
-                if m.get("short_rate") is not None:
+                # Only worth a second line when the long window actually saw
+                # more than the short one. While this daemon is young they are
+                # the same span, and printing both said the identical thing
+                # twice -- which is how Felix found it.
+                if (m.get("short_rate") is not None
+                        and m["span"] - m["short_span"] >= RATE_SHORT_MIN_SPAN):
                     sd = m["short_closing"]
                     if sd > 0.3:
                         strend = f"✅ closing <b>{sd:.2f}</b>"
