@@ -26,19 +26,32 @@ MemoryMax=256M
 #   MIN_RESTART_INTERVAL read from the watchdog's own default unless set here.
 #                        The stamp file is shared, so the two schedules cannot
 #                        restart the node in quick succession.
-Environment=ROLLING_MIN_UPTIME=21600
+Environment=ROLLING_MIN_UPTIME=14400
 Environment=ROLLING_MAX_GAP=500
 
 # PEER COVER -- one of these MUST be set or the script refuses to do anything.
 # That is the point: a scheduled restart of the only serving node is the
 # mistake this exists to prevent, and on 2026-12-11 it was made by hand.
 #
-# ROLLING_PEER_RPC is the real check (getHealth, plus a slot-distance test),
-# and needs 8899 reachable from this host to the peer. It is NOT by default:
-# measured 2026-12-11, bc3 -> bc2 on 8899 and 8900 both time out while port 22
-# connects, so the ports are filtered. One scoped rule per host opens it:
+# ROLLING_PEER_RPC is the real check (getHealth, plus a slot-distance test).
 #
-#     iptables -I INPUT -s <peer-ip> -p tcp --dport 8899 -j ACCEPT
+# IT CANNOT USE PORT 8899 DIRECTLY, and no firewall rule will change that:
+# the validator runs with --rpc-bind-address 127.0.0.1 and --private-rpc, so
+# it listens on loopback only. Opening 8899 between the hosts was tried on
+# 2026-12-12 and the ports still refused, which is the bind address, not the
+# filter. Exposing the RPC on a routable interface is a security decision and
+# not one to make for a health check.
+#
+# The route that works is the reverse proxy these hosts already run, which
+# terminates TLS and proxies a path to 127.0.0.1:8899 behind an IP allowlist.
+# Add the peer's address to that allowlist and point this at the proxied URL.
+# Set it in a LOCAL drop-in, never here:
+#
+#     /etc/systemd/system/solana-rolling-restart.service.d/10-peer.conf
+#     [Service]
+#     Environment=ROLLING_PEER_RPC=https://<peer-host>/<proxied-path>
+#
+# because this repository is public and deliberately carries no addresses.
 #
 # ROLLING_PEER_GOSSIP_IP needs no firewall change and asks this node's own RPC
 # whether the peer appears in gossip. It catches a peer with no validator

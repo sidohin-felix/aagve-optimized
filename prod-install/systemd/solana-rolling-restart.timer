@@ -1,11 +1,14 @@
 [Unit]
-Description=Restart the Solana follower every 8 hours, before it degrades
+Description=Restart the Solana follower every 6 hours, before it degrades
 Documentation=file:///data/solana/docs/the-rolling-restart.md
 
 [Timer]
-# Every eight hours. The cycle to saturation is about fifteen, so eight keeps
-# the node in the half of it where a restart is cheap: resident around 6-7M
-# rather than 12.5M, a short write-cache flush, and a gap of zero.
+# Every six hours, tightened from eight on 2026-12-12. The cycle to saturation
+# is about fifteen hours, so eight already kept the node in the cheap half;
+# six keeps it in the first half of that. What prompted the change: bc2 ran
+# 12h20m and its footprint went 17.8 GB -> 53.0 GB over the day, ARC's
+# demand-data hit rate fell to 69%, and it began losing ground at -1.06
+# slot/s. A restart at six hours lands well before any of that.
 #
 # THE OFFSET IS THE WHOLE POINT. Each host must fire at a different time or
 # both can be down at once, which is the one failure the pair exists to
@@ -16,7 +19,7 @@ Documentation=file:///data/solana/docs/the-rolling-restart.md
 # schedule moves by an hour at each DST transition -- so the gap between the
 # two phases would be seven hours on one changeover day and nine on the other,
 # and anything that narrows the separation defeats the point of having it.
-OnCalendar=*-*-* 00,08,16:00:00 UTC
+OnCalendar=*-*-* 00,06,12,18:00:00 UTC
 
 # No catch-up. A missed run must not fire at boot: that would restart a node
 # moments after it came up, which is both pointless and the one moment a
