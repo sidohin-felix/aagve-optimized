@@ -1,0 +1,186 @@
+From ff21b1d2668bf5ad9883da64b35b96f33abb8feb Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 18:55:43 +0000
+Subject: [PATCH] One eviction policy, not two, and make its floor a knob
+
+The settle path had its own inlined copy of the tier-bounding logic, and the
+copy had drifted into both of the mistakes shrink()'s comments exist to
+record:
+
+  * it called age() before evicting. That strips CLOCK's second chance from
+    every entry at once, so the pass takes the hottest records as readily as
+    the coldest -- the exact opposite of keeping a working set resident, and
+    it ran at every settle. shrink() says so in as many words: "pre-aging
+    would throw the working set away every time residency crossed the
+    threshold, and the counters would show a populated tier that still missed
+    on everything that mattered."
+
+  * it compacted only when eviction freed something. That is verbatim the 0031
+    bug 0032 identified: "0031 compacted only when eviction freed something,
+    so with freed == 0 it did nothing at all." An insert is refused on probe
+    length rather than on free space, so tombstones matter even when nothing
+    was evicted.
+
+Two copies of one policy is how a fix lands on only one of them. The settle
+path now calls shrink(), so there is one.
+
+AGAVE_STATE_STORE_EVICT_TRIGGER_PCT (default 75) and
+AGAVE_STATE_STORE_EVICT_FLOOR_PCT (default 50) replace the hardcoded
+active * 75 / 100 and active / 2. The defaults reproduce the previous
+behaviour exactly; the floor is the lever for a tier holding accounts that are
+never read again, since CLOCK keeps whatever is re-referenced and a lower
+floor therefore costs nothing when the working set is genuinely small and
+costs store reads when it is not. A knob rather than a new number, because
+that trade has to be measured and the measurement needs both ends.
+
+Also logs the shrink at info: resident before and after, how many were freed,
+the floor in effect, and the index report (slots, live, tombstones,
+occupancy). None of those were observable -- index_report() exists in the
+library and was exposed by nothing, so tombstone buildup could only ever have
+been discovered as an IndexFull in the log.
+
+What this does NOT address, measured the same afternoon: the tier is bounded
+at 75% of active_accounts, about 4.9 GB on an 8.4M-slot host, while the
+validator reached 53 GB with 32 GB swapped. smaps attributes that to 23,859
+anonymous mappings totalling 26.9 GB -- the general heap, not this tier. So
+eviction tuning is worth having for the hit rate and is not the remedy for
+footprint growth.
+---
+ state-store-source/src/lib.rs | 77 ++++++++++++++++++++++++++++-------
+ 1 file changed, 63 insertions(+), 14 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 704ff18..6040069 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -135,6 +135,21 @@ pub struct StateStoreSource {
+     /// next start, with the reason, rather than anybody discovering it later.
+     settle_budget: usize,
+ 
++    /// Residency at which the RAM tier is shrunk, as a percent of
++    /// `active_accounts`, from `AGAVE_STATE_STORE_EVICT_TRIGGER_PCT`.
++    evict_trigger_pct: usize,
++
++    /// Residency the shrink aims down to, as a percent of `active_accounts`,
++    /// from `AGAVE_STATE_STORE_EVICT_FLOOR_PCT`.
++    ///
++    /// The default 50 reproduces the hardcoded `active / 2` this replaced.
++    /// Lowering it is the lever for a tier holding accounts that are never
++    /// read again: CLOCK keeps whatever is re-referenced, so a lower floor
++    /// costs nothing when the working set is genuinely small and costs store
++    /// reads when it is not. That is the measurement, and it is why this is a
++    /// knob rather than a new number.
++    evict_floor_pct: usize,
++
+     /// Accounts to trace every read and write of, from
+     /// `AGAVE_STATE_STORE_TRACE_KEYS` (a file of base58 keys, one per line).
+     ///
+@@ -327,6 +342,16 @@ impl StateStoreSource {
+                 .ok()
+                 .and_then(|v| v.parse().ok())
+                 .unwrap_or(4_000_000),
++            evict_trigger_pct: std::env::var("AGAVE_STATE_STORE_EVICT_TRIGGER_PCT")
++                .ok()
++                .and_then(|v| v.parse().ok())
++                .filter(|v: &usize| *v > 0 && *v <= 100)
++                .unwrap_or(75),
++            evict_floor_pct: std::env::var("AGAVE_STATE_STORE_EVICT_FLOOR_PCT")
++                .ok()
++                .and_then(|v| v.parse().ok())
++                .filter(|v: &usize| *v > 0 && *v < 100)
++                .unwrap_or(50),
+             trace_keys: load_trace_keys(),
+             last_slot: AtomicU64::new(0),
+             stored: AtomicU64::new(0),
+@@ -406,7 +431,7 @@ impl StateStoreSource {
+             let Ok(guard) = self.store.read() else { return };
+             (guard.config().active_accounts, guard.resident())
+         };
+-        if active == 0 || resident <= active * 75 / 100 {
++        if active == 0 || resident <= active * self.evict_trigger_pct / 100 {
+             return;
+         }
+         let mut guard = if resident >= active * 95 / 100 {
+@@ -427,7 +452,7 @@ impl StateStoreSource {
+                 }
+             }
+         };
+-        let freed = Self::shrink(&mut guard);
++        let freed = Self::shrink(&mut guard, self.evict_floor_pct);
+         log::debug!(
+             "state-store source: bounded the RAM tier, evicted {freed} of {} resident",
+             guard.resident()
+@@ -439,9 +464,9 @@ impl StateStoreSource {
+     ///
+     /// Factored out because `store` needs exactly this when a `put` is refused
+     /// for want of space, and the two must not drift apart.
+-    fn shrink(guard: &mut StateStore) -> usize {
++    fn shrink(guard: &mut StateStore, floor_pct: usize) -> usize {
+         let active = guard.config().active_accounts;
+-        let want = guard.resident().saturating_sub(active / 2);
++        let want = guard.resident().saturating_sub(active * floor_pct / 100);
+         // No `age` first. `evict` is already CLOCK: it clears a referenced
+         // entry's bit and gives it a second chance, taking it only if a later
+         // pass still finds the bit clear. Clearing every bit up front removes
+@@ -742,16 +767,40 @@ impl StateStoreSource {
+         guard.flush_install(commit);
+         // Bound the RAM tier. The thresholds are against `active_accounts`,
+         // which is what the index was sized for; the slab is larger on purpose.
++        //
++        // Through `shrink`, not an inlined copy of it. This site had its own,
++        // and the copy had drifted into both of the mistakes `shrink`'s
++        // comments exist to record:
++        //
++        //   * it called `age()` before evicting, which strips CLOCK's second
++        //     chance from every entry at once, so the pass takes the hottest
++        //     records as readily as the coldest -- the exact opposite of
++        //     keeping a working set resident, and it ran at every settle;
++        //   * it compacted only when eviction freed something, which is
++        //     verbatim the 0031 bug that 0032 identified: with freed == 0 it
++        //     did nothing at all, and an insert is refused on probe length
++        //     rather than on free space.
++        //
++        // Two copies of one policy is how a fix lands on only one of them.
++        // There is now one.
+         let active = guard.config().active_accounts;
+-        if active > 0 && guard.resident() > active * 75 / 100 {
+-            let want = guard.resident().saturating_sub(active / 2);
+-            guard.age();
+-            let freed = guard.evict(want);
+-            if freed > 0 {
+-                // Compact straight away: eviction leaves tombstones, and an
+-                // insert is refused on probe length rather than free space.
+-                guard.compact_index();
+-            }
++        if active > 0 && guard.resident() > active * self.evict_trigger_pct / 100 {
++            let before = guard.resident();
++            let freed = Self::shrink(&mut guard, self.evict_floor_pct);
++            let r = guard.index_report();
++            log::info!(
++                "state-store source: tier shrink -- resident {} -> {} (freed {}, floor {}% of {}); \
++index {} slots, {} live, {} tombstones, {:.2}% occupancy",
++                before,
++                guard.resident(),
++                freed,
++                self.evict_floor_pct,
++                active,
++                r.slots,
++                r.live,
++                r.tombstones,
++                r.occupancy * 100.0,
++            );
+         }
+         guard.maintain();
+         drop(guard);
+@@ -1286,7 +1335,7 @@ impl ShadowAccountSource for StateStoreSource {
+                     "state-store source: RAM tier full at slot {slot} ({e:?}); evicting and retrying"
+                 );
+                 let freed = match self.store.write() {
+-                    Ok(mut guard) => Self::shrink(&mut guard),
++                    Ok(mut guard) => Self::shrink(&mut guard, self.evict_floor_pct),
+                     Err(_) => {
+                         self.lose_track("the store lock is poisoned");
+                         return;
+-- 
+2.43.0
+
