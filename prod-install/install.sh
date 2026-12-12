@@ -465,6 +465,31 @@ UNIT"
   fi
   run systemctl daemon-reload
 
+  # ENABLE IT. `WantedBy=multi-user.target` above is inert on its own -- it is
+  # the *instruction* for `systemctl enable`, not the effect. Without the
+  # enable there is no symlink in multi-user.target.wants/, `is-enabled`
+  # reports `disabled`, and the node does not come back from a reboot.
+  #
+  # Found on 2026-12-12: both hosts had solana.service disabled, and when
+  # blockchain3's host rebooted at 08:06 after a ~6h unplanned outage, the
+  # follower stayed dead for an hour until someone looked. The unit file was
+  # correct the whole time. This is the easiest kind of thing to believe is
+  # done, because the only evidence either way is a symlink nobody reads.
+  #
+  # Not --now: enabling should not start a node. Starting is dist/DEPLOY.md's
+  # job, because a first start may be a two-hour bootstrap.
+  local want_enabled=${SOL_UNIT_NAME:-solana.service}
+  if systemctl list-unit-files 2>/dev/null | grep -q "^${want_enabled}"; then
+    if systemctl is-enabled -q "$want_enabled" 2>/dev/null; then
+      ok "$want_enabled enabled (survives a reboot)"
+    else
+      run systemctl enable "$want_enabled"
+      did "ENABLED $want_enabled -- it will now start on boot"
+    fi
+  else
+    warn "$want_enabled not installed, cannot enable it"
+  fi
+
   # The fastboot timer. Installed for reference by some older bundles; it must
   # NOT be enabled on a node running 0041/0043.
   if systemctl list-unit-files 2>/dev/null | grep -q '^solana-fastboot.timer'; then
@@ -508,6 +533,10 @@ say_phase_verify() {
   systemctl is-enabled -q solana-fastboot.timer 2>/dev/null \
     && bad "solana-fastboot.timer is ENABLED -- see the systemd phase" \
     || ok "fastboot timer not enabled"
+  # A node that does not come back from a reboot is the failure this catches.
+  systemctl is-enabled -q "${SOL_UNIT_NAME:-solana.service}" 2>/dev/null \
+    && ok "${SOL_UNIT_NAME:-solana.service} enabled" \
+    || bad "${SOL_UNIT_NAME:-solana.service} is NOT enabled -- it will not survive a reboot"
   [ -f "$SOL_ROOT/config.json" ] && ok "config.json" || bad "config.json missing"
   [ -f "$SOL_ROOT/identity.json" ] && ok "identity.json" || warn "identity.json missing"
 
