@@ -73,6 +73,48 @@ an `accounts/`-based test fires on every healthy run. The test is
 `fetch-stopper.sh` already used. Copying that script's shape rather than its
 intent re-broke this once during development.
 
+### Clearing a node for a from-scratch bootstrap: what NOT to delete
+
+`genesis.bin`. On 2026-12-12 a teardown deleted the blockstore with a glob
+ending `/*.bin`, and that took `genesis.bin` with it. The failure that
+followed looked nothing like the cause. Every snapshot source the bootstrap
+contacted produced
+
+```text
+WARN  Failed to load genesis config: Unable to open ".../genesis.bin": NotFound
+INFO  Excluding <node> as a future RPC candidate
+```
+
+so it excluded each candidate in turn until there were none left, then
+reported `Total 194 RPC nodes found. 0 known, 190 blacklisted` and
+`Retrying: No snapshots available` once a second for twenty minutes. Read
+without the genesis line that is a perfect description of a cluster with no
+snapshot sources -- `Highest available snapshot slot is ..., available from 1
+node` even appears, because the one node that advertised was then excluded
+too. An hour went into blaming peer scarcity, the system clock,
+`--no-port-check` and the firewall. The error message suggests the first three
+by name. All of them were fine.
+
+**Recovery is local and needs no peer:** `genesis.tar.bz2` sits in the same
+directory and survives, because the glob only matched `.bin`.
+
+```bash
+tar -xjf /data/solana/ledger/genesis.tar.bz2 -C /data/solana/ledger genesis.bin
+chown root:root /data/solana/ledger/genesis.bin   # tar preserves a foreign uid
+sha256sum /data/solana/ledger/genesis.bin
+#   45296998a6f8e2a784db5d9f95e18fc23f70441a1039446801089879b08c7ef0  mainnet
+```
+
+With genesis back, the same fetch found a source immediately and ran at
+116 MB/s -- seven times the rate the other host managed the day before, so the
+"scarcity" was never real.
+
+So when clearing a node for a from-scratch bootstrap, name the blockstore
+directory explicitly rather than globbing the ledger directory, and leave
+`genesis.bin`, `genesis.tar.bz2` and `ledger.lock` alone. The store, the bank
+snapshots and stale archives are what must go. Genesis is not state, it is
+identity, and the node cannot talk to anyone without it.
+
 **A stranded `tmp-` archive does not count as a download in flight.** Agave
 abandons a partial download when it finds a nearer snapshot, and on 2026-12-04 a
 586 KB orphan sat in the archive directory with nothing holding it open. Size
