@@ -508,21 +508,44 @@ fn maintain_grows_the_index_when_the_active_set_outgrows_it() {
 }
 
 #[test]
-fn ram_usage_is_reported_and_is_small_next_to_the_records() {
+fn ram_usage_counts_the_slab_chunks_that_exist_rather_than_the_capacity() {
     let dir = TempStore::new("ram");
+    let capacity = 1 << 17;
     let cfg = StoreConfig {
         active_accounts: 1 << 16,
-        record_capacity: 1 << 17,
+        record_capacity: capacity,
         ..Default::default()
     };
     let store = StateStore::open(dir.path(), cfg).expect("opens");
-    let bytes = store.ram_bytes();
-    assert!(bytes > 0);
-    // The index is 8 bytes per slot; the record slot array is far larger per
-    // entry. Worth asserting so the ratio does not drift unnoticed.
+
+    // The index is allocated up front and stays that way on purpose: it is
+    // probed at random, so a tenth of its entries still touch nearly every
+    // page, and lazy allocation would buy residency nothing while adding an
+    // indirection to the hottest path. The record slab is the opposite --
+    // slots come off a bump pointer, so the untouched part is a contiguous
+    // tail and allocating it up front only dirtied pages the kernel then had
+    // to swap.
+    let empty = store.ram_bytes();
+    assert!(empty > 0, "the index is there even when nothing is stored");
+    let eager_slab = capacity * std::mem::size_of::<Option<AccountRecord>>();
     assert!(
-        bytes > (1 << 17) * 8,
-        "ram_bytes should include the record slab, got {bytes}"
+        empty < eager_slab / 4,
+        "a store with no records must not be carrying its slab capacity: \
+         {empty} bytes against {eager_slab} for the slab alone"
+    );
+
+    for n in 0..1_000u64 {
+        store.put(record(n, n + 1)).expect("put");
+    }
+    let filled = store.ram_bytes();
+    assert!(
+        filled > empty,
+        "storing records must show up in ram_bytes: {empty} -> {filled}"
+    );
+    assert!(
+        filled < eager_slab,
+        "and a thousand records must still cost less than the whole capacity: \
+         {filled} against {eager_slab}"
     );
 }
 

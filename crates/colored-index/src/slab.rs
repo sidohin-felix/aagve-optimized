@@ -40,7 +40,7 @@ use crate::{KeyStore, Pubkey};
 use std::{
     cell::UnsafeCell,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicPtr, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -55,11 +55,53 @@ pub trait Keyed {
 /// so this is the factor by which insert contention drops.
 const SHARDS: usize = 64;
 
+/// Bytes a chunk aims to fill.
+///
+/// 8 MiB is a jemalloc large size class, and the classes below it in that
+/// range are a whole MiB apart (4, 5, 6, 7, 8), so a chunk that overshoots one
+/// pays up to a MiB for the privilege. Sizing the chunk in *slots* from this
+/// target keeps the request at or just under a class however wide a record is:
+/// a 120-byte `Option<AccountRecord>` gives 69,905 slots and an 8,388,600-byte
+/// chunk, eight bytes inside the class.
+const CHUNK_TARGET_BYTES: usize = 8 << 20;
+
+/// How many slots one chunk holds, for this record type.
+///
+/// Slots are handed out monotonically from `next` and reused only from below
+/// it, so the region no insert has reached yet is always a contiguous tail.
+/// Chunking leaves that tail as address space the kernel never has to back.
+/// One array covering the whole capacity could not: building it wrote `None`
+/// into every slot, so on bc2 a store configured for 16,777,216 records
+/// dirtied all 2.0 GB at startup, and 48 minutes after a restart the mapping
+/// held 261 MB resident against 1.66 GB in swap -- the sum being the whole
+/// array, for records the store had not yet stored.
+///
+/// The single array was also stuck with its own rounding: 16,777,217 slots of
+/// 120 bytes is 2,013,266,040, which sits between the 1.75 GiB and 2 GiB
+/// classes, so jemalloc served 2 GiB and ~128 MB of it was never addressable.
+/// Dropping the `+1` would not have helped -- 16,777,216 slots is 2,013,265,920
+/// and rounds to the same class. Chunks avoid the question entirely.
+const fn chunk_slots<T>() -> usize {
+    let slot = std::mem::size_of::<UnsafeCell<Option<T>>>();
+    if slot == 0 || slot > CHUNK_TARGET_BYTES {
+        return 1;
+    }
+    CHUNK_TARGET_BYTES / slot
+}
+
 /// A fixed-capacity record store whose reads take no locks.
 pub struct RecordSlab<T> {
+    /// Chunks of [`chunk_slots`] slots, each allocated when an insert first
+    /// reaches it and freed only when the slab is dropped. A null entry means
+    /// no insert has reached that chunk, so no reader can hold a slot in it.
+    ///
     /// Slot 0 is never handed out: an all-zero index entry means "empty", so a
     /// live entry can never legitimately point at slot 0.
-    slots: Box<[UnsafeCell<Option<T>>]>,
+    chunks: Box<[AtomicPtr<UnsafeCell<Option<T>>>]>,
+    /// Slots this slab will address, counting the burned slot 0. Chunks are
+    /// whole, so the last one may reach past this; nothing above it is ever
+    /// handed out.
+    len: usize,
     /// Freed-and-reclaimed slots, ready to hand out again. Sharded so
     /// concurrent inserts do not serialise on one lock.
     free: [Mutex<Vec<u32>>; SHARDS],
@@ -90,12 +132,13 @@ impl<T> RecordSlab<T> {
     pub fn with_capacity(capacity: usize) -> Self {
         // +1 so slot 0 can be burned and `capacity` records still fit.
         let len = capacity.saturating_add(1);
-        let slots = (0..len)
-            .map(|_| UnsafeCell::new(None))
+        let chunks = (0..len.div_ceil(chunk_slots::<T>()))
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            slots,
+            chunks,
+            len,
             free: std::array::from_fn(|_| Mutex::new(Vec::new())),
             pending: Mutex::new(Vec::new()),
             // Start at 1: slot 0 is reserved.
@@ -105,7 +148,13 @@ impl<T> RecordSlab<T> {
     }
 
     pub fn capacity(&self) -> usize {
-        self.slots.len().saturating_sub(1)
+        self.len.saturating_sub(1)
+    }
+
+    /// Slots one chunk holds, which is how coarsely [`RecordSlab::memory_bytes`]
+    /// can move.
+    pub const fn chunk_slots() -> usize {
+        chunk_slots::<T>()
     }
 
     pub fn len(&self) -> usize {
@@ -121,9 +170,82 @@ impl<T> RecordSlab<T> {
         self.pending.lock().map(|p| p.len()).unwrap_or(0)
     }
 
-    /// Bytes of slot array, excluding whatever each record owns on the heap.
+    /// Bytes the slot array occupies, excluding whatever each record owns on
+    /// the heap.
+    ///
+    /// Counts the chunks that exist rather than the configured capacity, so a
+    /// slab sized for 16.7M records with 5M live reports the chunks it has
+    /// actually allocated. Before chunking this was a constant, and the
+    /// constant was the full capacity whether or not an insert had reached it.
     pub fn memory_bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<UnsafeCell<Option<T>>>()
+        let allocated = self
+            .chunks
+            .iter()
+            .filter(|chunk| !chunk.load(Ordering::Relaxed).is_null())
+            .count();
+        allocated * chunk_slots::<T>() * std::mem::size_of::<UnsafeCell<Option<T>>>()
+            + std::mem::size_of_val(&*self.chunks)
+    }
+
+    /// The cell holding `slot`, if the slot is addressable and its chunk
+    /// exists.
+    ///
+    /// `None` for a slot past `len` and for one whose chunk no insert has
+    /// reached -- both mean "no record here", which is what every caller of
+    /// this already had to handle.
+    fn cell(&self, slot: usize) -> Option<&UnsafeCell<Option<T>>> {
+        if slot >= self.len {
+            return None;
+        }
+        let base = self.chunks.get(slot / chunk_slots::<T>())?.load(Ordering::Acquire);
+        if base.is_null() {
+            return None;
+        }
+        // SAFETY: a non-null entry was published by `ensure_chunk` from a boxed
+        // slice of exactly `chunk_slots::<T>()` cells, and `slot % chunk_slots::<T>()` is
+        // inside it. Chunks are freed only in `Drop`, which takes `&mut self`,
+        // so the chunk outlives this borrow.
+        Some(unsafe { &*base.add(slot % chunk_slots::<T>()) })
+    }
+
+    /// The chunk holding `slot`, allocating it if this insert is the first to
+    /// reach it.
+    ///
+    /// Two inserts can arrive at the same empty chunk at once. Both allocate,
+    /// the compare-exchange picks one, and the loser frees its own: one wasted
+    /// 7 MiB allocation at most once per chunk, in exchange for keeping the
+    /// read path a plain pointer load instead of a lock.
+    fn ensure_chunk(&self, slot: usize) -> Option<*mut UnsafeCell<Option<T>>> {
+        let entry = self.chunks.get(slot / chunk_slots::<T>())?;
+        let existing = entry.load(Ordering::Acquire);
+        if !existing.is_null() {
+            return Some(existing);
+        }
+        let fresh: Box<[UnsafeCell<Option<T>>]> = (0..chunk_slots::<T>())
+            .map(|_| UnsafeCell::new(None))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let raw = Box::into_raw(fresh).cast::<UnsafeCell<Option<T>>>();
+        match entry.compare_exchange(
+            std::ptr::null_mut(),
+            raw,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Some(raw),
+            Err(won) => {
+                // SAFETY: `raw` came from `Box::into_raw` of a boxed slice of
+                // exactly `chunk_slots::<T>()` cells and lost the race, so it was
+                // never published and this is the only reference to it.
+                unsafe {
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                        raw,
+                        chunk_slots::<T>(),
+                    )));
+                }
+                Some(won)
+            }
+        }
     }
 
     fn shard_of(slot: u32) -> usize {
@@ -136,13 +258,17 @@ impl<T> RecordSlab<T> {
     /// safe.
     pub fn insert(&self, value: T) -> Result<u32, SlabFull> {
         let slot = self.take_free_slot()?;
+        let base = self.ensure_chunk(slot as usize).ok_or(SlabFull)?;
 
         // SAFETY: `slot` came from the bump pointer or a reclaimed free list,
         // so no index entry points at it and no `&T` into it can exist. This
         // is the only place a slot is written, and it writes exactly one slot,
         // so concurrent writes to *other* slots do not alias this one.
+        // `base` is the chunk for this slot and was published before this
+        // write, while the index entry naming the slot is published after it:
+        // a reader that can reach the slot can reach its chunk.
         unsafe {
-            *self.slots[slot as usize].get() = Some(value);
+            *(*base.add(slot as usize % chunk_slots::<T>())).get() = Some(value);
         }
         self.live.fetch_add(1, Ordering::Relaxed);
         Ok(slot)
@@ -162,7 +288,7 @@ impl<T> RecordSlab<T> {
         }
         // Otherwise take a never-used slot.
         let slot = self.next.fetch_add(1, Ordering::Relaxed);
-        if slot >= self.slots.len() {
+        if slot >= self.len {
             // Put the counter back so repeated failures do not overflow it.
             self.next.fetch_sub(1, Ordering::Relaxed);
             return Err(SlabFull);
@@ -174,7 +300,7 @@ impl<T> RecordSlab<T> {
     ///
     /// Lock-free: one bounds check and one dereference.
     pub fn get(&self, slot: u32) -> Option<&T> {
-        let cell = self.slots.get(slot as usize)?;
+        let cell = self.cell(slot as usize)?;
         // SAFETY: by the module invariant, an occupied slot is not written
         // while this reference lives. `insert` only writes unreferenced slots,
         // and a slot cannot become unreferenced-and-reused without passing
@@ -192,7 +318,7 @@ impl<T> RecordSlab<T> {
     /// record's `Arc` alive, and without this they would be retained for every
     /// account that was written once and then went idle.
     pub fn get_mut(&mut self, slot: u32) -> Option<&mut T> {
-        let cell = self.slots.get(slot as usize)?;
+        let cell = self.cell(slot as usize)?;
         // SAFETY: `&mut self` means there is no outstanding borrow into any
         // slot, so this is the only reference to it.
         unsafe { (*cell.get()).as_mut() }
@@ -205,7 +331,7 @@ impl<T> RecordSlab<T> {
     /// so the slot only becomes allocatable at the next
     /// [`RecordSlab::reclaim`].
     pub fn retire(&self, slot: u32) {
-        if slot == 0 || slot as usize >= self.slots.len() {
+        if slot == 0 || slot as usize >= self.len {
             return;
         }
         if let Ok(mut pending) = self.pending.lock() {
@@ -258,12 +384,17 @@ impl<T> RecordSlab<T> {
         let mut freeable: Vec<u32> = Vec::with_capacity(retired.len());
         for slot in &retired {
             let idx = *slot as usize;
-            if idx == 0 || idx >= self.slots.len() {
+            if idx == 0 || idx >= self.len {
                 continue;
             }
+            let Some(cell) = self.cell(idx) else {
+                // No chunk means no insert ever reached this slot, so there is
+                // no record to take and nothing to put back on a free list.
+                continue;
+            };
             // SAFETY: `&mut self` means there is no outstanding borrow into any
             // slot, so dropping this record cannot invalidate a live reference.
-            let had = unsafe { (*self.slots[idx].get()).take() };
+            let had = unsafe { (*cell.get()).take() };
             if had.is_some() {
                 freeable.push(*slot);
             }
@@ -279,6 +410,27 @@ impl<T> RecordSlab<T> {
             }
         }
         count
+    }
+}
+
+impl<T> Drop for RecordSlab<T> {
+    fn drop(&mut self) {
+        for entry in self.chunks.iter() {
+            let raw = entry.swap(std::ptr::null_mut(), Ordering::Relaxed);
+            if raw.is_null() {
+                continue;
+            }
+            // SAFETY: a non-null entry was published by `ensure_chunk` from
+            // `Box::into_raw` of a boxed slice of exactly `chunk_slots::<T>()` cells.
+            // `&mut self` is the proof that no borrow into the chunk is still
+            // live, and the swap means no second drop can take the same one.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    raw,
+                    chunk_slots::<T>(),
+                )));
+            }
+        }
     }
 }
 
