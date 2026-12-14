@@ -53,7 +53,15 @@ pub mod codec;
 
 use accounts_lt_hash::{record_lt_hash, Checksum, Delta, LtHash};
 use colored_index::{
-    AccountRecord, ColoredIndex, InsertError, Lookup, PreImage, Pubkey, RecordSlab, SlabFull,
+    AccountRecord,
+    ColoredIndex,
+    InsertError,
+    Lookup,
+    PreImage,
+    ProbeWindow,
+    Pubkey,
+    RecordSlab,
+    SlabFull,
 };
 use libmdbx::{
     Database, DatabaseOptions, Mode, NoWriteMap, PageSize, ReadWriteOptions, SyncMode, WriteFlags,
@@ -2372,6 +2380,23 @@ impl StateStore {
     /// [`StateStore::resident`] nor the config shows it. An index with plenty
     /// of free slots still refuses inserts once probe chains grow past
     /// `max_probe`, and without this there is no way to see that coming.
+    /// What the probe window for `key` holds.
+    ///
+    /// For diagnosing an `IndexFull` at the moment it is refused: the caller
+    /// must read this BEFORE compacting or growing, because a rebuild moves
+    /// every entry and the window that refused the write stops existing.
+    ///
+    /// Tombstones are not the answer and this is how to stop looking: the seam
+    /// only reaches `grow_index` when `index_report().tombstones == 0`, and a
+    /// tombstone is free space for an insert anyway, so a window full of them
+    /// accepts a write. What refuses one is `max_probe` consecutive live
+    /// entries, and `worst_slot` says whether they are naming distinct records
+    /// or all naming one -- the latter being a double-retired record whose
+    /// unmatchable entries a rebuild packs into a single run.
+    pub fn probe_window(&self, key: &Pubkey) -> ProbeWindow {
+        self.index.probe_window(key)
+    }
+
     pub fn index_report(&self) -> IndexReport {
         let live = self.index.len();
         let tombstones = self.index.tombstone_len();

@@ -166,7 +166,6 @@ pub enum InsertError {
     /// Every slot in the probe sequence is occupied. The table needs to grow,
     /// or eviction needs to run.
     TableFull,
-    /// The arena slot does not fit in 48 bits.
     ArenaSlotTooLarge(u64),
 }
 
@@ -238,6 +237,32 @@ pub struct StatsSnapshot {
 /// can share long prefixes, and the bucket and the fingerprint must come from
 /// bits that are independent of each other, which raw-byte slicing does not
 /// guarantee.
+/// What [`ColoredIndex::probe_window`] found in one key's probe sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeWindow {
+    /// Where the key's probe sequence starts.
+    pub start: usize,
+    /// The key's fingerprint, to tell a collision from clustering.
+    pub fingerprint: u16,
+    /// Slots looked at: `max_probe`, or fewer if an empty slot ended it.
+    pub examined: usize,
+    /// Slots that would have accepted the write (empty or tombstoned). A
+    /// `TableFull` reported while this is non-zero is a contradiction worth
+    /// chasing on its own.
+    pub free: usize,
+    /// How many of `free` were tombstones rather than never-used slots.
+    pub tombstones: usize,
+    /// Slots held by a live entry, which are the ones that block a write.
+    pub occupied: usize,
+    /// Distinct arena slots named by those entries.
+    pub distinct_slots: usize,
+    /// Distinct fingerprints among them.
+    pub distinct_fingerprints: usize,
+    /// The arena slot named most often, and how many entries name it. More
+    /// than one is the signature of a double-retired record.
+    pub worst_slot: Option<(u64, usize)>,
+}
+
 fn hash_key(key: &Pubkey) -> u64 {
     // Two 64-bit words are plenty; the rest of the key only matters for the
     // full compare.
@@ -511,6 +536,98 @@ impl ColoredIndex {
                 continue;
             }
             return Err(InsertError::TableFull);
+        }
+    }
+
+    /// What the probe window for `key` holds, for diagnosing a `TableFull`
+    /// that arrives far below the growth threshold.
+    ///
+    /// Probing is linear, so `TableFull` means `max_probe` consecutive slots
+    /// from the key's start were occupied by live entries, none matching the
+    /// key. It cannot mean a window full of tombstones: a tombstone is
+    /// `is_free_for_insert`, so the first one in the sequence would have taken
+    /// the write. That rules the tombstone count out as a cause, however high
+    /// it is, and leaves the question of what is packing the window.
+    ///
+    /// Chance is not the answer either. bc2 refused writes at 13.0% occupancy
+    /// and then, after doubling, at 7.6% -- and `occupancy` already counts
+    /// tombstones. A run of 64 at a load of 0.13 is about 1e-56.
+    ///
+    /// `worst_slot` is the measurement that matters. Several entries naming
+    /// one arena slot is the signature of a double-retired record: the slot
+    /// holds one key's record, so every other entry naming it can never be
+    /// matched by `put`, never be replaced and never be freed, and
+    /// `rebuild_into` rehashes the whole set to the start position of
+    /// whichever key the slot now holds -- packing one contiguous run that
+    /// every subsequent grow reproduces.
+    ///
+    /// Read-only and lock-free, like `probe`, so concurrent writers make the
+    /// counts a sample rather than a transaction. For a window wedged at
+    /// `max_probe` occupied that is enough.
+    pub fn probe_window(&self, key: &Pubkey) -> ProbeWindow {
+        let hash = hash_key(key);
+        let start = hash as usize & self.mask;
+
+        let mut examined = 0usize;
+        let mut free = 0usize;
+        let mut tombstones = 0usize;
+        let mut slots: Vec<u64> = Vec::with_capacity(self.max_probe);
+        let mut fingerprints: Vec<u16> = Vec::with_capacity(self.max_probe);
+
+        for step in 0..self.max_probe {
+            let e = self.load((start + step) & self.mask);
+            examined += 1;
+            if e.is_free_for_insert() {
+                free += 1;
+                if e.tier() == Tier::Tombstone && !e.is_empty() {
+                    tombstones += 1;
+                }
+                if e.terminates_probe() {
+                    break;
+                }
+                continue;
+            }
+            slots.push(e.arena_slot());
+            fingerprints.push(e.fingerprint());
+        }
+
+        let occupied = slots.len();
+        let mut sorted = slots.clone();
+        sorted.sort_unstable();
+        let mut distinct_slots = sorted.clone();
+        distinct_slots.dedup();
+        let mut distinct_fingerprints = fingerprints;
+        distinct_fingerprints.sort_unstable();
+        distinct_fingerprints.dedup();
+
+        // The arena slot named most often in the window, if any entry is
+        // occupied at all.
+        let mut worst_slot = None;
+        let mut run_value = None;
+        let mut run = 0usize;
+        for v in sorted {
+            if Some(v) == run_value {
+                run += 1;
+            } else {
+                run_value = Some(v);
+                run = 1;
+            }
+            match worst_slot {
+                Some((_, best)) if best >= run => {}
+                _ => worst_slot = Some((v, run)),
+            }
+        }
+
+        ProbeWindow {
+            start,
+            fingerprint: fingerprint_of(hash),
+            examined,
+            free,
+            tombstones,
+            occupied,
+            distinct_slots: distinct_slots.len(),
+            distinct_fingerprints: distinct_fingerprints.len(),
+            worst_slot,
         }
     }
 
