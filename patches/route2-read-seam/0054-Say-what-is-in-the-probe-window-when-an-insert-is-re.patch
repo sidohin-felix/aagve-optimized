@@ -1,0 +1,77 @@
+From 72b83938b233ce677d944560ed1b02915a224991 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 06:30:03 +0000
+Subject: [PATCH] Say what is in the probe window when an insert is refused
+
+The log named the slot count and the occupancy and nothing about the window
+that actually refused the write, so every reading of it was a guess. bc2
+refused at 13.0% occupancy on 2026-12-13 and, after the table doubled, at 7.6%.
+
+Tombstones are not the explanation, on two independent grounds. A tombstone is
+`is_free_for_insert`, so the first one in a probe sequence takes the write: a
+window full of them accepts an insert rather than refusing one. And this arm
+only reaches `grow_index` when `index_report().tombstones` is 0 -- it compacts
+otherwise -- so "grew ... placed on attempt 1" says the index held none at the
+refusal at all. `occupancy` counts tombstones too, so they were not hiding in
+that figure either.
+
+What a refusal needs is `max_probe` consecutive slots held by live entries,
+none matching the key. At a load of 0.13 a run of 64 is about 1e-56, so it is
+not chance. The window is read before the compact-or-grow below, because a
+rebuild moves every entry and the window that refused the write stops existing
+the moment either runs.
+
+`worst_slot` is the number to read. Several entries naming one arena slot is a
+double-retired record: the slot holds one key's record, so `put`, which matches
+on `key_at(arena_slot) == key`, can never match the others, never replace them
+and never free them, and `rebuild_into` rehashes the whole set to the start
+position of whichever key the slot now holds -- packing one contiguous run that
+every grow reproduces. That is why 2026-12-11's four attempts, doubling to 2^31
+slots, kept refusing the same write at 0.2% occupancy. One entry per slot
+instead means ordinary clustering from linear probing, and the table genuinely
+wants to be bigger.
+---
+ state-store-source/src/lib.rs | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 6040069..766a13f 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -1254,6 +1254,27 @@ impl ShadowAccountSource for StateStoreSource {
+                 //
+                 // Eviction bounds *memory*; it is not a remedy for a refused
+                 // insert. Those are different problems and 0031 conflated them.
++                //
++                // Read the probe window BEFORE the rebuild below. Compacting or
++                // growing moves every entry, so the window that refused this
++                // write stops existing the moment either runs, and the log has
++                // never said what was actually in it.
++                //
++                // What to read in it: `occupied` at `max_probe` with `free` at
++                // zero is the refusal itself. `worst_slot` is the cause.
++                // Several entries naming one arena slot means a double-retired
++                // record -- the slot holds one key's record, so the rest can
++                // never be matched, replaced or freed, and a rebuild rehashes
++                // the whole set to one start and packs the run again, which is
++                // why doubling the table changed nothing in 2026-12-11's four
++                // attempts. One entry per slot instead means ordinary
++                // clustering, and the table genuinely wants to be bigger.
++                //
++                // Tombstones are not a candidate either way: this arm only
++                // reaches `grow_index` when `index_report().tombstones` is 0,
++                // and a tombstone is `is_free_for_insert`, so a window full of
++                // them takes the write rather than refusing it.
++                let window = guard.probe_window(&retry.key);
+                 drop(guard);
+                 // Keep going until it fits. See `INDEX_GROW_ATTEMPTS` for why
+                 // one attempt was not a bound but a guess.
+@@ -1292,7 +1313,7 @@ impl ShadowAccountSource for StateStoreSource {
+                             log::warn!(
+                                 "state-store source: index full at slot {slot} ({e:?}); \
+                                  {note}, now {slots} slots, {:.1}% occupancy; placed on \
+-                                 attempt {attempt}",
++                                 attempt {attempt}; refused window {window:?}",
+                                 after.occupancy * 100.0
+                             );
+                             self.index_grown.fetch_add(1, Ordering::Relaxed);
