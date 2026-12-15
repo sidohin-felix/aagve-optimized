@@ -461,8 +461,13 @@ impl ShadowStorePlugin {
             // `IndexFull` with the table two-thirds empty. That is exactly how
             // a first attempt at this failed.
             if freed > 0 {
-                let dropped = guard.compact_index();
-                log::debug!("shadow-store: compacted {dropped} tombstones after eviction");
+                let r = guard.compact_index();
+                log::debug!(
+                    "shadow-store: compacted {} tombstones and {} orphaned entries \
+                     after eviction",
+                    r.tombstones_dropped,
+                    r.dropped_orphans
+                );
             }
             if freed == 0 && guard.resident() >= capacity {
                 // Nothing could be freed and there is no room left, so the

@@ -55,6 +55,7 @@ use accounts_lt_hash::{record_lt_hash, Checksum, Delta, LtHash};
 use colored_index::{
     AccountRecord,
     ColoredIndex,
+    CompactionReport,
     InsertError,
     Lookup,
     PreImage,
@@ -2445,9 +2446,17 @@ impl StateStore {
     ///
     /// [`StateStore::maintain`] only compacts past its own threshold, which is
     /// the right policy for ordinary churn and the wrong one straight after an
-    /// eviction sweep. Returns the number of tombstones dropped.
-    pub fn compact_index(&mut self) -> usize {
-        self.index.compact(&self.records).tombstones_dropped
+    /// eviction sweep.
+    ///
+    /// Returns the whole report, not just the tombstone count, because
+    /// tombstones are no longer the only thing a same-size rebuild clears:
+    /// `dropped_orphans` counts entries retired for naming a slot whose record
+    /// belongs to another key. A caller deciding between compacting and
+    /// growing needs to see that number — on bc2 a refusal arrived with zero
+    /// tombstones every time, so a count of tombstones alone said compaction
+    /// had nothing to offer when in fact it had everything.
+    pub fn compact_index(&mut self) -> CompactionReport {
+        self.index.compact(&self.records)
     }
 
     /// Free RAM by evicting clean, unpinned residents and reclaiming their

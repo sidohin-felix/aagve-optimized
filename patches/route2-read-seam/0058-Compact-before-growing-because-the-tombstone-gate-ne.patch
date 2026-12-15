@@ -1,0 +1,97 @@
+From e24de2d449ff67f943f9a6f2c20c2ac9277957ee Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 16:25:02 +0000
+Subject: [PATCH] Compact before growing, because the tombstone gate never
+ opened
+
+A refused insert went straight to doubling the index every time. The
+compact-first branch was gated on `before.tombstones > 0`, on the
+reading that tombstones are the only reason a table with free slots
+refuses an insert -- and this arm's own comment already recorded that it
+"only reaches `grow_index` when `index_report().tombstones` is 0". Both
+statements are true, so the branch never once ran.
+
+What that cost, on 2026-12-15 at 15:56: 16,777,216 slots grown to
+67,108,864 to hold 3,529,232 entries, 5.3% occupancy, one hour into the
+run. The refused window was 64 occupied slots, 64 distinct arena slots,
+zero tombstones and nine distinct fingerprints -- about nine keys
+holding seven index entries each, which is orphaned entries rather than
+load. Growing is the wrong answer to that: `rebuild_into` rehashes an
+entry by the key its slot holds NOW, so an orphan lands on that key's
+home and the contiguous run is rebuilt intact somewhere else. That is
+also why 2026-12-11's four doublings to 2^31 slots changed nothing.
+
+`compact_index` drops orphans as of the colored-index change that added
+`dropped_orphans`, so a same-size rebuild now clears the thing these
+refusals are made of. Attempt 1 compacts unconditionally; attempt 2 and
+after double, as before. If a run really is ordinary clustering the cost
+is one extra rebuild, measured at 213 ms per 1.8M entries, before the
+table doubles anyway.
+
+The log says which it was: "compacted N orphaned entries and M
+tombstones". Reporting only the tombstone count would have claimed
+compaction had nothing to offer in exactly the case where it had
+everything.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 39 +++++++++++++++++++++++++++--------
+ 1 file changed, 30 insertions(+), 9 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 3393b0c..6ab1f68 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -1410,19 +1410,40 @@ impl ShadowAccountSource for StateStoreSource {
+                 // Keep going until it fits. See `INDEX_GROW_ATTEMPTS` for why
+                 // one attempt was not a bound but a guess.
+                 //
+-                // Compaction comes first when tombstones are what is in the
+-                // way: it is a rebuild at the SAME size, where growing is a
+-                // rebuild into twice the memory, and tombstones are the usual
+-                // reason a table with free slots refuses an insert. If that
+-                // does not do it, double.
++                // Compact first, then double. A rebuild at the SAME size is
++                // the cheaper of the two, and it now clears what these
++                // refusals are actually made of.
++                //
++                // The gate here used to be `before.tombstones > 0`, on the
++                // reading that tombstones are the only reason a table with free
++                // slots refuses an insert. Every refusal bc2 has ever logged
++                // arrived with zero tombstones, so that branch never once ran
++                // and every refusal went straight to doubling. On 2026-12-15 at
++                // 15:56 that took 16,777,216 slots to 67,108,864 to hold
++                // 3,529,232 entries -- 5.3% occupancy -- because the run was
++                // built from orphaned entries, and growing rehashes an orphan
++                // onto the home of whichever key its slot holds now, which
++                // rebuilds the run intact somewhere else.
++                //
++                // `compact_index` drops orphans as of the colored-index change
++                // that added `dropped_orphans`, so attempt 1 is worth spending
++                // on a same-size rebuild whatever the tombstone count says. If
++                // the run is ordinary clustering after all, that costs one
++                // rebuild -- measured at 213 ms per 1.8M entries -- and attempt
++                // 2 doubles exactly as before.
+                 let mut placed = false;
+                 for attempt in 1..=INDEX_GROW_ATTEMPTS {
+                     let (slots, note) = match self.store.write() {
+                         Ok(mut g) => {
+-                            let before = g.index_report();
+-                            if before.tombstones > 0 && attempt == 1 {
+-                                let dropped = g.compact_index();
+-                                (g.index_report().slots, format!("compacted {dropped} tombstones"))
++                            if attempt == 1 {
++                                let r = g.compact_index();
++                                (
++                                    g.index_report().slots,
++                                    format!(
++                                        "compacted {} orphaned entries and {} tombstones",
++                                        r.dropped_orphans, r.tombstones_dropped
++                                    ),
++                                )
+                             } else {
+                                 (g.grow_index(), "grew".to_string())
+                             }
+-- 
+2.43.0
+
