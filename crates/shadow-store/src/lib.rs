@@ -463,10 +463,13 @@ impl ShadowStorePlugin {
             if freed > 0 {
                 let r = guard.compact_index();
                 log::debug!(
-                    "shadow-store: compacted {} tombstones and {} orphaned entries \
-                     after eviction",
+                    "shadow-store: compacted {} tombstones, {} orphaned entries and \
+                     {} duplicates after eviction ({} unplaceable, {} stranded dirty)",
                     r.tombstones_dropped,
-                    r.dropped_orphans
+                    r.dropped_orphans,
+                    r.dropped_duplicates,
+                    r.dropped_unplaceable,
+                    r.stranded_dirty
                 );
             }
             if freed == 0 && guard.resident() >= capacity {

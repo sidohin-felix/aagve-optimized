@@ -1,0 +1,47 @@
+From 625113b2f96e04dfb61daad3726d479d55608216 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 18:42:25 +0000
+Subject: [PATCH] Report the duplicates a compaction drops
+
+The index refused an insert at bucket 336815 twice, on two binaries, with
+an identical window: 64 entries, 64 distinct slots each named once, and
+nine distinct fingerprints. The compaction the previous patch added ran
+first and reported nothing wrong.
+
+Nine fingerprints across 64 entries is about nine keys holding seven
+entries each, not 64 keys. They are duplicates, and every one of them
+describes the slot it names truthfully, which is why no orphan check can
+see them -- `rebuild_into` is the only place that can, because it walks
+each run from its home with the key in hand.
+
+So say what it dropped.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+---
+ state-store-source/src/lib.rs | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 6ab1f68..cbc99ad 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -1440,8 +1440,14 @@ impl ShadowAccountSource for StateStoreSource {
+                                 (
+                                     g.index_report().slots,
+                                     format!(
+-                                        "compacted {} orphaned entries and {} tombstones",
+-                                        r.dropped_orphans, r.tombstones_dropped
++                                        "compacted {} duplicate entries, {} orphans \
++                                         and {} tombstones ({} unplaceable, {} \
++                                         stranded dirty)",
++                                        r.dropped_duplicates,
++                                        r.dropped_orphans,
++                                        r.tombstones_dropped,
++                                        r.dropped_unplaceable,
++                                        r.stranded_dirty
+                                     ),
+                                 )
+                             } else {
+-- 
+2.43.0
+
