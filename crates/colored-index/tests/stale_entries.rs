@@ -191,10 +191,12 @@ fn a_key_does_not_accumulate_entries_as_its_slot_is_recycled() {
 
 #[test]
 fn recycling_churn_does_not_build_a_run_that_refuses_inserts() {
-    // End to end: the shape that produced bc2's `TableFull`. Heavy recycling
-    // across many keys, then a fresh insert whose home lands anywhere must
-    // still be accepted, and the longest run an insert cannot use must stay in
-    // the range a clean table shows.
+    // End to end for the HOT case only -- read this one with that in mind.
+    // Every key here is re-inserted on the next round, so every orphan is
+    // walked over almost immediately, which is the best case the read-path
+    // healing can get. bc2 refused an insert an hour into the run on this fix
+    // because production also has cold keys, whose orphans nothing ever probes.
+    // `compaction_drops_orphans_whose_keys_are_never_read_again` covers those.
     let idx = ColoredIndex::with_capacity(8192);
     let store = SlabStore::new();
     let mut filler = 5_000_000u64;
@@ -283,4 +285,117 @@ fn unique_keys_do_not_refuse_an_insert_at_low_load() {
         idx.capacity()
     );
     assert!(run < 64, "a clean table keeps runs short, got {run}");
+}
+
+#[test]
+fn the_read_paths_cannot_reach_an_orphan_whose_key_is_never_read_again() {
+    // The limitation, pinned so it is not rediscovered the hard way a third
+    // time. `clear_if_stale` is only reached on the fingerprint-match path, so
+    // an orphan is cleared only when something probes for its own key. An
+    // account touched once and never again leaves an orphan that no read will
+    // ever meet.
+    let idx = ColoredIndex::with_capacity(4096);
+    let store = SlabStore::new();
+
+    for f in 0..200u64 {
+        orphan_one_entry(&idx, &store, &key(f), 1_000_000 + f);
+    }
+
+    // Plenty of unrelated reads, none of them for an orphaned key.
+    for n in 50_000..60_000u64 {
+        let _ = idx.lookup(&key(n), &store);
+    }
+
+    assert_eq!(idx.len(), 200, "every orphan is still there and still counted");
+    assert_eq!(
+        idx.stats
+            .stale_entries_cleared
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "and ten thousand reads cleared none of them"
+    );
+}
+
+#[test]
+fn compaction_drops_orphans_whose_keys_are_never_read_again() {
+    // The fix for the cold case. A rebuild sees every slot, so it does not
+    // depend on anybody probing for the orphaned key -- and it is the right
+    // place, because the reinsert rehashes each entry by the key its slot holds
+    // now, which is what welds surviving orphans into one run.
+    let mut idx = ColoredIndex::with_capacity(4096);
+    let store = SlabStore::new();
+
+    for f in 0..500u64 {
+        orphan_one_entry(&idx, &store, &key(f), 1_000_000 + f);
+    }
+    // Some genuinely live entries alongside them.
+    for n in 500..700u64 {
+        let k = key(n);
+        let slot = store.alloc(k);
+        idx.insert_resident(&k, slot, &store).expect("inserts");
+    }
+    assert_eq!(idx.len(), 700, "500 orphans and 200 live entries");
+
+    let r = idx.compact(&store);
+    println!("  {r:?}");
+
+    assert_eq!(
+        r.dropped_orphans + r.reinserted,
+        700,
+        "every entry is accounted for: {r:?}"
+    );
+    // Not exactly 500: when the filler that took a slot happens to collide on
+    // the orphan's 11-bit fingerprint, the entry still describes its slot as
+    // far as this test can tell, and is kept. That is 1 in 2047 per orphan.
+    assert!(
+        r.dropped_orphans >= 495,
+        "nearly all of them go: {r:?}"
+    );
+    assert_eq!(
+        r.dropped_missing_record, 0,
+        "none of those slots are vacant -- they hold another key's record, \
+         which is exactly why the old check kept them: {r:?}"
+    );
+    assert_eq!(idx.len(), r.reinserted, "the live count matches: {r:?}");
+
+    // The live keys are all still findable.
+    for n in 500..700u64 {
+        assert!(
+            matches!(idx.lookup(&key(n), &store), Lookup::Resident { .. }),
+            "key {n} survived compaction"
+        );
+    }
+}
+
+#[test]
+fn compaction_keeps_a_genuine_fingerprint_collision() {
+    // The safety property for the rebuild path, same as the read path has.
+    let mut idx = ColoredIndex::with_capacity(500);
+    let store = SlabStore::new();
+
+    let mut seen: std::collections::HashMap<(usize, u16), u64> = std::collections::HashMap::new();
+    let mut pair = None;
+    for n in 0..400_000u64 {
+        let w = idx.probe_window(&key(n));
+        if let Some(m) = seen.insert((w.start, w.fingerprint), n) {
+            pair = Some((m, n));
+            break;
+        }
+    }
+    let (a, b) = pair.expect("a 1024-slot table has colliding (home, fingerprint) pairs");
+    for n in [a, b] {
+        let k = key(n);
+        let slot = store.alloc(k);
+        idx.insert_resident(&k, slot, &store).expect("inserts");
+    }
+
+    let r = idx.compact(&store);
+    assert_eq!(r.dropped_orphans, 0, "neither is an orphan: {r:?}");
+    assert_eq!(r.reinserted, 2, "both survive: {r:?}");
+    for n in [a, b] {
+        assert!(matches!(
+            idx.lookup(&key(n), &store),
+            Lookup::Resident { .. }
+        ));
+    }
 }

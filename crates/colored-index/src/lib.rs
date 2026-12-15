@@ -223,6 +223,10 @@ pub struct CompactionReport {
     /// Entries dropped because the store no longer had their record. Non-zero
     /// means the caller freed a slot without removing its entry.
     pub dropped_missing_record: usize,
+    /// Entries dropped because the record in the slot they name belongs to a
+    /// different key -- orphans. Non-zero is expected on a busy node and is
+    /// the number to watch: these are slots no key could use.
+    pub dropped_orphans: usize,
     /// Entries that could not be placed. Should always be zero; non-zero means
     /// the table was over-full before compaction.
     pub failed: usize,
@@ -1223,6 +1227,7 @@ impl ColoredIndex {
         let len = self.slots.len();
         let mut keep: Vec<Entry> = Vec::with_capacity(self.live.load(Ordering::Relaxed));
         let mut dropped_missing_record = 0usize;
+        let mut dropped_orphans = 0usize;
         let mut tombstones_dropped = 0usize;
 
         for i in 0..len {
@@ -1234,10 +1239,29 @@ impl ColoredIndex {
                 tombstones_dropped += 1;
                 continue;
             }
-            if store.key_at(e.arena_slot()).is_some() {
-                keep.push(e);
-            } else {
-                dropped_missing_record += 1;
+            // The record in the slot has to be the one this entry describes,
+            // which `describes_its_slot` tests by fingerprint. If it is not,
+            // the entry and its slot came apart -- the slot was retired,
+            // reclaimed and handed to another account -- and nothing can ever
+            // match this entry again.
+            //
+            // Dropping it HERE is what catches the cold ones. `clear_if_stale`
+            // on the read paths only meets an orphan when something probes for
+            // its own key, and a key touched once and never again is never
+            // probed again, so its orphan is immortal on those paths.
+            //
+            // It also has to happen before the reinsert below, which rehashes
+            // an entry by the key its slot holds *now*: a surviving orphan is
+            // welded into that key's run, so the run is rebuilt rather than
+            // broken up. That is why doubling the table did not help.
+            //
+            // A dirty orphan is dropped too, which is safe only because this
+            // runs at a quiesce point under `&mut self`: no flush is in flight,
+            // and `dirty` is recomputed below from the entries that survive.
+            match store.key_at(e.arena_slot()) {
+                Some(k) if Self::describes_its_slot(Some(&k), e) => keep.push(e),
+                Some(_) => dropped_orphans += 1,
+                None => dropped_missing_record += 1,
             }
         }
 
@@ -1291,11 +1315,17 @@ impl ColoredIndex {
         self.tombstones.store(0, Ordering::Relaxed);
         self.dirty.store(dirty, Ordering::Relaxed);
         self.clock_hand.store(0, Ordering::Relaxed);
+        // One counter for orphans however they were retired, so the figure
+        // means the same thing whichever path found them.
+        self.stats
+            .stale_entries_cleared
+            .fetch_add(dropped_orphans as u64, Ordering::Relaxed);
 
         CompactionReport {
             reinserted,
             tombstones_dropped,
             dropped_missing_record,
+            dropped_orphans,
             failed,
         }
     }
