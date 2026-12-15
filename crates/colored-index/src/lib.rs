@@ -115,17 +115,38 @@ pub type Pubkey = [u8; 32];
 pub trait KeyStore {
     /// The key of the record in this slot, or `None` if the slot is vacant.
     fn key_at(&self, arena_slot: u64) -> Option<Pubkey>;
+
+    /// Tell the store the index no longer references this slot.
+    ///
+    /// `rebuild_into` needs this. When it drops a duplicate entry, the record
+    /// that entry named becomes unreachable the moment the entry is gone, and
+    /// nothing else will ever retire it: eviction only retires what the index
+    /// still points at, and `reclaim` only returns slots that were retired. So
+    /// a dedupe that did not call this would trade a leaked index entry for a
+    /// leaked record, which is the more expensive of the two.
+    ///
+    /// Default no-op, so a store that does not own its slots -- or a test that
+    /// does not care -- needs no implementation.
+    fn retire_slot(&self, arena_slot: u64) {
+        let _ = arena_slot;
+    }
 }
 
 impl<T: KeyStore + ?Sized> KeyStore for &T {
     fn key_at(&self, arena_slot: u64) -> Option<Pubkey> {
         (**self).key_at(arena_slot)
     }
+    fn retire_slot(&self, arena_slot: u64) {
+        (**self).retire_slot(arena_slot)
+    }
 }
 
 impl<T: KeyStore + ?Sized> KeyStore for std::sync::Arc<T> {
     fn key_at(&self, arena_slot: u64) -> Option<Pubkey> {
         (**self).key_at(arena_slot)
+    }
+    fn retire_slot(&self, arena_slot: u64) {
+        (**self).retire_slot(arena_slot)
     }
 }
 
@@ -227,6 +248,22 @@ pub struct CompactionReport {
     /// different key -- orphans. Non-zero is expected on a busy node and is
     /// the number to watch: these are slots no key could use.
     pub dropped_orphans: usize,
+    /// Entries dropped because another entry for the same key was already
+    /// placed. These are the duplicates `put` makes when it cannot see the
+    /// entry a key already has; their records are retired through
+    /// [`KeyStore::retire_slot`], so this figure is also a count of arena
+    /// slots handed back.
+    pub dropped_duplicates: usize,
+    /// Entries that could not be placed within `max_probe` of their home and
+    /// were dropped. Their records are retired too. Non-zero means the table
+    /// is too clustered at this size and the caller should grow it.
+    pub dropped_unplaceable: usize,
+    /// Dirty entries that could not be placed within `max_probe` and were put
+    /// beyond it rather than dropped, because dropping one loses a write.
+    /// `take_dirty` scans slots directly so the write still reaches disk, but
+    /// the key is unreachable until the next rebuild. Should be zero: dirty
+    /// entries are placed first precisely so that it is.
+    pub stranded_dirty: usize,
     /// Entries that could not be placed. Should always be zero; non-zero means
     /// the table was over-full before compaction.
     pub failed: usize,
@@ -1222,6 +1259,27 @@ impl ColoredIndex {
     /// Rehash every live entry into a table of `new_len` slots, dropping
     /// tombstones. `new_len` is rounded up to a power of two, because the
     /// probe arithmetic uses a mask.
+    /// How much a duplicate entry deserves to be the one that survives.
+    ///
+    /// An unflushed write outranks everything -- losing one is a wrong lattice
+    /// hash, not a slow path. Below that, `Ram` outranks `InFlight`, which
+    /// outranks `Absent`: answering "no such account" for an account that is
+    /// resident would be a wrong answer, and `Absent` is the only tier that can
+    /// produce one.
+    fn survivor_rank(e: Entry) -> u8 {
+        let tier = match e.tier() {
+            Tier::Ram => 4,
+            Tier::InFlight => 2,
+            Tier::Absent => 1,
+            Tier::Tombstone => 0,
+        };
+        if e.is_dirty() {
+            8 + tier
+        } else {
+            tier
+        }
+    }
+
     fn rebuild_into(&mut self, store: &impl KeyStore, new_len: usize) -> CompactionReport {
         let new_len = new_len.next_power_of_two().max(16);
         let len = self.slots.len();
@@ -1283,6 +1341,32 @@ impl ColoredIndex {
         let mut dirty = 0usize;
         let mut reinserted = 0usize;
         let mut failed = 0usize;
+        let mut dropped_duplicates = 0usize;
+        let mut dropped_unplaceable = 0usize;
+        let mut stranded_dirty = 0usize;
+
+        // Best entry per key first. Two things depend on the order: an entry
+        // that matters most gets the pick of the places within reach, and when
+        // a key turns out to have duplicates the survivor is the right one.
+        keep.sort_by_key(|e| std::cmp::Reverse(Self::survivor_rank(*e)));
+
+        // Never place an entry where a later probe cannot reach it.
+        //
+        // This is the invariant the whole defect came from. `probe` and `put`
+        // both walk `max_probe` steps from a key's home and no further, while
+        // this loop used to walk the entire table. An entry placed beyond the
+        // budget is invisible to both -- so `put`, seeing no entry for a key
+        // that has one, allocates a second record, adds a second entry, and
+        // never retires the first, because the retire is guarded by the same
+        // lookup that just missed. One extra entry and one leaked record per
+        // write, and since every entry for one key shares a home and a
+        // fingerprint they pile into a single run. That is what refused an
+        // insert at bucket 336815 on 2026-12-15, twice, at 22% occupancy.
+        //
+        // A table shorter than the budget is covered completely by a probe
+        // that wraps, so the budget is capped at its length.
+        let budget = self.max_probe.min(len);
+
         'entries: for e in keep {
             // Safe to unwrap the key: presence was checked above and we hold
             // &mut self, so nothing has changed since.
@@ -1294,10 +1378,12 @@ impl ColoredIndex {
                 }
             };
             let hash = hash_key(&key);
+            let fp = fingerprint_of(hash);
             let start = hash as usize & self.mask;
-            for step in 0..len {
+            for step in 0..budget {
                 let i = (start + step) & self.mask;
-                if self.slots[i].load(Ordering::Relaxed) == 0 {
+                let placed = self.load(i);
+                if placed.is_empty() {
                     self.slots[i].store(e.0, Ordering::Relaxed);
                     if e.is_dirty() {
                         dirty += 1;
@@ -1305,9 +1391,59 @@ impl ColoredIndex {
                     reinserted += 1;
                     continue 'entries;
                 }
+                // An entry for this same key is already placed, so this one is
+                // a duplicate. Both describe their slots truthfully, which is
+                // why no orphan check can see them and why this is the only
+                // place that can tell: here the key is in hand and the run is
+                // being walked from its home anyway. The fingerprint compare
+                // gates the key fetch, as everywhere else.
+                if placed.fingerprint() == fp
+                    && store.key_at(placed.arena_slot()).as_ref() == Some(&key)
+                {
+                    // Which of the two survives is a correctness question, not
+                    // a tidiness one: a key can hold a `Ram` entry and an
+                    // `Absent` one at the same time once stranding has let a
+                    // second entry in, and keeping the `Absent` would answer
+                    // "no such account" for an account that exists. The sort
+                    // above already placed the better one first, so this is
+                    // belt and braces -- and cheap.
+                    if Self::survivor_rank(e) > Self::survivor_rank(placed) {
+                        self.slots[i].store(e.0, Ordering::Relaxed);
+                        if e.is_dirty() {
+                            dirty += 1;
+                        }
+                        if placed.is_dirty() {
+                            dirty -= 1;
+                        }
+                        store.retire_slot(placed.arena_slot());
+                    } else {
+                        store.retire_slot(e.arena_slot());
+                    }
+                    dropped_duplicates += 1;
+                    continue 'entries;
+                }
             }
-            // Cannot happen: the table had room for these entries before.
-            failed += 1;
+            // Nowhere within reach. Dropping a clean entry costs nothing: the
+            // record is on disk and the next read brings it back. Dropping a
+            // dirty one loses a write, so that one goes out of reach instead
+            // and is reported -- `take_dirty` scans slots directly, so the
+            // write still reaches disk even while the key does not.
+            if e.is_dirty() {
+                for step in budget..len {
+                    let i = (start + step) & self.mask;
+                    if self.slots[i].load(Ordering::Relaxed) == 0 {
+                        self.slots[i].store(e.0, Ordering::Relaxed);
+                        dirty += 1;
+                        reinserted += 1;
+                        stranded_dirty += 1;
+                        continue 'entries;
+                    }
+                }
+                failed += 1;
+            } else {
+                store.retire_slot(e.arena_slot());
+                dropped_unplaceable += 1;
+            }
         }
 
         self.occupied.store(reinserted, Ordering::Relaxed);
@@ -1326,6 +1462,9 @@ impl ColoredIndex {
             tombstones_dropped,
             dropped_missing_record,
             dropped_orphans,
+            dropped_duplicates,
+            dropped_unplaceable,
+            stranded_dirty,
             failed,
         }
     }
@@ -1437,5 +1576,378 @@ impl KeyStore for SlabStore {
             .get(arena_slot as usize)
             .copied()
             .flatten()
+    }
+
+    /// Frees it outright. A production slab defers this to its next `reclaim`
+    /// because a reader may still hold the slot; this one has no readers to
+    /// protect, and freeing here is what lets a test see the record go.
+    fn retire_slot(&self, arena_slot: u64) {
+        self.free(arena_slot);
+    }
+}
+
+#[cfg(test)]
+mod duplicate_entries {
+    //! What the bc2 `TableFull` of 2026-12-15 actually is.
+    //!
+    //! # The defect these pin
+    //!
+    //! bc2 refused an insert twice, on two different binaries, with a window
+    //! that was identical both times:
+    //!
+    //! ```text
+    //! 15:56:48  start: 336815, fingerprint: 459, occupied: 64,
+    //!           distinct_slots: 64, distinct_fingerprints: 9
+    //! 17:34:18  start: 336815, fingerprint: 459, occupied: 64,
+    //!           distinct_slots: 64, distinct_fingerprints: 9
+    //! ```
+    //!
+    //! The second run carried the orphan fix, and the compaction it ran first
+    //! reported **0 orphaned entries and 0 tombstones**. So the run is not made
+    //! of orphans: every entry in it still describes the slot it names.
+    //!
+    //! Nine fingerprints across 64 entries is the tell. Every entry for one key
+    //! shares a home and a fingerprint, so nine fingerprints means roughly nine
+    //! *keys* holding about seven entries each -- not 64 keys, which would give
+    //! about 63 distinct fingerprints.
+    //!
+    //! The entries are duplicates, and they are legitimate: each one names its
+    //! own arena record, and every one of those records holds that same key.
+    //! `put` makes them. It looks the key up first, and `lookup` goes through
+    //! `probe`, which gives up after `max_probe` steps. When a key's entry sits
+    //! beyond that from its home, the lookup misses, so `previous` is `None` --
+    //! and `put` then allocates a *fresh* record, inserts a *second* entry, and
+    //! never retires the first, because retiring is guarded by that same
+    //! `previous`. One more entry and one more leaked record per write.
+    //!
+    //! `rebuild_into` is what strands the first entry: its reinsert loop runs
+    //! `for step in 0..len`, the whole table, while `probe` and `put` are both
+    //! capped at `max_probe`. A rebuild can therefore place an entry where no
+    //! later lookup can reach it.
+    //!
+    //! Growing cannot clear it -- the entries for one key share a home, so a
+    //! rehash re-forms the same run at the same bucket, which is why 336815
+    //! came back after the table doubled to 67,108,864 slots.
+    //!
+    //! This is a different defect from the one `tests/stale_entries.rs` pins.
+    //! That one is an entry whose slot was recycled to *another* account, which
+    //! `describes_its_slot` can see. This one cannot be seen that way: both
+    //! entries are telling the truth.
+
+    use super::*;
+
+    /// The `nth` key (0-based) whose home is `home` and whose fingerprint is
+    /// not `avoid`, so a filler never looks like the key under test.
+    fn key_at_home(mask: usize, home: usize, nth: usize, avoid: Option<u16>) -> Pubkey {
+        let mut seen = 0usize;
+        for n in 1u64..u64::MAX {
+            let mut k = [0u8; 32];
+            let mut h = n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h ^= h >> 29;
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^= h >> 32;
+            k[0..8].copy_from_slice(&h.to_le_bytes());
+            k[8..16].copy_from_slice(&h.rotate_left(17).to_le_bytes());
+            k[16..24].copy_from_slice(&h.rotate_left(41).to_le_bytes());
+            k[24..32].copy_from_slice(&h.rotate_left(7).to_le_bytes());
+            let hash = hash_key(&k);
+            if hash as usize & mask != home {
+                continue;
+            }
+            if let Some(a) = avoid {
+                if fingerprint_of(hash) == a {
+                    continue;
+                }
+            }
+            if seen == nth {
+                return k;
+            }
+            seen += 1;
+        }
+        unreachable!("the key space is far larger than one bucket")
+    }
+
+    /// How many index entries name a slot that holds `key`.
+    fn entries_for(idx: &ColoredIndex, store: &SlabStore, key: &Pubkey) -> usize {
+        (0..idx.slots.len())
+            .filter(|&i| {
+                let e = idx.load(i);
+                !e.is_empty()
+                    && e.tier() != Tier::Tombstone
+                    && store.key_at(e.arena_slot()).as_ref() == Some(key)
+            })
+            .count()
+    }
+
+    /// Build the production shape: one entry for `k` stranded beyond
+    /// `max_probe`, and a probe window in front of it that holds no empty slot
+    /// at all -- live entries and one tombstone.
+    ///
+    /// That is what a run looks like after a rebuild. `rebuild_into` fills from
+    /// each home outwards, so it never leaves a gap inside a run, and the gaps
+    /// that appear later come from `remove` and `evict`, which both write a
+    /// tombstone. The distinction is the whole mechanism: a tombstone does not
+    /// stop a probe, so the lookup still burns its whole budget and misses --
+    /// but it *is* free for an insert, so the duplicate goes in without the
+    /// table ever reporting itself full.
+    fn stranded(max_probe: usize) -> (ColoredIndex, SlabStore, Pubkey, u64) {
+        let mut idx = ColoredIndex::with_capacity(32); // 64 slots
+        idx.max_probe = max_probe;
+        let mask = idx.mask;
+        let store = SlabStore::new();
+
+        let home = 10usize;
+        let k = key_at_home(mask, home, 0, None);
+        let fp = fingerprint_of(hash_key(&k));
+
+        // The entry that no lookup can reach: max_probe + 1 steps from home.
+        let stranded_slot = store.alloc(k);
+        idx.slots[home + max_probe + 1].store(
+            Entry::new(Tier::Ram, fp, stranded_slot)
+                .with_referenced(true)
+                .0,
+            Ordering::Relaxed,
+        );
+
+        // Leave no empty slot anywhere in the probe window: live entries, and
+        // a single tombstone standing in for an entry that was removed or
+        // evicted after the rebuild placed this run.
+        let tombstone_at = (home + 1) & mask;
+        let mut live = 1usize;
+        for step in 0..max_probe {
+            let i = (home + step) & mask;
+            if i == tombstone_at {
+                idx.slots[i].store(Entry::tombstone(fp ^ 1).0, Ordering::Relaxed);
+                continue;
+            }
+            let f = key_at_home(mask, i, 1 + step, Some(fp));
+            let s = store.alloc(f);
+            idx.slots[i].store(
+                Entry::new(Tier::Ram, fingerprint_of(hash_key(&f)), s)
+                    .with_referenced(true)
+                    .0,
+                Ordering::Relaxed,
+            );
+            live += 1;
+        }
+        idx.occupied.store(live + 1, Ordering::Relaxed);
+        idx.live.store(live, Ordering::Relaxed);
+        idx.tombstones.store(1, Ordering::Relaxed);
+
+        (idx, store, k, stranded_slot)
+    }
+
+    #[test]
+    fn a_stranded_entry_describes_its_slot_and_is_still_unreachable() {
+        let (idx, store, k, stranded_slot) = stranded(4);
+
+        // The entry is entirely well formed: its slot holds its key.
+        assert_eq!(store.key_at(stranded_slot), Some(k));
+        // The helper strands it at home + max_probe + 1, with home at 10.
+        assert!(
+            ColoredIndex::describes_its_slot(Some(&k), idx.load(10 + 4 + 1)),
+            "the stranded entry describes the slot it names, which is why no \
+             orphan check can see it"
+        );
+
+        // And no lookup can reach it.
+        assert!(
+            matches!(idx.lookup(&k, &store), Lookup::Miss),
+            "the probe gives up before it gets there"
+        );
+        assert_eq!(
+            idx.stats.probe_limit_hit.load(Ordering::Relaxed),
+            1,
+            "and it gave up on the budget, not on an empty slot"
+        );
+    }
+
+    #[test]
+    fn put_adds_a_second_entry_and_leaks_the_first_record() {
+        let (idx, store, k, stranded_slot) = stranded(4);
+        let live_before = store.live();
+
+        // Exactly what `StateStore::put` does: look up, allocate, insert, and
+        // retire the previous record only if the lookup found one.
+        let previous = match idx.lookup(&k, &store) {
+            Lookup::Resident { arena_slot, .. } => Some(arena_slot),
+            _ => None,
+        };
+        assert_eq!(previous, None, "the lookup missed, so nothing gets retired");
+
+        let fresh = store.alloc(k);
+        idx.insert_resident(&k, fresh, &store)
+            .expect("the tombstone in the window is free for an insert");
+        if let Some(old) = previous {
+            store.free(old);
+        }
+
+        // One key, two entries, two live records, and the old one is unreachable
+        // but not freed.
+        assert_eq!(entries_for(&idx, &store, &k), 2, "the key now has two entries");
+        assert_eq!(store.key_at(stranded_slot), Some(k), "the first record is still live");
+        assert_eq!(store.key_at(fresh), Some(k), "and so is the second");
+        assert_eq!(
+            store.live(),
+            live_before + 1,
+            "the arena grew by one record that nothing will ever reclaim"
+        );
+    }
+
+    #[test]
+    fn compaction_drops_the_duplicate_and_hands_back_its_record() {
+        let (mut idx, store, k, _) = stranded(4);
+        let fresh = store.alloc(k);
+        idx.insert_resident(&k, fresh, &store).expect("inserts");
+        assert_eq!(entries_for(&idx, &store, &k), 2);
+        let live_before = store.live();
+
+        let report = idx.compact(&store);
+
+        // Still not orphans -- that is the point, and the production figure.
+        assert_eq!(report.dropped_orphans, 0, "no entry has come apart from its slot");
+        assert_eq!(report.dropped_missing_record, 0);
+        // The rebuild is the one place that can see them, because it walks each
+        // run from its home with the key in hand.
+        assert_eq!(report.dropped_duplicates, 1, "the duplicate is found and dropped");
+        assert_eq!(entries_for(&idx, &store, &k), 1, "one key, one entry");
+        assert_eq!(
+            store.live(),
+            live_before - 1,
+            "and the record the dropped entry named goes back to the slab"
+        );
+    }
+
+    #[test]
+    fn the_key_is_reachable_again_once_the_run_is_rebuilt() {
+        let (mut idx, store, k, _) = stranded(4);
+        let fresh = store.alloc(k);
+        idx.insert_resident(&k, fresh, &store).expect("inserts");
+
+        idx.compact(&store);
+
+        // The whole cost of the defect was that this lookup could not answer.
+        assert!(
+            matches!(idx.lookup(&k, &store), Lookup::Resident { .. }),
+            "the surviving entry is within the probe budget of its home"
+        );
+    }
+
+    #[test]
+    fn growing_does_not_rebuild_the_run() {
+        let (mut idx, store, k, _) = stranded(4);
+        let fresh = store.alloc(k);
+        idx.insert_resident(&k, fresh, &store).expect("inserts");
+
+        for _ in 0..4 {
+            idx.grow(&store);
+        }
+
+        // Before the fix the entries for one key, sharing a home and a
+        // fingerprint, were rehashed back into one contiguous run however far
+        // the table grew -- which is why bucket 336815 came back after the
+        // doubling to 67,108,864 slots.
+        assert_eq!(entries_for(&idx, &store, &k), 1, "the duplicate is gone");
+        assert!(matches!(idx.lookup(&k, &store), Lookup::Resident { .. }));
+    }
+
+    /// The invariant the fix establishes, checked over a crowded table rather
+    /// than the hand-built fixture: after a rebuild, every live entry is within
+    /// `max_probe` of its home, so `probe` and `put` can always see it.
+    #[test]
+    fn a_rebuild_never_places_an_entry_beyond_the_probe_budget() {
+        let mut idx = ColoredIndex::with_capacity(512); // 1024 slots
+        idx.max_probe = 8;
+        let store = SlabStore::new();
+
+        // Crowd the table hard enough that an uncapped reinsert would have to
+        // walk a long way: 900 keys landing in 128 adjacent buckets, which is
+        // one dense cluster rather than a generally full table.
+        let mut inserted = 0usize;
+        for n in 0..900u64 {
+            let home = (n % 128) as usize;
+            let k = key_at_home(idx.mask, home, (n / 128) as usize, None);
+            let slot = store.alloc(k);
+            if idx.insert_resident(&k, slot, &store).is_ok() {
+                inserted += 1;
+            } else {
+                store.free(slot);
+            }
+        }
+        assert!(inserted > 100, "the fixture has to actually fill the table");
+
+        idx.compact(&store);
+
+        let budget = idx.max_probe.min(idx.slots.len());
+        for i in 0..idx.slots.len() {
+            let e = idx.load(i);
+            if e.is_empty() || e.tier() == Tier::Tombstone {
+                continue;
+            }
+            let key = store.key_at(e.arena_slot()).expect("a live entry has a record");
+            let home = hash_key(&key) as usize & idx.mask;
+            let distance = (i + idx.slots.len() - home) & idx.mask;
+            assert!(
+                distance < budget,
+                "entry at {i} is {distance} from its home {home}, past the                  {budget}-step budget, so no probe could ever reach it"
+            );
+        }
+    }
+
+    /// A key can end up holding a `Ram` entry and an `Absent` one at once,
+    /// because stranding is exactly what lets a second entry in. Dropping the
+    /// wrong one of those is a wrong answer, not a slow path.
+    #[test]
+    fn a_resident_entry_outranks_a_negative_cache_entry_for_the_same_key() {
+        let mut idx = ColoredIndex::with_capacity(32); // 64 slots
+        idx.max_probe = 4;
+        let store = SlabStore::new();
+        let home = 10usize;
+        let k = key_at_home(idx.mask, home, 0, None);
+        let fp = fingerprint_of(hash_key(&k));
+
+        // The negative-cache entry is the one stranded out of reach, so a
+        // lookup for the key misses and nothing can replace it.
+        let absent_slot = store.alloc(k);
+        idx.slots[home + 5].store(
+            Entry::new(Tier::Absent, fp, absent_slot).with_referenced(true).0,
+            Ordering::Relaxed,
+        );
+        // And the account does exist, resident, at the home.
+        let ram_slot = store.alloc(k);
+        idx.slots[home].store(
+            Entry::new(Tier::Ram, fp, ram_slot).with_referenced(true).0,
+            Ordering::Relaxed,
+        );
+        idx.occupied.store(2, Ordering::Relaxed);
+        idx.live.store(2, Ordering::Relaxed);
+
+        let report = idx.compact(&store);
+
+        assert_eq!(report.dropped_duplicates, 1);
+        assert!(
+            matches!(idx.lookup(&k, &store), Lookup::Resident { .. }),
+            "the resident entry survived; keeping the Absent one would have              reported a live account as non-existent"
+        );
+        assert_eq!(store.key_at(ram_slot), Some(k), "its record is the one kept");
+        assert_eq!(store.key_at(absent_slot), None, "and the other went back");
+    }
+
+    /// And the invariant holds for the shape that caused it: a stranded entry
+    /// is not re-stranded, it is resolved.
+    #[test]
+    fn a_rebuild_brings_a_stranded_entry_back_within_reach() {
+        let (mut idx, store, k, stranded_slot) = stranded(4);
+        let home = hash_key(&k) as usize & idx.mask;
+        assert!(
+            !idx.load(home + 5).is_empty(),
+            "the fixture put it at home + max_probe + 1"
+        );
+
+        let report = idx.compact(&store);
+
+        assert_eq!(report.stranded_dirty, 0, "nothing had to be put out of reach");
+        assert_eq!(store.key_at(stranded_slot), Some(k), "its record is untouched");
+        assert!(matches!(idx.lookup(&k, &store), Lookup::Resident { .. }));
     }
 }

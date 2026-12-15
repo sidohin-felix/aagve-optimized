@@ -439,6 +439,12 @@ impl<T: Keyed + Send + Sync> KeyStore for RecordSlab<T> {
         let slot = u32::try_from(arena_slot).ok()?;
         self.get(slot).map(Keyed::key)
     }
+
+    fn retire_slot(&self, arena_slot: u64) {
+        if let Ok(slot) = u32::try_from(arena_slot) {
+            self.retire(slot);
+        }
+    }
 }
 
 impl<T> std::fmt::Debug for RecordSlab<T> {
