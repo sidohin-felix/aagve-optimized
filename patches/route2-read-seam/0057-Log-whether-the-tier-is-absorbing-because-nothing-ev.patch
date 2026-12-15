@@ -1,0 +1,159 @@
+From 85ee6823d52e4251ead75598ea33f948d2d7cc11 Mon Sep 17 00:00:00 2001
+From: aagve-optimized <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 06:15:07 +0000
+Subject: [PATCH] Log whether the tier is absorbing, because nothing ever said
+
+The store has counted `ram_hits`, `store_reads`, `store_misses` and
+`negative_hits` since it was written, and has never logged one of them. The
+only available answer to "is the RAM tier absorbing?" has therefore been to
+infer it from process memory, which on 2026-12-15 cost a day.
+
+What happened: the eviction trigger was lowered to 30% of `active_accounts` to
+bound a tier that grows ~200,000 residents a settle and is released only by the
+6-hourly restart. At 30% the gate in `bound_residency` is always open -- the
+tier sits well above it -- so the read-triggered eviction ran every 50,000
+reads for six hours. Every account it evicted came back through `read_store` on
+the next miss, and `read_store` runs `codec::decode`, which mints a fresh
+`Arc<Vec<u8>>` that `serve` then hands to Agave. A heap dump put 58.2 GB in
+that one call site against 864 MB on the run before. Swap went 21 GB to 70 GB
+to 108 GB across three runs, while the other host, left on the defaults, held
+13.7-15.0 GB throughout.
+
+None of that was visible. `bound_residency` logged its result at `debug`, which
+the default level drops, so the path that ran tens of thousands of times left
+no trace, while the settle path's `tier shrink` -- five lines -- was all there
+was to read.
+
+Two changes, both logging:
+
+  * `bound_residency` reports at `info`. It cannot be chatty at the default
+    trigger, because it returns before logging unless residency is already past
+    it.
+
+  * The per-settle report gains a `tier reads` line: ram hits, negative hits,
+    store reads, store misses, and the hit rate both for that settle and since
+    start. Deltas, not totals -- a tier that stops absorbing moves
+    `store_reads` by millions inside one settle while the cumulative figure
+    looks much as it did an hour ago, which is exactly how this stayed hidden.
+
+No behaviour changes. The counters already existed; this prints them. They are
+also the measurement the next attempt at bounding the tier needs: four tests
+added to `state-store` on the same day show that eviction returns its own
+memory and that the pre-image release survives slots moving mid-settle, so
+whatever retains the decoded buffers is downstream of `get`, and nothing in
+this repository can currently see it.
+---
+ state-store-source/src/lib.rs | 76 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/state-store-source/src/lib.rs b/state-store-source/src/lib.rs
+index 4c43cdc..3393b0c 100644
+--- a/state-store-source/src/lib.rs
++++ b/state-store-source/src/lib.rs
+@@ -122,6 +122,24 @@ pub struct StateStoreSource {
+     /// Non-zero means the tier is too small for the working set, which is a
+     /// tuning problem, not an error.
+     ram_full_fallbacks: AtomicU64,
++    /// The store's read counters as of the previous settle, so the per-settle
++    /// report can print deltas.
++    ///
++    /// The store has counted `ram_hits`, `store_reads`, `store_misses` and
++    /// `negative_hits` since it was written and has never logged any of them,
++    /// which is why the only answer to "is the tier absorbing?" has been to
++    /// infer it from process memory. On 2026-12-15 that cost a day: a tier
++    /// evicting every 50,000 reads drove `read_store` -- and with it
++    /// `codec::decode`, which allocates a fresh buffer per miss -- to 58 GB,
++    /// and nothing in the log said so.
++    ///
++    /// Deltas rather than totals, because a running total cannot show it. A
++    /// tier that stops absorbing moves `store_reads` by millions inside one
++    /// settle while the cumulative figure looks much as it did an hour ago.
++    last_ram_hits: AtomicU64,
++    last_store_reads: AtomicU64,
++    last_store_misses: AtomicU64,
++    last_negative_hits: AtomicU64,
+     /// Times the index was grown to take a write it would otherwise have lost.
+     index_grown: AtomicU64,
+ 
+@@ -337,6 +355,10 @@ impl StateStoreSource {
+             slot_writes: AtomicU64::new(0),
+             reads_since_bound: AtomicU64::new(0),
+             ram_full_fallbacks: AtomicU64::new(0),
++            last_ram_hits: AtomicU64::new(0),
++            last_store_reads: AtomicU64::new(0),
++            last_store_misses: AtomicU64::new(0),
++            last_negative_hits: AtomicU64::new(0),
+             index_grown: AtomicU64::new(0),
+             settle_budget: std::env::var("AGAVE_STATE_STORE_SETTLE_BUDGET")
+                 .ok()
+@@ -453,9 +475,20 @@ impl StateStoreSource {
+             }
+         };
+         let freed = Self::shrink(&mut guard, self.evict_floor_pct);
+-        log::debug!(
+-            "state-store source: bounded the RAM tier, evicted {freed} of {} resident",
+-            guard.resident()
++        // `info`, not `debug`. This is the read-triggered eviction path, and at
++        // `debug` it is invisible on a node running at Agave's default level --
++        // so on 2026-12-15, with the trigger lowered to 30%, it ran every
++        // 50,000 reads for six hours and left no trace, while the settle path's
++        // own `tier shrink` line (five of them) was the only thing in the log.
++        // Hours went into inferring from process memory what one line would
++        // have said. It cannot be chatty at the default trigger either: it
++        // returns above without logging unless residency is already past it.
++        log::info!(
++            "state-store source: bounded the RAM tier -- evicted {freed}, \
++             now {} resident, floor {}% of {}",
++            guard.resident(),
++            self.evict_floor_pct,
++            guard.config().active_accounts,
+         );
+     }
+ 
+@@ -864,6 +897,43 @@ index {} slots, {} live, {} tombstones, {:.2}% occupancy",
+             maint.index_compacted,
+         );
+ 
++        // Whether the tier is absorbing, which is the question the memory
++        // readings have been standing in for. `store_reads` is the one that
++        // matters: every one of them runs `codec::decode` and mints a fresh
++        // `Arc<Vec<u8>>`, and the seam hands that buffer to Agave, so a miss
++        // costs an allocation that outlives our own copy of it.
++        //
++        // `swap` returns the previous value, so reading and re-arming the
++        // baseline is one operation per counter and the deltas cannot drift.
++        let st = guard.stats();
++        let d_hits = st
++            .ram_hits
++            .saturating_sub(self.last_ram_hits.swap(st.ram_hits, Ordering::Relaxed));
++        let d_reads = st
++            .store_reads
++            .saturating_sub(self.last_store_reads.swap(st.store_reads, Ordering::Relaxed));
++        let d_misses = st
++            .store_misses
++            .saturating_sub(self.last_store_misses.swap(st.store_misses, Ordering::Relaxed));
++        let d_neg = st
++            .negative_hits
++            .saturating_sub(self.last_negative_hits.swap(st.negative_hits, Ordering::Relaxed));
++        let served = d_hits.saturating_add(d_neg);
++        let total = served.saturating_add(d_reads);
++        log::info!(
++            "state-store source: tier reads -- this settle {d_hits} ram hits, \
++             {d_neg} negative hits, {d_reads} store reads ({d_misses} found \
++             nothing); hit rate {:.2}% this settle, {:.2}% since start; \
++             {} ram-full fallbacks",
++            if total > 0 {
++                100.0 * served as f64 / total as f64
++            } else {
++                100.0
++            },
++            100.0 * st.hit_rate(),
++            self.ram_full_fallbacks.load(Ordering::Relaxed),
++        );
++
+         drop(guard);
+         let blocked = exclusive.elapsed();
+ 
+-- 
+2.43.0
+
