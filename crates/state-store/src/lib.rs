@@ -903,6 +903,26 @@ impl StateStore {
         self.stats.snapshot()
     }
 
+    /// The index's own counters. Separate from [`StateStore::stats`] because
+    /// these describe the index, not the store: probes that ran the whole
+    /// budget, and entries retired for naming a slot they no longer describe.
+    pub fn index_stats(&self) -> colored_index::StatsSnapshot {
+        self.index.stats.snapshot()
+    }
+
+    /// The longest run of slots an insert cannot use.
+    ///
+    /// This, not the load factor, is what decides whether an insert succeeds,
+    /// and until now nothing reported it: bc2 refused a write on 2026-12-15 at
+    /// 18.9% live load and the only evidence was the `TableFull` itself, after
+    /// the fact. A run approaching `max_probe` is the warning that was missing.
+    ///
+    /// O(capacity) — a scan of every slot — so this belongs in a per-settle
+    /// report, never on a read path.
+    pub fn index_longest_blocking_run(&self) -> usize {
+        self.index.longest_blocking_run()
+    }
+
     /// Read an account, making it resident if it was not.
     ///
     /// On a RAM hit this is a lookup and a dereference, no locks. On a miss it

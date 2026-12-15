@@ -189,6 +189,13 @@ pub struct Stats {
     /// table is too full or clogged with tombstones; see
     /// [`ColoredIndex::needs_compaction`].
     pub probe_limit_hit: AtomicU64,
+    /// Entries retired because they no longer described the slot they named.
+    /// Each one was holding a slot that no key could ever use.
+    pub stale_entries_cleared: AtomicU64,
+    /// Stale entries left in place because they were dirty or pinned. Should
+    /// be zero: a stale entry's record belongs to another account now, so a
+    /// dirty one means `take_dirty` is about to write the wrong slot.
+    pub stale_entries_kept: AtomicU64,
 }
 
 impl Stats {
@@ -200,6 +207,8 @@ impl Stats {
             evicted: self.evicted.load(Ordering::Relaxed),
             eviction_skips: self.eviction_skips.load(Ordering::Relaxed),
             probe_limit_hit: self.probe_limit_hit.load(Ordering::Relaxed),
+            stale_entries_cleared: self.stale_entries_cleared.load(Ordering::Relaxed),
+            stale_entries_kept: self.stale_entries_kept.load(Ordering::Relaxed),
         }
     }
 }
@@ -227,6 +236,8 @@ pub struct StatsSnapshot {
     pub evicted: u64,
     pub eviction_skips: u64,
     pub probe_limit_hit: u64,
+    pub stale_entries_cleared: u64,
+    pub stale_entries_kept: u64,
 }
 
 /// Mix a pubkey into a 64-bit hash.
@@ -371,6 +382,68 @@ impl ColoredIndex {
             .is_ok()
     }
 
+    /// Whether `e` still describes the record in the slot it names.
+    ///
+    /// An entry and its slot can come apart. When a key's existing entry lies
+    /// beyond `max_probe` from its home, `put` cannot see it and adds a second
+    /// one; the first then keeps pointing at a slot that gets retired,
+    /// reclaimed and handed to another account. From that moment the entry
+    /// describes nothing: the full-key compare in `probe` can never match it,
+    /// `put` can never replace it (it matches by key), and `remove` and
+    /// `evict` can never reach it. It just holds a slot -- and because every
+    /// entry for one key shares a home and a fingerprint, those dead entries
+    /// sit in one contiguous run, which is what turns them into a `TableFull`
+    /// at a load factor that should be comfortable.
+    ///
+    /// The test is local and needs no extra read: hash the key the slot holds
+    /// *now* and compare fingerprints. A genuine 11-bit fingerprint collision
+    /// -- a different key's entry that our probe key happens to match --
+    /// passes, because that entry does describe its slot. A vacant slot, or
+    /// one holding a key whose fingerprint is not this entry's, fails.
+    ///
+    /// Not a race with retirement: `RecordSlab::reclaim` is what takes the
+    /// record, so a retired-but-not-yet-reclaimed slot still answers with its
+    /// own key.
+    fn describes_its_slot(at: Option<&Pubkey>, e: Entry) -> bool {
+        match at {
+            Some(k) => fingerprint_of(hash_key(k)) == e.fingerprint(),
+            None => false,
+        }
+    }
+
+    /// Retire an entry that no longer describes its slot, so the probe that
+    /// found the garbage is the one that clears it.
+    ///
+    /// Returns true when this call cleared it. A tombstone rather than an
+    /// empty, for the usual reason: probe sequences for other keys run through
+    /// here.
+    ///
+    /// Dirty and pinned entries are left alone and counted instead. A dirty
+    /// one is still named by `take_dirty`, and clearing it under an in-flight
+    /// flush would drop the slot out from under it; a pinned one is held by a
+    /// reader. Both should be impossible for a stale entry, which is exactly
+    /// why they are worth a counter rather than a silent skip.
+    fn clear_if_stale(&self, i: usize, e: Entry, at: Option<&Pubkey>) -> bool {
+        if Self::describes_its_slot(at, e) {
+            return false;
+        }
+        if e.is_dirty() || e.is_pinned() {
+            self.stats
+                .stale_entries_kept
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.cas(i, e, Entry::tombstone(e.fingerprint())) {
+            self.live.fetch_sub(1, Ordering::Relaxed);
+            self.tombstones.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .stale_entries_cleared
+                .fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// Find the slot holding `key`, if any.
     ///
     /// Returns the slot index and the entry as observed. A probe stops at the
@@ -402,12 +475,18 @@ impl ColoredIndex {
             // alone, which let a colliding key be told `Absent` for an account
             // that exists — a wrong answer, not a slow path.
             self.stats.full_key_compares.fetch_add(1, Ordering::Relaxed);
-            if store.key_at(e.arena_slot()).as_ref() == Some(key) {
+            let at = store.key_at(e.arena_slot());
+            if at.as_ref() == Some(key) {
                 return Some((i, e));
             }
             self.stats
                 .fingerprint_false_positives
                 .fetch_add(1, Ordering::Relaxed);
+            // Either a fingerprint collision, which is someone else's live
+            // entry, or an entry that has come apart from its slot. Clearing
+            // the second kind here is the cheap half of the fix: a read that
+            // walks over the garbage is the only thing that reliably meets it.
+            self.clear_if_stale(i, e, at.as_ref());
         }
         // Ran the whole probe budget without finding it or hitting an empty
         // slot. Worth counting: it means the table is too full or too clogged
@@ -487,7 +566,12 @@ impl ColoredIndex {
                 // Exact, for the same reason as `probe`: matching on the
                 // fingerprint alone would let one key overwrite another's
                 // entry.
-                if e.fingerprint() == fp && store.key_at(e.arena_slot()).as_ref() == Some(key) {
+                let at = if e.fingerprint() == fp {
+                    store.key_at(e.arena_slot())
+                } else {
+                    None
+                };
+                if at.as_ref() == Some(key) {
                     // Same key: overwrite in place, but **carry the dirty bit
                     // forward**.
                     //
@@ -518,6 +602,19 @@ impl ColoredIndex {
                     // Lost the race; restart the whole probe, since the table
                     // may now look different.
                     break;
+                }
+                // Reached only when the entry is not this key's. This is the
+                // branch that creates stale entries -- the compare above
+                // cannot see an entry that sits beyond `max_probe`, so the
+                // insert below adds a second one and the first is orphaned --
+                // which makes it the one path that has to retire the previous
+                // one. Reusing the slot it frees also keeps the run from
+                // growing by one on every pass.
+                if e.fingerprint() == fp
+                    && self.clear_if_stale(i, e, at.as_ref())
+                    && first_free.is_none()
+                {
+                    first_free = Some((i, Entry::tombstone(e.fingerprint())));
                 }
             }
 
