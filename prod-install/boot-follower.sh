@@ -31,7 +31,11 @@
 #      fails forever cannot re-download 134 GB on every restart. `Restart=on-
 #      failure` plus `0048` makes that a real risk rather than a theoretical
 #      one.
-#   4. It strips every AGAVE_STATE_STORE_* variable before the fetch. The unit
+#   4. It never bootstraps from an archive too far behind the tip to catch up
+#      -- checked both on what it finds on disk and on what it downloads, since
+#      a bootstrap costs ~85 minutes and a stale one produces a node that never
+#      recovers.
+#   5. It strips every AGAVE_STATE_STORE_* variable before the fetch. The unit
 #      sets them through EnvironmentFile, and a fetch that sees them creates a
 #      store and writes pre-bootstrap records into the one follower-up is about
 #      to load -- those get hashed with the archive's and the load fails its
@@ -105,16 +109,34 @@ checkpoint() {
     | awk '/checkpoint_slot/{if ($2 ~ /^[0-9]+$/) {print $2; found=1}} END{exit !found}'
 }
 
-# A COMPLETE full archive. `tmp-` prefixed files are downloads in flight and
-# are deliberately not counted.
+# A COMPLETE full archive -- the NEWEST one, when there is more than one.
+# `tmp-` prefixed files are downloads in flight and are deliberately not
+# counted.
+#
+# The sort is the point. `head -1` returned the lexicographically first name,
+# and two complete fulls side by side is the ordinary state while Agave
+# replaces a stale snapshot with a nearer one, so the old form handed back the
+# archive being replaced rather than the replacement. On 2026-12-16 a follower
+# held snapshot-481997369 and was 43.3 GB into tmp-snapshot-482197513; had that
+# download been allowed to finish, this function would still have returned
+# 481997369 and the node would have bootstrapped 200,000 slots behind anyway.
+#
+# Field two of the name is the slot, and base58 has no `-`, so `-t-` splits it
+# cleanly and the grep above already guarantees the shape.
 full_archive() {
   ls -1 "$ARCHIVES" 2>/dev/null \
-    | grep -E '^snapshot-[0-9]+-[A-Za-z0-9]+\.tar\.zst$' | head -1
+    | grep -E '^snapshot-[0-9]+-[A-Za-z0-9]+\.tar\.zst$' \
+    | sort -t- -k2,2n | tail -1
 }
 
+# The newest incremental, by its own slot -- field four, after `incremental`,
+# `snapshot` and the base slot. Newest is not the same as usable: `landing_slot`
+# still decides whether it pairs with the full, and an incremental based on an
+# older full is not state this node can reach.
 incremental_archive() {
   ls -1 "$ARCHIVES" 2>/dev/null \
-    | grep -E '^incremental-snapshot-[0-9]+-[0-9]+-[A-Za-z0-9]+\.tar\.zst$' | head -1
+    | grep -E '^incremental-snapshot-[0-9]+-[0-9]+-[A-Za-z0-9]+\.tar\.zst$' \
+    | sort -t- -k4,4n | tail -1
 }
 
 # A download that is actually progressing, as opposed to one Agave abandoned
@@ -343,7 +365,7 @@ json.dump(d, open(p, "w"), indent=2)
     wait "$FETCH_PID" 2>/dev/null
   }
 
-  t0=$(date +%s); full_at=0; done_reason=""
+  t0=$(date +%s); full_at=0; full_seen=""; replacing=0; done_reason=""
   while :; do
     now=$(date +%s)
     kill -0 "$FETCH_PID" 2>/dev/null || { done_reason="the validator exited on its own"; break; }
@@ -369,10 +391,42 @@ json.dump(d, open(p, "w"), indent=2)
       stop_fetch "Agave began building its own accounts index"; done_reason="index-build"; break
     fi
     if [ -n "$F" ]; then
-      [ "$full_at" = 0 ] && { full_at=$now; say fetch "full archive complete: $F"; }
-      if [ $((now - full_at)) -ge "$INCREMENTAL_GRACE" ]; then
-        stop_fetch "no incremental ${INCREMENTAL_GRACE}s after the full archive"
-        done_reason="full-only"; break
+      # Measure the grace from the NEWEST full rather than the first one to
+      # land. A replacement restarts the clock because an incremental can only
+      # pair with the full it is based on, so the wait for one has to begin
+      # again when the base changes.
+      if [ "$F" != "$full_seen" ]; then
+        full_seen=$F; full_at=$now; say fetch "full archive complete: $F"
+      fi
+      # Never stop on a complete full while another archive is still coming
+      # down. Agave re-downloads a snapshot it judges too old -- that is its
+      # own `--maximum-local-snapshot-age`, the same judgement as the staleness
+      # test in `decide` -- and the replacement is the one worth having.
+      #
+      # This is the 2026-12-16 wedge. The full landed at 12:45:49Z already
+      # ~200,000 slots behind the tip; Agave began fetching 482197513, which
+      # was current; the grace expired at 13:00Z and killed that download at
+      # 43.3 GB of ~126 GB. The node then spent 85 minutes building a store it
+      # could never catch up from, and a plain restart could not undo it
+      # because `decide` sees a checkpoint and fetches nothing.
+      #
+      # The paired exit above has always asked `! live_download`. This exit
+      # never did, and with `no_incremental_snapshots` set in the config the
+      # paired exit is unreachable -- so this was the only exit that ever ran.
+      if live_download; then
+        if [ "$replacing" = 0 ]; then
+          replacing=1
+          say fetch "another archive is still downloading; holding $F rather than stopping on it"
+        fi
+      else
+        if [ "$replacing" = 1 ]; then
+          replacing=0
+          say fetch "nothing in flight any more; the grace on $F decides from here"
+        fi
+        if [ $((now - full_at)) -ge "$INCREMENTAL_GRACE" ]; then
+          stop_fetch "no incremental ${INCREMENTAL_GRACE}s after the full archive"
+          done_reason="full-only"; break
+        fi
       fi
     fi
     sleep "$POLL"
@@ -400,6 +454,33 @@ json.dump(d, open(p, "w"), indent=2)
     say fetch "archives: $F + $INC"
   else
     say fetch "archives: $F (no incremental -- the store will start further back)"
+  fi
+
+  # The staleness test `decide` applies to an archive found on disk, applied
+  # now to the one this fetch just produced.
+  #
+  # MAX_ARCHIVE_AGE_SLOTS was only ever read before the download, against
+  # whatever was already there, so a fetch that came back with a stale archive
+  # was accepted without a word. The cost of accepting one is not a wasted
+  # download: it is 85 minutes of store building followed by a node that cannot
+  # close the gap, and on 2026-12-16 that is exactly what it bought -- the
+  # store came up at 481997369 against a tip of 482254330, 256,961 slots behind,
+  # and sat there making no progress at all.
+  #
+  # Dying rather than bootstrapping is deliberate, and it is cheap: $STATE is
+  # still in place, so the next start finds the stale archive in `decide`,
+  # discards it and fetches again, bounded by MAX_FETCH_ATTEMPTS exactly as a
+  # failing download is.
+  FSLOT=$(landing_slot "$F")
+  FTIP=$(cluster_tip) || FTIP=""
+  if [ -n "$FTIP" ] && [ -n "$FSLOT" ]; then
+    FAGE=$(( FTIP - FSLOT ))
+    if [ "$FAGE" -gt "$MAX_ARCHIVE_AGE_SLOTS" ]; then
+      die "the fetch produced $F, which lands the store at $FSLOT -- $FAGE slots behind the tip ($FTIP), over MAX_ARCHIVE_AGE_SLOTS=$MAX_ARCHIVE_AGE_SLOTS. Refusing to spend a bootstrap on it; the next start will discard it and fetch again (attempt $(cat "$STATE" 2>/dev/null || echo '?') of $MAX_FETCH_ATTEMPTS)."
+    fi
+    say fetch "lands at $FSLOT, $FAGE slots behind the tip ($FTIP), inside MAX_ARCHIVE_AGE_SLOTS=$MAX_ARCHIVE_AGE_SLOTS"
+  else
+    say fetch "could not read the cluster slot -- bootstrapping from $F WITHOUT an age check"
   fi
   rm -f "$STATE"
 fi

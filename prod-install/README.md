@@ -73,6 +73,33 @@ an `accounts/`-based test fires on every healthy run. The test is
 `fetch-stopper.sh` already used. Copying that script's shape rather than its
 intent re-broke this once during development.
 
+**A complete full archive does not end the fetch while another one is still
+coming down.** Agave replaces a snapshot it judges too old -- that is its own
+`--maximum-local-snapshot-age` -- and the replacement is the one worth keeping.
+The "no incremental after the full" exit used to fire regardless, and on
+2026-12-16 it killed a current `482197513` download at 43.3 GB of ~126 GB, 900
+seconds after a stale full had landed. The paired exit had always asked
+`live_download`; this one never had -- and with `no_incremental_snapshots` set
+in the config the paired exit is unreachable, so it was the only exit that ever
+ran.
+
+**`full_archive` returns the newest archive, not the first name.** `ls | head -1`
+is lexicographic, and two complete fulls side by side is the ordinary state
+while Agave replaces one, so taking the first name takes the archive being
+replaced. Both helpers now sort on the slot in the filename.
+
+**The staleness test runs on what the fetch produced, not only on what was
+already on disk.** `MAX_ARCHIVE_AGE_SLOTS` (25,000) was read once, in `decide`,
+against the archive present at startup; nothing re-checked what the download
+came back with. On 2026-12-16 a forced re-bootstrap accepted a full already
+~200,000 slots behind, spent 85 minutes building a store from it and came up
+256,961 slots behind the tip, making no progress at all -- and a plain restart
+could not undo it, because `decide` sees a checkpoint and fetches nothing. The
+check now runs after the fetch too, and failing it *dies* rather than
+bootstrapping: `boot-follower.state` survives, so the next start finds the
+stale archive in `decide`, discards it and fetches again, still bounded by
+three attempts.
+
 ### Clearing a node for a from-scratch bootstrap: what NOT to delete
 
 `genesis.bin`. On 2026-12-12 a teardown deleted the blockstore with a glob
