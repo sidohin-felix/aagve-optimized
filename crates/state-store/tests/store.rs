@@ -284,6 +284,47 @@ fn the_negative_cache_stops_a_repeated_miss_hitting_the_store() {
     assert_eq!(after.negative_hits, 20);
 }
 
+#[test]
+fn a_tier_full_of_cached_absences_still_shrinks_to_the_floor() {
+    // The whole eviction policy is a fraction of `active_accounts` applied to
+    // `resident()`, which is `ColoredIndex::len()` -- and that counts negative
+    // cache entries. The sweep used to skip them, so a node whose negative
+    // cache had grown past the trigger swept the whole table on every check,
+    // freed nothing, and never got back under it. blockchain3 spent two spells
+    // of 2026-12-18 doing exactly that, losing 1.4 slots/s to the cluster each
+    // time, until the gap watchdog restarted it.
+    //
+    // This is that shape through the real store: nothing resident at all, every
+    // entry an absence with its own placeholder record in the arena.
+    let dir = TempStore::new("absence-shrink");
+    let mut store = StateStore::open(dir.path(), small()).expect("opens");
+    let active = store.config().active_accounts;
+    let floor = active / 2;
+
+    let mut n = 0u64;
+    while store.resident() <= active * 3 / 4 {
+        n += 1;
+        assert!(
+            store.get(&key(500_000 + n)).unwrap().is_none(),
+            "these keys must all miss",
+        );
+    }
+    let before = store.resident();
+    assert!(before > floor, "the tier has to start over the floor");
+
+    let freed = store.evict(before - floor);
+
+    assert!(freed > 0, "the sweep took nothing from {before} absences");
+    assert!(
+        store.resident() <= floor,
+        "{before} -> {} (freed {freed}) did not reach the floor {floor}",
+        store.resident(),
+    );
+    // And the absences are still absences: what was evicted goes back to the
+    // store on the next read, which is what makes them safe to drop.
+    assert!(store.get(&key(500_001)).unwrap().is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Flush semantics
 // ---------------------------------------------------------------------------

@@ -204,6 +204,16 @@ pub struct Stats {
     pub fingerprint_false_positives: AtomicU64,
     /// Entries removed by the CLOCK sweep.
     pub evicted: AtomicU64,
+    /// How many of [`Stats::evicted`] were negative-cache entries rather than
+    /// residents.
+    ///
+    /// Split out because the ratio is the one number that says whether the
+    /// tier is holding accounts or holding absences. A node that is sweeping
+    /// constantly while this tracks `evicted` almost exactly has a negative
+    /// cache that has eaten the budget, which is what nothing could see on
+    /// 2026-12-18: the whole diagnosis had to be reconstructed from post-sweep
+    /// residency across nine settles because no counter distinguished the two.
+    pub evicted_absent: AtomicU64,
     /// Entries the sweep passed over because they were dirty or pinned.
     pub eviction_skips: AtomicU64,
     /// Probes that ran the whole budget without resolving. Climbing means the
@@ -226,6 +236,7 @@ impl Stats {
             full_key_compares: self.full_key_compares.load(Ordering::Relaxed),
             fingerprint_false_positives: self.fingerprint_false_positives.load(Ordering::Relaxed),
             evicted: self.evicted.load(Ordering::Relaxed),
+            evicted_absent: self.evicted_absent.load(Ordering::Relaxed),
             eviction_skips: self.eviction_skips.load(Ordering::Relaxed),
             probe_limit_hit: self.probe_limit_hit.load(Ordering::Relaxed),
             stale_entries_cleared: self.stale_entries_cleared.load(Ordering::Relaxed),
@@ -275,6 +286,7 @@ pub struct StatsSnapshot {
     pub full_key_compares: u64,
     pub fingerprint_false_positives: u64,
     pub evicted: u64,
+    pub evicted_absent: u64,
     pub eviction_skips: u64,
     pub probe_limit_hit: u64,
     pub stale_entries_cleared: u64,
@@ -1008,7 +1020,7 @@ impl ColoredIndex {
         self.dirty.load(Ordering::Relaxed)
     }
 
-    /// Clear the referenced bit on every resident entry, without evicting
+    /// Clear the referenced bit on every evictable entry, without evicting
     /// anything.
     ///
     /// This is the aging half of CLOCK on its own. [`ColoredIndex::evict`]
@@ -1016,12 +1028,17 @@ impl ColoredIndex {
     /// running it separately is useful when the active set should be aged on a
     /// timer rather than only under memory pressure. Returns how many entries
     /// had the bit set.
+    ///
+    /// Ranges over exactly what [`ColoredIndex::evict`] can take, negative-cache
+    /// entries included. It has to: this is the second chance `shrink` reaches
+    /// for when a pass frees nothing, so an entry this skips is an entry the
+    /// retry cannot help either.
     pub fn sweep_clear_referenced(&self) -> usize {
         let mut cleared = 0;
         for i in 0..self.slots.len() {
             loop {
                 let e = self.load(i);
-                if !e.is_resident() || !e.is_referenced() {
+                if !e.is_cache_entry() || !e.is_referenced() {
                     break;
                 }
                 if self.cas(i, e, e.with_referenced(false)) {
@@ -1033,13 +1050,25 @@ impl ColoredIndex {
         cleared
     }
 
-    /// Evict up to `want` clean, unpinned residents, CLOCK-style.
+    /// Evict up to `want` clean, unpinned cache entries, CLOCK-style.
     ///
     /// Each pass clears the referenced bit on entries that have it and evicts
     /// entries that do not — the second-chance rule. Dirty and pinned entries
     /// are skipped entirely. Returns the arena slots that are now free; the
     /// caller is responsible for reclaiming them, because only it knows
     /// whether a reader still holds a reference.
+    ///
+    /// "Cache entries", not "residents": this takes `Absent` entries as well as
+    /// `Ram` ones, because [`ColoredIndex::len`] — the number the eviction
+    /// policy is a fraction of — counts both. See [`Entry::is_cache_entry`] for
+    /// what went wrong while it did not.
+    ///
+    /// No preference between the two tiers, and that is the point rather than
+    /// an omission. CLOCK already keeps what is being used, and the sweep
+    /// visits the table uniformly, so each tier loses entries in proportion to
+    /// how much of the table it holds and how cold it is. A negative cache that
+    /// has grown to 96% of the entries therefore absorbs 96% of the evictions
+    /// without anything having to say so.
     pub fn evict(&self, want: usize) -> Vec<u64> {
         let mut freed = Vec::new();
         if want == 0 {
@@ -1082,11 +1111,15 @@ impl ColoredIndex {
             hand = hand.wrapping_add(STRIDE);
 
             let e = self.load(i);
-            // `is_resident`, not `tier() == Ram`: an empty slot is all zeros,
-            // which decodes as tier Ram with a null arena slot.
-            if !e.is_resident() {
+            // `is_cache_entry`, not `tier() == Ram`: an empty slot is all zeros,
+            // which decodes as tier Ram with a null arena slot, and a negative
+            // cache entry is as evictable as a resident.
+            if !e.is_cache_entry() {
                 continue;
             }
+            // A dirty `Absent` entry is a close that has not been flushed, so
+            // the same rule covers it: the index is the only record that the
+            // account is gone.
             if e.is_dirty() || e.is_pinned() {
                 self.stats.eviction_skips.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1102,6 +1135,9 @@ impl ColoredIndex {
                 self.live.fetch_sub(1, Ordering::Relaxed);
                 self.tombstones.fetch_add(1, Ordering::Relaxed);
                 self.stats.evicted.fetch_add(1, Ordering::Relaxed);
+                if e.tier() == Tier::Absent {
+                    self.stats.evicted_absent.fetch_add(1, Ordering::Relaxed);
+                }
                 freed.push(e.arena_slot());
             }
         }

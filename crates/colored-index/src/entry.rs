@@ -111,6 +111,31 @@ impl Entry {
         !self.is_empty() && self.tier() == Tier::Ram
     }
 
+    /// True when this entry caches something the store is the authority on.
+    ///
+    /// `Ram` and `Absent` both qualify, and the difference between this and
+    /// [`Entry::is_resident`] is the whole of what let a node fall behind the
+    /// cluster on 2026-12-18. Eviction is driven by `ColoredIndex::len()`,
+    /// which counts "residents, negative-cache entries and in-flight markers";
+    /// the sweep used to test `is_resident`, so it could only ever take the
+    /// `Ram` ones. Once the negative cache alone passed the eviction trigger,
+    /// no sweep could bring the count back under it and every subsequent check
+    /// swept the whole table for nothing. The two numbers have to range over
+    /// the same set.
+    ///
+    /// Dropping an `Absent` entry is safe in a way that dropping a clean `Ram`
+    /// entry is not quite: it is a cache over a fact the store already knows,
+    /// so the next read for that key goes to the store, finds nothing, and
+    /// re-caches. Its placeholder record is retired by the caller, the same as
+    /// a resident's.
+    ///
+    /// `InFlight` is excluded deliberately. Another thread is mid-load behind
+    /// that marker and a waiter is parked on it; taking it would strand both.
+    /// They are transient and few, so they cost the sweep nothing.
+    pub fn is_cache_entry(self) -> bool {
+        !self.is_empty() && matches!(self.tier(), Tier::Ram | Tier::Absent)
+    }
+
     /// True when the slot holds neither a live entry nor a tombstone.
     pub fn is_free_for_insert(self) -> bool {
         self.is_empty() || self.tier() == Tier::Tombstone
@@ -144,8 +169,17 @@ impl Entry {
     /// Dirty or pinned entries must survive an eviction sweep: a dirty record
     /// is the only copy of a change not yet in the store, and a pinned one is
     /// needed imminently (sysvars, or stake accounts before an epoch boundary).
+    ///
+    /// The whole eviction policy, in one place, over
+    /// [`Entry::is_cache_entry`] rather than [`Entry::is_resident`] — see the
+    /// former for why that distinction cost a node its place in the cluster.
+    /// [`ColoredIndex::evict`] spells the three cases out separately because it
+    /// has to count the skips and hand the referenced ones a second chance, but
+    /// it admits exactly this set.
+    ///
+    /// [`ColoredIndex::evict`]: crate::ColoredIndex::evict
     pub fn is_evictable(self) -> bool {
-        self.is_resident() && !self.is_dirty() && !self.is_pinned()
+        self.is_cache_entry() && !self.is_dirty() && !self.is_pinned()
     }
 
     pub fn with_dirty(self, on: bool) -> Self {
@@ -240,25 +274,40 @@ mod tests {
     }
 
     #[test]
-    fn only_clean_unpinned_ram_entries_are_evictable() {
-        let ram = Entry::new(Tier::Ram, 1, 5);
-        assert!(ram.is_evictable());
+    fn clean_unpinned_cache_entries_are_evictable_whichever_tier() {
+        for (tier, what) in [
+            (Tier::Ram, "a resident"),
+            (Tier::Absent, "a cached absence"),
+        ] {
+            let e = Entry::new(tier, 1, 5);
+            assert!(e.is_cache_entry(), "{what} caches what the store knows");
+            assert!(e.is_evictable(), "{what} may be swept");
+            assert!(
+                !e.with_dirty(true).is_evictable(),
+                "{what}, dirty, is the only copy of the change"
+            );
+            assert!(
+                !e.with_pinned(true).is_evictable(),
+                "{what}, pinned, is needed soon"
+            );
+        }
+
+        // This used to read `!Entry::new(Tier::Absent, 1, 5).is_evictable(),
+        // "nothing to reclaim"`, and both halves were wrong. A negative-cache
+        // entry owns a placeholder arena record carrying its key -- `Tier::Absent`
+        // says so, and the seam's own ram-tier log line notes that the gap
+        // between index entries and arena records "is never zero" for exactly
+        // that reason -- so there is something to reclaim. And excluding it
+        // from the sweep while `ColoredIndex::len()` counted it is what let
+        // blockchain3 park above the eviction trigger on 2026-12-18 and fall
+        // 1.4 slots/s behind the cluster until the gap watchdog restarted it.
+
         assert!(
-            !ram.with_dirty(true).is_evictable(),
-            "dirty is the only copy"
-        );
-        assert!(
-            !ram.with_pinned(true).is_evictable(),
-            "pinned is needed soon"
-        );
-        assert!(
-            !Entry::new(Tier::Absent, 1, 5).is_evictable(),
-            "nothing to reclaim"
-        );
-        assert!(
-            !Entry::new(Tier::InFlight, 1, 5).is_evictable(),
+            !Entry::new(Tier::InFlight, 1, 5).is_cache_entry(),
             "a loader is waiting on it"
         );
+        assert!(!Entry::new(Tier::InFlight, 1, 5).is_evictable());
+        assert!(!Entry::tombstone(1).is_cache_entry());
         assert!(!Entry::tombstone(1).is_evictable());
     }
 }
